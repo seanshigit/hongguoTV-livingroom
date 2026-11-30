@@ -2,7 +2,7 @@
 
 面向 Android TV / 电视盒子的红果短剧与漫剧客户端，采用 **Kotlin 原生 View + Media3**。Android 8.0 起可用，安装 APK 后直接联网，无需部署 Node 或 Docker 服务。
 
-**0.14.20** 补齐 V5 播放签名的设备字段，恢复短剧和漫剧取流。GET 返回空正文时尝试一次 V5 preload POST，遇到仅提供 ByteVC2 的模型时协商兼容编码。[上游签名变更](https://github.com/N3urda/hongguoTV/pull/122)
+**0.14.21** 改善短剧和漫剧的取流恢复。主取流接口超时、临时服务故障或返回空正文时，尝试备用 V5 preload POST。遇到仅提供 ByteVC2 的模型时协商兼容编码。
 
 「红果 TV 原生版」与「红果 TV 播放修复版」使用各自的包名、签名和更新清单，可同时安装。[更新说明](kotlin-tv/AUTO_UPDATES.md)
 
@@ -28,7 +28,7 @@
 
 ## 安装与验证
 
-此源码的版本号为 `0.14.20-local` / versionCode `35`，默认构建包名为 `com.hongguotv.nativeapp`。正式覆盖升级使用原版的发布签名，从 [原版更新清单](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest/download/update.json) 获取。
+此源码的版本号为 `0.14.21-local` / versionCode `36`，默认构建包名为 `com.hongguotv.nativeapp`。正式覆盖升级使用原版的发布签名，从 [原版更新清单](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest/download/update.json) 获取。
 
 使用 `-Phongguotv.sideBySide=true` 构建的包名为 `com.hongguotv.nativeapp.playbackfix`。正式覆盖升级须使用该包自己的发布签名，以 [独立更新清单](https://raw.githubusercontent.com/seanshigit/hongguoTV-livingroom/updates/playbackfix.json) 为准。
 

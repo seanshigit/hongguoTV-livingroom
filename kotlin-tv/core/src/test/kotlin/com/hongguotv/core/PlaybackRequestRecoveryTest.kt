@@ -6,6 +6,8 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import java.io.IOException
+import java.net.SocketTimeoutException
+import javax.net.ssl.SSLPeerUnverifiedException
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -74,5 +76,53 @@ class PlaybackRequestRecoveryTest {
         assertThrows(IOException::class.java) { repository.stream("123") }
         assertEquals("at most two registrations and requests per playback", 4, registrations)
         assertEquals(4, requestedDevices.size)
+    }
+
+    @Test
+    fun transientPrimaryFailuresSwitchToPreloadWithoutRepeatingGetOrRegisteringAgain() {
+        for (failure in listOf(SocketTimeoutException("test timeout"), HttpStatusException(503, null, "test 503"))) {
+            var registrations = 0
+            val identity = PlaybackDeviceSession { registrations++; DeviceRegister.Registered("333", "444") }
+            val requests = mutableListOf<String>()
+            val http = client { request ->
+                requests += request.method
+                assertEquals("333", request.url.queryParameter("device_id"))
+                if (request.method == "GET") throw failure
+                assertEquals("reading.snssdk.com", request.url.host)
+                model
+            }
+            assertEquals("https://example.test/video", ContentRepository(http, playbackSession = identity).stream("123").url)
+            assertEquals(listOf("GET", "POST"), requests)
+            assertEquals(1, registrations)
+        }
+    }
+
+    @Test
+    fun primaryFailureHonorsRateLimitsRetryAfterAndCertificateErrors() {
+        val failures = listOf(HttpStatusException(429, null, "test rate limit"),
+            HttpStatusException(503, "60", "test retry-after"), SSLPeerUnverifiedException("test certificate"))
+        for (failure in failures) {
+            val requests = mutableListOf<String>()
+            val http = client { request -> requests += request.method; throw failure }
+            assertSame(failure, assertThrows(IOException::class.java) {
+                ContentRepository(http, playbackSession = session).stream("123")
+            })
+            assertEquals(listOf("GET"), requests)
+        }
+    }
+
+    @Test
+    fun cancelledPrimaryRequestDoesNotStartPreload() {
+        val scope = RequestScope()
+        val requests = mutableListOf<String>()
+        val http = client { request ->
+            requests += request.method
+            scope.cancel()
+            throw SocketTimeoutException("test cancelled call")
+        }
+        assertThrows(IOException::class.java) {
+            scope.run { ContentRepository(http, playbackSession = session).stream("123") }
+        }
+        assertEquals(listOf("GET"), requests)
     }
 }

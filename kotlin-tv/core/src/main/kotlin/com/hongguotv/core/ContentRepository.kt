@@ -58,12 +58,16 @@ class ContentRepository(
     private val titleCatalogs=mutableMapOf<ContentType,TitleCatalog>()
     private val categorySlugs=mutableMapOf<ContentType,List<String>>()
     private val supplementHttp by lazy { http.newBuilder().connectTimeout(3,TimeUnit.SECONDS).readTimeout(3,TimeUnit.SECONDS).callTimeout(4,TimeUnit.SECONDS).build() }
-    private fun text(url: String, signed: Signer.Request? = null, quick: Boolean = false): String {
+    private val playbackModelHttp by lazy {
+        http.newBuilder().connectTimeout(5,TimeUnit.SECONDS).readTimeout(8,TimeUnit.SECONDS)
+            .callTimeout(10,TimeUnit.SECONDS).retryOnConnectionFailure(false).build()
+    }
+    private fun text(url: String, signed: Signer.Request? = null, client: OkHttpClient = http, retry: Boolean = true): String {
         val request = Request.Builder().url(url).header("User-Agent",VendorConstants.VIDEO_UA).header("Accept-Language","zh-CN,zh;q=0.9")
         signed?.headers?.forEach { (k,v) -> request.header(k,v) }
         signed?.body?.let { request.post(it.toRequestBody("application/json; charset=utf-8".toMediaType())) }
         val built=request.build()
-        val action={ RequestScope.execute((if(quick) supplementHttp else http).newCall(built)) { response ->
+        val action={ RequestScope.execute(client.newCall(built)) { response ->
             if (!response.isSuccessful) throw HttpStatusException(response.code,response.header("Retry-After"),"内容请求失败（HTTP ${response.code}）")
             val body = response.body ?: throw IOException("内容响应为空")
             if (body.contentLength() > 16*1024*1024) throw IOException("内容响应过大")
@@ -72,7 +76,7 @@ class ContentRepository(
             if(bytes.size > 16*1024*1024) throw IOException("内容响应过大")
             String(bytes,Charsets.UTF_8)
         } }
-        return if(quick) action() else NetworkRetry.execute(built,action)
+        return if(retry) NetworkRetry.execute(built,action) else action()
     }
     private fun router(url: String) = extractRouter(text(url)).getJSONObject("loaderData")
     private fun card(item: JSONObject): Series {
@@ -224,7 +228,8 @@ class ContentRepository(
         require(page in 1..MAX_CATALOG_PAGES)
         // The public endpoint intermittently serves a cached 502 for the bare page URL;
         // keep the documented web client marker in the cache key.
-        val response=text("$site/api/search/result/?query=${Signer.encode(keyword)}&page=$page&client=web",quick=quick)
+        val response=text("$site/api/search/result/?query=${Signer.encode(keyword)}&page=$page&client=web",
+            client=if(quick) supplementHttp else http,retry=!quick)
         return runCatching {
             val data=JSONObject(response)
             val rows=data.optJSONArray("searchList") ?: throw IOException("官网关键词搜索暂不可用")
@@ -402,7 +407,17 @@ class ContentRepository(
         require(id.matches(Regex("[0-9]{1,30}")))
         val identity=playbackSession.freshProfile(http)
         val get=playbackRequest(identity,id)
-        val model=readPlaybackModel(get,id)
+        val model=try {
+            readPlaybackModel(get,id)
+        } catch(primaryFailure: IOException) {
+            RequestScope.ensureActive()
+            if(!NetworkRetry.isTransient(primaryFailure)) throw primaryFailure
+            // A transport failure does not invalidate the registered playback identity.
+            return try { preloadPlayback(identity,id,maxQuality) } catch(backupFailure: IOException) {
+                if(backupFailure!==primaryFailure) backupFailure.addSuppressed(primaryFailure)
+                throw backupFailure
+            }
+        }
         if(model==null) {
             val renewed=playbackSession.freshProfile(http)
             return preloadPlayback(renewed,id,maxQuality)
@@ -414,7 +429,7 @@ class ContentRepository(
 
     private fun readPlaybackModel(request: Signer.Request, id: String, grouped: Boolean=false): JSONObject? {
         RequestScope.ensureActive()
-        val response=text(request.url,request)
+        val response=text(request.url,request,client=playbackModelHttp,retry=false)
         if(response.isBlank()) return null
         val result=try { JSONObject(response) }
         catch(error: org.json.JSONException) { throw IOException("播放接口返回格式异常",error) }
