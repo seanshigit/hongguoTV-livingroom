@@ -54,7 +54,34 @@ class PlaybackRequestRecoveryTest {
     }
 
     @Test
-    fun repeatedEmptyResponsesAllowOnlyOneFallbackPerPlayback() {
+    fun emptyOrTransientPreloadUsesSignedHlPreloadForTheSameEpisode() {
+        for (failure in listOf(null, SocketTimeoutException("test timeout"))) {
+            val requests = mutableListOf<Request>()
+            val http = client { request ->
+                requests += request
+                when (request.url.host) {
+                    "api5-normal-sinfonlineb.fqnovel.com" -> ""
+                    "reading.snssdk.com" -> failure?.let { throw it } ?: ""
+                    "api5-normal-hl.fqnovel.com" -> model
+                    else -> error("unexpected host ${request.url.host}")
+                }
+            }
+            assertEquals("https://example.test/video", ContentRepository(http, playbackSession = session).stream("123").url)
+            assertEquals(listOf("api5-normal-sinfonlineb.fqnovel.com", "reading.snssdk.com", "api5-normal-hl.fqnovel.com"), requests.map { it.url.host })
+            val first = requests[1]
+            val fallback = requests[2]
+            assertEquals("POST", fallback.method)
+            assertEquals(first.url.encodedPath, fallback.url.encodedPath)
+            assertEquals(first.url.queryParameter("device_id"), fallback.url.queryParameter("device_id"))
+            assertEquals(first.url.queryParameter("iid"), fallback.url.queryParameter("iid"))
+            assertEquals(first.header("x-ss-stub"), fallback.header("x-ss-stub"))
+            assertNotNull(fallback.header("x-ss-stub"))
+            assertNotNull(fallback.header("x-medusa"))
+        }
+    }
+
+    @Test
+    fun repeatedEmptyResponsesKeepFallbacksAndRegistrationsBounded() {
         var registrations = 0
         var allowRenewed = true
         val session = PlaybackDeviceSession {
@@ -74,8 +101,8 @@ class PlaybackRequestRecoveryTest {
         assertEquals(2, registrations)
         allowRenewed = false
         assertThrows(IOException::class.java) { repository.stream("123") }
-        assertEquals("at most two registrations and requests per playback", 4, registrations)
-        assertEquals(4, requestedDevices.size)
+        assertEquals("at most two registrations per playback", 4, registrations)
+        assertEquals(listOf("333", "555", "555", "555", "555"), requestedDevices)
     }
 
     @Test
@@ -98,16 +125,20 @@ class PlaybackRequestRecoveryTest {
     }
 
     @Test
-    fun primaryFailureHonorsRateLimitsRetryAfterAndCertificateErrors() {
+    fun modelRequestsHonorRateLimitsRetryAfterAndCertificateErrors() {
         val failures = listOf(HttpStatusException(429, null, "test rate limit"),
             HttpStatusException(503, "60", "test retry-after"), SSLPeerUnverifiedException("test certificate"))
-        for (failure in failures) {
+        for (failure in failures) for (method in listOf("GET", "POST")) {
             val requests = mutableListOf<String>()
-            val http = client { request -> requests += request.method; throw failure }
+            val http = client { request ->
+                requests += request.method
+                if (request.method == method) throw failure
+                ""
+            }
             assertSame(failure, assertThrows(IOException::class.java) {
                 ContentRepository(http, playbackSession = session).stream("123")
             })
-            assertEquals(listOf("GET"), requests)
+            assertEquals(if (method == "GET") listOf("GET") else listOf("GET", "POST"), requests)
         }
     }
 

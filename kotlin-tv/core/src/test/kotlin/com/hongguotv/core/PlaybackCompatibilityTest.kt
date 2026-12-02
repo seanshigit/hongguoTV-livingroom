@@ -163,7 +163,7 @@ class PlaybackCompatibilityTest {
             }, playbackSession = PlaybackDeviceSession { registrations++; DeviceRegister.Registered("333", "444") })
             val error = assertThrows(IOException::class.java) { repo.stream("123") }
             assertTrue(error.message.orEmpty().isNotBlank())
-            assertEquals(2, requests)
+            assertEquals(if (reply.isEmpty()) 3 else 2, requests)
             assertEquals(1, registrations)
         }
     }

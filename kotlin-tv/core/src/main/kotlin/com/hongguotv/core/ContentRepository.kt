@@ -454,21 +454,36 @@ class ContentRepository(
         val compressed=java.io.ByteArrayOutputStream().also { out ->
             java.util.zip.GZIPOutputStream(out).use { it.write(payload) }
         }.toByteArray()
-        val signed=playbackSigner.signPost(
-            "https://reading.snssdk.com/novel/player/multi_video_model/preload/v1",
-            playbackProfile(identity),compressed,
-        ).let { it.copy(headers=it.headers+mapOf(
-            "User-Agent" to playbackUserAgent,
-            "Accept" to "application/json", "Content-Encoding" to "gzip",
-        )) }
-        val model=readPlaybackModel(signed,id,grouped=true)
-            ?: throw IOException("播放接口返回为空，请稍后重试")
+        fun requestModel(host: String): JSONObject? {
+            RequestScope.ensureActive()
+            val signed=playbackSigner.signPost(
+                "https://$host/novel/player/multi_video_model/preload/v1",
+                playbackProfile(identity),compressed,
+            ).let { it.copy(headers=it.headers+mapOf(
+                "User-Agent" to playbackUserAgent,
+                "Accept" to "application/json", "Content-Encoding" to "gzip",
+            )) }
+            return readPlaybackModel(signed,id,grouped=true)
+        }
+        var preloadFailure: IOException?=null
+        val primary=try { requestModel("reading.snssdk.com") } catch(error: IOException) {
+            RequestScope.ensureActive()
+            if(!NetworkRetry.isTransient(error)) throw error
+            preloadFailure=error
+            null
+        }
+        val model=primary ?: try {
+            requestModel("api5-normal-hl.fqnovel.com") ?: throw IOException("播放接口返回为空，请稍后重试")
+        } catch(error: IOException) {
+            preloadFailure?.takeIf { it!==error }?.let(error::addSuppressed)
+            throw error
+        }
         return try {
             try { streamFromModel(model,maxQuality) }
             catch(_: IncompatiblePlaybackCodecException) { compatibleVod(model,maxQuality) }
         } catch(error: IOException) {
             RequestScope.ensureActive()
-            // Bound model recovery to one POST, including when it has no compatible rendition.
+            // A model without a compatible rendition must not restart the model requests.
             throw IOException("兼容接口仍未提供电视可播放的清晰度，请稍后重试或选择其他剧集",error)
         }
     }
