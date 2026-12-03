@@ -28,7 +28,7 @@
 
 ## 安装与验证
 
-此源码的版本号为 `0.14.22-local` / versionCode `37`，默认构建包名为 `com.hongguotv.nativeapp`。正式覆盖升级使用原版的发布签名，从 [原版更新清单](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest/download/update.json) 获取。
+此源码的版本号为 `0.14.23-local` / versionCode `38`，默认构建包名为 `com.hongguotv.nativeapp`。正式覆盖升级使用原版的发布签名，从 [原版更新清单](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest/download/update.json) 获取。
 
 使用 `-Phongguotv.sideBySide=true` 构建的包名为 `com.hongguotv.nativeapp.playbackfix`。正式覆盖升级须使用该包自己的发布签名，以 [独立更新清单](https://raw.githubusercontent.com/seanshigit/hongguoTV-livingroom/updates/playbackfix.json) 为准。
 

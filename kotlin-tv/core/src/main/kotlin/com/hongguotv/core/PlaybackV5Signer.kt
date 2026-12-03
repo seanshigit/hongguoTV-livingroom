@@ -192,8 +192,10 @@ internal class PlaybackV5Signer(
     private fun medusa(url: String, bodyHash: ByteArray, ts: Int, who: Map<String, String>): String {
         val query = sm3(url.substringAfter('?').toByteArray(Charsets.UTF_8))
         val f13 = hashF13(query, bodyHash, ts)
-        val flags = hex("4480000000000000")
         val version = who.getValue("version_name")
+        val currentEnvelope = version == "7.4.7.32"
+        val flags = if (currentEnvelope) ByteArray(8) else hex("4480000000000000")
+        val envelopeMarker = if (currentEnvelope) 369 else 312
         // The full device envelope is required by the model endpoint (N3urda/hongguoTV#122).
         val deviceToken = "A$processNonce"
         val brand = who["device_brand"].orEmpty().ifEmpty { "HONOR" }
@@ -227,8 +229,8 @@ internal class PlaybackV5Signer(
             f(10, flags), f(12, ts, "sint"), f(13, f13), f(14, query.copyOf(6)),
             f(15, proto(f(1, 305, "sint"), f(2, 4, "sint"), f(3, 694367, "sint"), f(5, 1621072674, "sint"))),
             f(16, deviceToken),
-            // Verified against App/SDK 7.4.5.32 in N3urda/hongguoTV#107.
-            f(17, ts, "sint"), f(20, "none"), f(21, 312, "sint"), f(23, env),
+            // Current playback envelope verified against N3urda/hongguoTV Kotlin 0.16.30.
+            f(17, ts, "sint"), f(20, "none"), f(21, envelopeMarker, "sint"), f(23, env),
             f(24, """{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}"""),
         )
         val nonce = rand()

@@ -53,6 +53,27 @@ class DetailFallbackTest {
         assertEquals(listOf("11","12"),repo.detail("42").episodes)
     }
 
+    @Test fun websitePreviewUsesTheCompleteOrderedDirectory() {
+        val hosts=mutableListOf<String>()
+        val repo=repository { request ->
+            hosts+=request.url.host
+            when (request.url.host) {
+                "hongguoduanju.com" -> """<script>_ROUTER_DATA={"loaderData":{"detail_page":{"seriesDetail":{"series_id":"42","series_title":"官网剧集","episode_cnt":4,"vid_list":["v1_previewA","v1_previewB","v1_previewC"]}}}};</script>"""
+                "api5-normal-sinfonlinea.fqnovel.com" -> """{"code":0,"data":{"item_data_list":[{"item_id":"7711774195520130072"}]}}"""
+                "api5-normal-sinfonlineb.fqnovel.com" -> {
+                    assertEquals("/reading/bookapi/directory/all_items/v/",request.url.encodedPath)
+                    assertEquals("42",request.url.queryParameter("book_id"))
+                    """{"code":0,"data":{"item_data_list":[{"item_id":7711774195520130072},{"item_id":"12"},{"item_id":"11"},{"item_id":"14"}]}}"""
+                }
+                else -> error("Unexpected directory host")
+            }
+        }
+        val detail=repo.detail("42")
+        assertEquals(listOf("7711774195520130072","12","11","14"),detail.episodes)
+        assertEquals("官网剧集",detail.series.title)
+        assertEquals(3,hosts.size)
+    }
+
     @Test fun malformedWebsiteDetailAlsoUsesTheCompleteFallback() {
         val repo=repository { request ->
             if(request.url.host=="hongguoduanju.com") """<script>_ROUTER_DATA={"loaderData":{}};</script>"""

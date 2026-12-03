@@ -62,7 +62,8 @@ class ContentRepository(
         http.newBuilder().connectTimeout(5,TimeUnit.SECONDS).readTimeout(8,TimeUnit.SECONDS)
             .callTimeout(10,TimeUnit.SECONDS).retryOnConnectionFailure(false).build()
     }
-    private fun text(url: String, signed: Signer.Request? = null, client: OkHttpClient = http, retry: Boolean = true): String {
+    private fun text(url: String, signed: Signer.Request? = null, client: OkHttpClient = http, retry: Boolean = true,
+                     honorEmptyBackoff: Boolean = false): String {
         val request = Request.Builder().url(url).header("User-Agent",VendorConstants.VIDEO_UA).header("Accept-Language","zh-CN,zh;q=0.9")
         signed?.headers?.forEach { (k,v) -> request.header(k,v) }
         signed?.body?.let { request.post(it.toRequestBody("application/json; charset=utf-8".toMediaType())) }
@@ -74,7 +75,11 @@ class ContentRepository(
             val input=body.byteStream(); val out=java.io.ByteArrayOutputStream(); val buffer=ByteArray(8192)
             while(out.size()<=16*1024*1024) { val n=input.read(buffer); if(n<0) break; out.write(buffer,0,n) }; val bytes=out.toByteArray()
             if(bytes.size > 16*1024*1024) throw IOException("内容响应过大")
-            String(bytes,Charsets.UTF_8)
+            val result=String(bytes,Charsets.UTF_8)
+            val retryAfter=response.header("Retry-After")
+            if(honorEmptyBackoff && result.isBlank() && !retryAfter.isNullOrBlank())
+                throw HttpStatusException(response.code,retryAfter,"播放服务暂时要求稍后重试")
+            result
         } }
         return if(retry) NetworkRetry.execute(built,action) else action()
     }
@@ -364,9 +369,10 @@ class ContentRepository(
         require(id.matches(Regex("[0-9]{1,30}")))
         try {
             val o=router("$site/detail?series_id=$id").optJSONObject("detail_page")?.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
-            val raw=o.optJSONArray("vid_list") ?: throw IOException("分集暂不可用")
-            val episodes=(0 until raw.length()).map { raw.getString(it) }
-            if(o.str("series_id").let { it.isNotEmpty() && it!=id } || episodes.isEmpty() || episodes.any { !it.matches(Regex("[0-9]{1,30}")) } || episodes.distinct().size!=episodes.size) throw IOException("分集数据异常")
+            if(o.str("series_id").let { it.isNotEmpty() && it!=id }) throw IOException("剧集信息不匹配")
+            val expectedCount=maxOf(o.optInt("episode_cnt"),o.optJSONObject("series_episode_info")?.optInt("episode_cnt") ?: 0)
+            val webIds=o.optJSONArray("vid_list")?.let { raw -> (0 until raw.length()).map { raw.optString(it) } }.orEmpty()
+            val episodes=webIds.takeIf { validEpisodeIds(it,expectedCount) } ?: directoryEpisodes(id,expectedCount)
             return Detail(card(o).copy(id=id),episodes)
         } catch(websiteFailure: Exception) {
             RequestScope.ensureActive()
@@ -375,6 +381,34 @@ class ContentRepository(
                 throw IOException("官网和备用详情接口均暂不可用，请稍后重试",fallbackFailure).also { it.addSuppressed(websiteFailure) }
             }
         }
+    }
+    private fun validEpisodeIds(ids: List<String>, expectedCount: Int): Boolean =
+        ids.isNotEmpty() && ids.size>=expectedCount && ids.distinct().size==ids.size && ids.all { it.matches(Regex("[0-9]{1,30}")) }
+
+    private fun directoryEpisodes(id: String, expectedCount: Int): List<String> {
+        // The website can expose only preview tokens; keep its metadata and get the full ordered directory.
+        var failure: IOException?=null
+        for(host in listOf("api5-normal-sinfonlinea.fqnovel.com","api5-normal-sinfonlineb.fqnovel.com")) {
+            RequestScope.ensureActive()
+            val request=signer.sign("https://$host/reading/bookapi/directory/all_items/v/",
+                VendorConstants.device+mapOf("book_id" to id,"need_version" to "true"))
+            try {
+                val body=text(request.url,request,client=playbackModelHttp,retry=false)
+                val root=try { JSONObject(body) } catch(error: org.json.JSONException) { throw IOException("完整分集响应格式异常",error) }
+                val data=root.optJSONObject("data") ?: throw IOException("完整分集为空")
+                if(root.optInt("code",root.optInt("Code",-1))!=0 || data.str("book_id").let { it.isNotEmpty() && it!=id })
+                    throw IOException("完整分集与所选剧集不匹配")
+                val rows=data.optJSONArray("item_data_list") ?: throw IOException("完整分集为空")
+                val ids=(0 until rows.length()).map { rows.optJSONObject(it)?.str("item_id").orEmpty() }
+                if(!validEpisodeIds(ids,expectedCount)) throw IOException("完整分集数据缺失或异常")
+                return ids
+            } catch(error: IOException) {
+                RequestScope.ensureActive()
+                if(error is HttpStatusException && !NetworkRetry.isTransient(error)) throw error
+                failure=error
+            }
+        }
+        throw IOException("完整分集暂不可用",failure)
     }
     private fun appDetail(id: String): Detail {
         val biz=JSONObject("""{"detail_page_version":0,"disable_digg_stat":false,"image_shrink_datas_str":"W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjkwMCwic2hyaW5rX3R5cGUiOjN9LHsiaW1hZ2VfdHlwZSI6NCwiaW1hZ2Vfd2lkdGgiOjcyLCJzaHJpbmtfdHlwZSI6NH1d\n","need_all_video_definition":false,"need_mp4_align":false,"screen_width_px":"900","source":7,"use_os_player":false,"use_server_dns":false}""")
@@ -413,57 +447,59 @@ class ContentRepository(
             RequestScope.ensureActive()
             if(!NetworkRetry.isTransient(primaryFailure)) throw primaryFailure
             // A transport failure does not invalidate the registered playback identity.
-            return try { preloadPlayback(identity,id,maxQuality) } catch(backupFailure: IOException) {
+            return try { singleEpisodePlayback(identity,id,maxQuality) } catch(backupFailure: IOException) {
                 if(backupFailure!==primaryFailure) backupFailure.addSuppressed(primaryFailure)
                 throw backupFailure
             }
         }
         if(model==null) {
             val renewed=playbackSession.freshProfile(http)
-            return preloadPlayback(renewed,id,maxQuality)
+            return singleEpisodePlayback(renewed,id,maxQuality)
         }
         return try { streamFromModel(model,maxQuality) } catch(_: IncompatiblePlaybackCodecException) {
-            preloadPlayback(identity,id,maxQuality)
+            singleEpisodePlayback(identity,id,maxQuality)
         }
     }
 
-    private fun readPlaybackModel(request: Signer.Request, id: String, grouped: Boolean=false): JSONObject? {
+    private fun readPlaybackModel(request: Signer.Request, id: String, singleEpisode: Boolean=false): JSONObject? {
         RequestScope.ensureActive()
-        val response=text(request.url,request,client=playbackModelHttp,retry=false)
+        val response=text(request.url,request,client=playbackModelHttp,retry=false,honorEmptyBackoff=true)
         if(response.isBlank()) return null
         val result=try { JSONObject(response) }
         catch(error: org.json.JSONException) { throw IOException("播放接口返回格式异常",error) }
-        return playbackModel(result,id,grouped)
+        return playbackModel(result,id,singleEpisode)
     }
-    private fun playbackModel(result: JSONObject, id: String, grouped: Boolean=false): JSONObject {
+    private fun playbackModel(result: JSONObject, id: String, singleEpisode: Boolean=false): JSONObject {
         val sourceCode=result.optInt("Code",result.optInt("code",0))
         if(sourceCode!=0) throw ProviderPlaybackException(sourceCode)
         val outer=result.optJSONObject("data") ?: throw IOException("播放信息为空")
-        val map=(if(grouped) outer.optJSONObject("1004") else null) ?: outer.optJSONObject("video_model_data") ?: outer
-        val entry=map.optJSONObject(id) ?: throw IOException("片源未返回所选分集，请稍后重试")
+        val map=outer.optJSONObject("1004") ?: outer.optJSONObject("video_model_data") ?: outer
+        val entry=if(singleEpisode && outer.has("video_model")) outer else map.optJSONObject(id)
+        if(entry==null || listOf("video_id","vid").any { key -> entry.str(key).let { it.isNotEmpty() && it!=id } })
+            throw IOException("片源未返回所选分集，请稍后重试")
         return when(val rawModel=entry.opt("video_model")) {
             is JSONObject -> rawModel
             is String -> runCatching { JSONObject(rawModel) }.getOrElse { throw IOException("播放模型格式异常",it) }
             else -> throw IOException("片源未返回所选分集，请稍后重试")
         }
     }
-    private fun preloadPlayback(identity: PlaybackDeviceSession.Profile, id: String, maxQuality: Int): StreamInfo {
+    private fun singleEpisodePlayback(identity: PlaybackDeviceSession.Profile, id: String, maxQuality: Int): StreamInfo {
         RequestScope.ensureActive()
-        // The 7.4.5.32 request profile and preload body follow N3urda/hongguoTV#107.
-        val payload="""{"biz_param":{"detail_page_version":0,"device_level":2,"disable_digg_stat":false,"disable_video_relate_book":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024},"mixed_video_id_map":{"1004":["$id"]},"dr_scene":"preload"}""".toByteArray(Charsets.UTF_8)
+        // The current single-episode request follows N3urda/hongguoTV Kotlin 0.16.30.
+        val payload="""{"video_id":"$id","video_id_type":0,"device_level":4,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"video_platform":1024,"source":4,"from_video_id":""}""".toByteArray(Charsets.UTF_8)
         val compressed=java.io.ByteArrayOutputStream().also { out ->
             java.util.zip.GZIPOutputStream(out).use { it.write(payload) }
         }.toByteArray()
         fun requestModel(host: String): JSONObject? {
             RequestScope.ensureActive()
             val signed=playbackSigner.signPost(
-                "https://$host/novel/player/multi_video_model/preload/v1",
+                "https://$host/novel/player/video_model/v1/",
                 playbackProfile(identity),compressed,
             ).let { it.copy(headers=it.headers+mapOf(
                 "User-Agent" to playbackUserAgent,
                 "Accept" to "application/json", "Content-Encoding" to "gzip",
             )) }
-            return readPlaybackModel(signed,id,grouped=true)
+            return readPlaybackModel(signed,id,singleEpisode=true)
         }
         var preloadFailure: IOException?=null
         val primary=try { requestModel("reading.snssdk.com") } catch(error: IOException) {
@@ -473,7 +509,7 @@ class ContentRepository(
             null
         }
         val model=primary ?: try {
-            requestModel("api5-normal-hl.fqnovel.com") ?: throw IOException("播放接口返回为空，请稍后重试")
+            requestModel("api5-normal-lf.fqnovel.com") ?: throw IOException("播放接口返回为空，请稍后重试")
         } catch(error: IOException) {
             preloadFailure?.takeIf { it!==error }?.let(error::addSuppressed)
             throw error
@@ -622,8 +658,8 @@ class ContentRepository(
 
     private fun playbackProfile(identity: PlaybackDeviceSession.Profile) = linkedMapOf(
         "aid" to "8662", "app_name" to "novelread",
-        "version_code" to "74532", "version_name" to "7.4.5.32", "update_version_code" to "74532",
-        "manifest_version_code" to "74532", "os" to "android", "ssmix" to "a",
+        "version_code" to "74732", "version_name" to "7.4.7.32", "update_version_code" to "74732",
+        "manifest_version_code" to "74732", "os" to "android", "ssmix" to "a",
         "channel" to "update_64", "device_platform" to "android", "device_type" to "25053RT47C",
         "device_brand" to "Redmi", "os_version" to "16", "os_api" to "36",
         "ac" to "wifi", "language" to "zh", "host_abi" to "arm64-v8a",

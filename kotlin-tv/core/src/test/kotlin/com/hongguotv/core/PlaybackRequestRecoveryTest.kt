@@ -8,6 +8,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import java.io.IOException
 import java.net.SocketTimeoutException
 import javax.net.ssl.SSLPeerUnverifiedException
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -28,6 +29,7 @@ class PlaybackRequestRecoveryTest {
         assertEquals("https://example.test/video", result.url)
         assertEquals("333", request.url.queryParameter("device_id"))
         assertEquals("444", request.url.queryParameter("iid"))
+        assertEquals("74732", request.url.queryParameter("manifest_version_code"))
         val timestamp = request.header("x-khronos")
         assertNotNull("playback needs its own signature", timestamp)
         val ticket = request.url.queryParameter("_rticket")!!.toLong()
@@ -42,19 +44,20 @@ class PlaybackRequestRecoveryTest {
     }
 
     @Test
-    fun emptyPrimaryResponseTriesCurrentPreloadEndpoint() {
+    fun emptyPrimaryResponseTriesCurrentSingleEpisodeEndpoint() {
         val paths = mutableListOf<String>()
         val http = client { request ->
             assertEquals(if (request.method == "GET") "api5-normal-sinfonlineb.fqnovel.com" else "reading.snssdk.com", request.url.host)
             paths += request.url.encodedPath
-            if (request.method == "POST") model else ""
+            if (request.method == "POST") JSONObject().put("code",0)
+                .put("data",JSONObject(model).getJSONObject("data").getJSONObject("123")).toString() else ""
         }
         assertEquals("https://example.test/video", ContentRepository(http, playbackSession = session).stream("123").url)
-        assertEquals(listOf("/reading/bookapi/video_tab/multi_video_model/v1/", "/novel/player/multi_video_model/preload/v1"), paths)
+        assertEquals(listOf("/reading/bookapi/video_tab/multi_video_model/v1/", "/novel/player/video_model/v1/"), paths)
     }
 
     @Test
-    fun emptyOrTransientPreloadUsesSignedHlPreloadForTheSameEpisode() {
+    fun emptyOrTransientSingleModelUsesTheLfHostForTheSameEpisode() {
         for (failure in listOf(null, SocketTimeoutException("test timeout"))) {
             val requests = mutableListOf<Request>()
             val http = client { request ->
@@ -62,12 +65,12 @@ class PlaybackRequestRecoveryTest {
                 when (request.url.host) {
                     "api5-normal-sinfonlineb.fqnovel.com" -> ""
                     "reading.snssdk.com" -> failure?.let { throw it } ?: ""
-                    "api5-normal-hl.fqnovel.com" -> model
+                    "api5-normal-lf.fqnovel.com" -> model
                     else -> error("unexpected host ${request.url.host}")
                 }
             }
             assertEquals("https://example.test/video", ContentRepository(http, playbackSession = session).stream("123").url)
-            assertEquals(listOf("api5-normal-sinfonlineb.fqnovel.com", "reading.snssdk.com", "api5-normal-hl.fqnovel.com"), requests.map { it.url.host })
+            assertEquals(listOf("api5-normal-sinfonlineb.fqnovel.com", "reading.snssdk.com", "api5-normal-lf.fqnovel.com"), requests.map { it.url.host })
             val first = requests[1]
             val fallback = requests[2]
             assertEquals("POST", fallback.method)
@@ -155,5 +158,18 @@ class PlaybackRequestRecoveryTest {
             scope.run { ContentRepository(http, playbackSession = session).stream("123") }
         }
         assertEquals(listOf("GET"), requests)
+    }
+
+    @Test
+    fun emptyModelWithServerBackoffDoesNotSwitchHosts() {
+        val requests=mutableListOf<String>()
+        val http=OkHttpClient.Builder().addInterceptor { chain ->
+            requests+=chain.request().url.host
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("fixture").header("Retry-After","30").body("".toResponseBody()).build()
+        }.build()
+        val error=assertThrows(HttpStatusException::class.java) { ContentRepository(http,playbackSession=session).stream("123") }
+        assertEquals("30",error.retryAfter)
+        assertEquals(listOf("api5-normal-sinfonlineb.fqnovel.com"),requests)
     }
 }

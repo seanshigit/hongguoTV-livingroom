@@ -27,8 +27,8 @@ class PlaybackProtocolTest {
             assertEquals("GET", request.method)
             assertEquals("/reading/bookapi/video_tab/multi_video_model/v1/", request.url.encodedPath)
             assertEquals("123", request.url.queryParameter("video_id"))
-            assertEquals("74532", request.url.queryParameter("version_code"))
-            assertEquals("7.4.5.32", request.url.queryParameter("version_name"))
+            assertEquals("74732", request.url.queryParameter("version_code"))
+            assertEquals("7.4.7.32", request.url.queryParameter("version_name"))
             assertEquals("update_64", request.url.queryParameter("channel"))
             assertEquals("25053RT47C", request.url.queryParameter("device_type"))
             assertEquals("16", request.url.queryParameter("os_version"))
@@ -58,8 +58,8 @@ class PlaybackProtocolTest {
             requests += request
             if (request.method == "GET") "" else {
                 assertEquals("reading.snssdk.com", request.url.host)
-                assertEquals("/novel/player/multi_video_model/preload/v1", request.url.encodedPath)
-                assertEquals("74532", request.url.queryParameter("version_code"))
+                assertEquals("/novel/player/video_model/v1/", request.url.encodedPath)
+                assertEquals("74732", request.url.queryParameter("version_code"))
                 assertEquals("gzip", request.header("Content-Encoding"))
                 assertNull(request.header("x-argus"))
                 assertNull(request.header("x-ladon"))
@@ -68,9 +68,8 @@ class PlaybackProtocolTest {
                 val compressed = Buffer().also { request.body!!.writeTo(it) }.readByteArray()
                 assertEquals(digest("MD5", compressed).hex().uppercase(), request.header("x-ss-stub"))
                 val json = GZIPInputStream(ByteArrayInputStream(compressed)).use { JSONObject(String(it.readBytes(), Charsets.UTF_8)) }
-                assertEquals("preload", json.getString("dr_scene"))
-                assertEquals(2, json.getJSONObject("biz_param").getInt("device_level"))
-                assertEquals("123", json.getJSONObject("mixed_video_id_map").getJSONArray("1004").getString(0))
+                assertEquals(4, json.getInt("device_level"))
+                assertEquals("123", json.getString("video_id"))
                 model
             }
         }

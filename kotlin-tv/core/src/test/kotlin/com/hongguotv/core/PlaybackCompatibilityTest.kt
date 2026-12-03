@@ -46,7 +46,7 @@ class PlaybackCompatibilityTest {
             } else {
                 assertEquals("POST", request.method)
                 assertEquals("reading.snssdk.com", request.url.host)
-                assertEquals("/novel/player/multi_video_model/preload/v1", request.url.encodedPath)
+                assertEquals("/novel/player/video_model/v1/", request.url.encodedPath)
                 for (field in listOf("iid", "device_id", "cdid", "aid", "version_code", "version_name", "channel", "device_type", "os_version")) {
                     assertEquals(field, requests.first().url.queryParameter(field), request.url.queryParameter(field))
                 }
@@ -60,14 +60,12 @@ class PlaybackCompatibilityTest {
                 val compressed = Buffer().also { request.body!!.writeTo(it) }.readByteArray()
                 assertEquals(digest("MD5", compressed).hex().uppercase(), request.header("x-ss-stub"))
                 val payload = GZIPInputStream(compressed.inputStream()).use { JSONObject(String(it.readBytes(), Charsets.UTF_8)) }
-                assertEquals("preload", payload.getString("dr_scene"))
-                assertEquals("123", payload.getJSONObject("mixed_video_id_map").getJSONArray("1004").getString(0))
-                val biz = payload.getJSONObject("biz_param")
-                assertEquals(2, biz.getInt("device_level"))
-                assertTrue(biz.getBoolean("need_all_video_definition"))
-                assertFalse(biz.getBoolean("disable_video_relate_book"))
-                assertFalse(biz.getBoolean("need_mp4_align"))
-                assertFalse(biz.getBoolean("use_os_player"))
+                assertEquals("123", payload.getString("video_id"))
+                assertEquals(4, payload.getInt("device_level"))
+                assertEquals(4, payload.getInt("source"))
+                assertTrue(payload.getBoolean("need_all_video_definition"))
+                assertFalse(payload.getBoolean("need_mp4_align"))
+                assertFalse(payload.getBoolean("use_os_player"))
                 val timestamp = request.header("x-khronos")!!.toInt()
                 assertEquals(5, decode64(request.header("x-medusa")!!).i32(0, true) xor timestamp)
                 assertTrue(decode64(request.header("x-helios")!!).size > 16)
@@ -93,7 +91,7 @@ class PlaybackCompatibilityTest {
             requests += request
             when (request.url.encodedPath) {
                 "/reading/bookapi/video_tab/multi_video_model/v1/" -> ""
-                "/novel/player/multi_video_model/preload/v1" -> response(initial, grouped = true, encoded = true)
+                "/novel/player/video_model/v1/" -> response(initial, grouped = true, encoded = true)
                 "/vod" -> {
                     assertEquals("1", request.url.queryParameter("codec_type"))
                     assertEquals("opaque", request.url.queryParameter("ticket"))
@@ -175,6 +173,6 @@ class PlaybackCompatibilityTest {
             if (request.method == "GET") "" else response(model(row("bytevc2")))
         }, playbackSession = PlaybackDeviceSession { DeviceRegister.Registered("333", "444") })
         assertThrows(IOException::class.java) { repo.stream("123") }
-        assertEquals(listOf("/reading/bookapi/video_tab/multi_video_model/v1/", "/novel/player/multi_video_model/preload/v1"), paths)
+        assertEquals(listOf("/reading/bookapi/video_tab/multi_video_model/v1/", "/novel/player/video_model/v1/"), paths)
     }
 }
