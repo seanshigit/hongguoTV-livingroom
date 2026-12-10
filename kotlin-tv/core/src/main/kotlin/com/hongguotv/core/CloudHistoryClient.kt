@@ -24,16 +24,19 @@ object CloudSyncDiagnostics {
         "云端历史条目无效", "云端历史编号无效", "云端历史进度无效", "云端历史分页未完整读取",
         "云端进度缺少列表", "云端进度条目无效", "云端播放位置无效", "剧集资料响应无效",
         "播放进度无效", "本机记录保存失败", "登录账号已变化，请重新扫码",
+        "云端收藏响应无效", "云端收藏数据格式已变化", "云端收藏夹数据格式已变化", "剧集编号无效",
     )
     fun describe(problem: Throwable): String = when (problem) {
         is java.net.SocketTimeoutException -> "网络请求超时"
         is java.net.UnknownHostException -> "无法解析服务器地址"
         is javax.net.ssl.SSLException -> "安全连接失败"
         is IOException -> problem.message?.takeIf { it in approved || it.matches(Regex("云端账号接口连接失败（HTTP [0-9]{3}）")) ||
-            it.matches(Regex("云端(历史|进度|系列)接口错误（代码 -?[0-9]{1,10}）")) } ?: "网络或数据异常"
+            it.matches(Regex("云端(历史|进度|系列|收藏|收藏夹)接口错误（代码 -?[0-9]{1,10}）")) } ?: "网络或数据异常"
         else -> "数据处理异常"
     }
 }
+
+private class AccountEndpointStatusException(val statusCode: Int, message: String) : IOException(message)
 
 /** Official history endpoints; session cookies never follow redirects or leave the fixed API host. */
 class CloudHistoryClient(
@@ -43,8 +46,16 @@ class CloudHistoryClient(
     private val http = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).followRedirects(false).followSslRedirects(false).build()
     private val signer = Signer()
     private val host = "https://api5-normal-lq.fqnovel.com"
+    private val accountHost = "https://api5-normal-sinfonlinea.fqnovel.com"
     private val permitted = setOf("/passport/account/info/v2/", "/reading/bookapi/plan/v", "/novel/player/multi_video_detail/preload/v1", "/reading/bookapi/read_history/list/v", "/reading/bookapi/read_progress/get/v",
         "/reading/bookapi/read_history/update/v", "/reading/bookapi/read_progress/upload/v")
+    private val accountPermitted = setOf(
+        "/reading/bookapi/bookshelf/video/list/v1/",
+        "/reading/bookapi/bookshelf/video/info/v1/",
+        "/reading/distribution/bookshelf_folder/list/v1/",
+        "/reading/distribution/bookshelf_folder/detail/v1/",
+        "/reading/bookapi/bookshelf/video/update/v1/",
+    )
     private val idPattern = Regex("[1-9][0-9]{0,29}")
     private var verified = false
     private fun confirmedZero(value: Any?): Boolean = when (value) {
@@ -258,5 +269,262 @@ class CloudHistoryClient(
             .put("is_listen_mode", false).put("is_local_book", false).put("listen_and_read", false)
             .put("page_index", 0).put("page_progress_rate", 0).put("paragraph_offset", 0).put("tone_id", 0)
         call("/reading/bookapi/read_progress/upload/v", value = JSONObject().put("books", JSONArray().put(item)))
+    }
+
+    private fun callAccount(
+        path: String,
+        query: Map<String, String> = emptyMap(),
+        value: JSONObject? = null,
+        retryOnConnectionFailure: Boolean = true,
+    ): JSONObject {
+        require(path in accountPermitted)
+        val isWrite = value != null
+        val versionCode = if (isWrite) "73932" else "72232"
+        val versionName = if (isWrite) "7.3.9.32" else "7.2.2.32"
+        val values = session.device.toMutableMap()
+        listOf("version_code", "manifest_version_code", "update_version_code", "pv_player").forEach { values[it] = versionCode }
+        values["version_name"] = versionName
+        values.putAll(query)
+        val bytes = value?.toString()?.toByteArray(Charsets.UTF_8)
+        val signed = signer.sign(accountHost + path, values, bytes)
+        val request = Request.Builder().url(signed.url)
+        signed.headers.forEach { (key, header) -> request.header(key, header) }
+        request.header("User-Agent", VendorConstants.APP_UA.replace("/72232", "/$versionCode"))
+            .header("Accept", "application/json").header("Cookie", session.cookieHeader)
+            .header("x-ss-dp", "8662").header("x-tt-store-region", "cn").header("x-tt-store-region-src", "did")
+        if (bytes != null) request.post(bytes.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        val transport = if (retryOnConnectionFailure) http else http.newBuilder().retryOnConnectionFailure(false).build()
+        return RequestScope.execute(transport.newCall(request.build())) { response ->
+            if (response.code != 200) throw AccountEndpointStatusException(response.code, "云端账号接口连接失败（HTTP ${response.code}）")
+            val serverTime = response.header("Date")?.let { header -> runCatching {
+                java.time.ZonedDateTime.parse(header, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+            }.getOrNull() }
+            if (serverTime != null && kotlin.math.abs(System.currentTimeMillis() - serverTime) > 5 * 60_000) throw CloudClockException()
+            val body = response.body ?: throw IOException("云端账号响应为空")
+            val output = ByteArrayOutputStream(); val buffer = ByteArray(8192)
+            body.byteStream().use { input ->
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    if (output.size() + n > 4 * 1024 * 1024) throw IOException("云端账号响应过大")
+                    output.write(buffer, 0, n)
+                }
+            }
+            val result = try { JSONObject(output.toString("UTF-8")) } catch (_: Exception) { throw IOException("云端收藏响应无效") }
+            val data = result.optJSONObject("data")
+            if (!confirmedZero(result.opt("code")) || (data?.has("error_code") == true && !confirmedZero(data.opt("error_code")))) {
+                val codeValue = if (!confirmedZero(result.opt("code"))) result.opt("code") else data?.opt("error_code")
+                val code = codeValue?.toString()?.takeIf { it.matches(Regex("-?[0-9]{1,10}")) }
+                val operation = if (path.contains("bookshelf_folder")) "收藏夹" else "收藏"
+                if (code == null) throw IOException("云端未确认同步，请重试")
+                throw IOException("云端${operation}接口错误（代码 $code）")
+            }
+            result
+        }
+    }
+
+    fun readFavorites(): List<CloudFavorite> {
+        verifyIdentity()
+        val shelfRows = readShelfFavorites()
+        var folderRows = emptyList<CloudFavorite>()
+        var folderError: IOException? = null
+        try {
+            folderRows = readFolderFavorites()
+        } catch (error: IOException) {
+            RequestScope.ensureActive()
+            folderError = error
+        }
+        val merged = mergeFavorites(shelfRows, folderRows)
+        if (merged.isEmpty() && folderError != null &&
+            (folderError as? AccountEndpointStatusException)?.statusCode !in listOf(404, 405)
+        ) {
+            throw folderError
+        }
+        return merged
+    }
+
+    private fun readShelfFavorites(): List<CloudFavorite> {
+        var listError: IOException? = null
+        try {
+            val params = mapOf("target_user_id" to session.userId)
+            val rows = parseFavorites(callAccount("/reading/bookapi/bookshelf/video/list/v1/", params))
+            if (rows.isNotEmpty()) return rows
+        } catch (error: IOException) {
+            RequestScope.ensureActive()
+            listError = error
+        }
+        return try {
+            parseFavorites(callAccount("/reading/bookapi/bookshelf/video/info/v1/"))
+        } catch (error: IOException) {
+            throw listError ?: error
+        }
+    }
+
+    private fun readFolderFavorites(): List<CloudFavorite> {
+        data class FolderMeta(val id: String, val name: String)
+        val folders = mutableListOf<FolderMeta>()
+        var offset = 0
+        for (page in 0 until 10) {
+            RequestScope.ensureActive()
+            val raw = callAccount(
+                "/reading/distribution/bookshelf_folder/list/v1/",
+                value = JSONObject().put("offset", offset).put("count", 50).put("preview_items_limit", 4).put("has_detail", true),
+            )
+            val data = raw.optJSONObject("data") ?: break
+            val rows = data.optJSONArray("folders") ?: JSONArray()
+            for (i in 0 until rows.length()) {
+                val row = rows.optJSONObject(i) ?: continue
+                val id = row.str("folder_id_str").ifBlank { row.str("folder_id") }
+                val name = org.jsoup.Jsoup.parse(row.str("folder_name").ifBlank { row.str("name") }).text().trim().take(80)
+                if (idPattern.matches(id) && name.isNotBlank()) folders += FolderMeta(id, name)
+            }
+            if (data.optBoolean("has_more", false) != true) break
+            val next = data.optInt("next_offset", -1)
+            if (next <= offset) break
+            offset = next
+        }
+        val items = mutableListOf<CloudFavorite>()
+        for (folder in folders) {
+            var itemOffset = 0
+            for (page in 0 until 10) {
+                RequestScope.ensureActive()
+                val raw = callAccount(
+                    "/reading/distribution/bookshelf_folder/detail/v1/",
+                    value = JSONObject().put("folder_id", BigInteger(folder.id)).put("offset", itemOffset).put("limit", 50).put("has_detail", true),
+                )
+                val data = raw.optJSONObject("data") ?: break
+                val list = data.optJSONArray("items") ?: JSONArray()
+                for (i in 0 until list.length()) {
+                    parseFolderItem(list.optJSONObject(i) ?: continue, folder.id, folder.name)?.let { items += it }
+                }
+                if (data.optBoolean("has_more", false) != true) break
+                val next = data.optInt("next_offset", -1)
+                if (next <= itemOffset) break
+                itemOffset = next
+            }
+        }
+        return items
+    }
+
+    internal fun parseFavorites(raw: JSONObject): List<CloudFavorite> {
+        val data = raw.optJSONObject("data") ?: return emptyList()
+        if (!data.has("video_shelf_info")) throw IOException("云端收藏数据格式已变化")
+        if (data.isNull("video_shelf_info")) return emptyList()
+        val rows = data.optJSONArray("video_shelf_info") ?: throw IOException("云端收藏数据格式已变化")
+        val parsed = rows.objects().mapNotNull { row ->
+            val video = row.optJSONObject("video_data") ?: row
+            val id = video.str("series_id_str").ifBlank { video.str("series_id") }
+                .ifBlank { row.str("series_id_str").ifBlank { row.str("series_id") } }
+                .ifBlank { row.str("book_id_str").ifBlank { row.str("book_id") } }
+            val title = row.str("series_title").ifBlank { video.str("title") }.ifBlank { row.str("book_name") }
+            if (!id.matches(Regex("[0-9]{1,30}")) || title.isBlank()) return@mapNotNull null
+            val cleanTitle = org.jsoup.Jsoup.parse(title).text().trim().ifBlank { "剧集 $id" }.take(200)
+            val coverUrl = cover(
+                row.str("series_cover_url")
+                    .ifBlank { video.str("cover").ifBlank { video.str("cover_url").ifBlank { video.str("thumb_url") } } }
+                    .ifBlank { row.str("thumb_url") }
+            )
+            val count = maxOf(video.optInt("episode_cnt"), video.optInt("episode_count"), row.optInt("episode_cnt"))
+            val intro = org.jsoup.Jsoup.parse(
+                row.str("series_intro").ifBlank { video.str("video_desc") }.ifBlank { row.str("abstract") }
+            ).text().trim()
+            val tags = runCatching {
+                JSONArray(row.str("category_schema")).objects().map { it.str("name") }.filter(String::isNotBlank).take(5).joinToString(" · ")
+            }.getOrDefault("").ifBlank { video.str("category") }
+            val stamp = epoch(maxOf(row.optLong("collect_time", 0L), row.optLong("modify_time", 0L)).coerceAtLeast(0L))
+            CloudFavorite(
+                series = Series(id, cleanTitle, coverUrl, intro, if (count > 0) "全 $count 集" else "", tags),
+                collectedAt = stamp,
+            )
+        }
+        return parsed.sortedByDescending { it.collectedAt }.distinctBy { it.series.id }
+    }
+
+    private fun parseFolderItem(row: JSONObject, folderId: String, folderName: String): CloudFavorite? {
+        val videoDetail = row.optJSONObject("video_detail")
+        val videoData = videoDetail?.optJSONObject("video_data")
+        val id = listOfNotNull(videoData, videoDetail, row)
+            .firstNotNullOfOrNull { src ->
+                listOf("series_id_str", "series_id", "book_id_str", "book_id")
+                    .map { src.str(it) }
+                    .firstOrNull { it.matches(Regex("[0-9]{1,30}")) }
+            } ?: return null
+        val title = listOf(
+            row.str("series_title"), row.str("book_name"), row.str("title"),
+            videoDetail?.str("series_title").orEmpty(), videoDetail?.str("book_name").orEmpty(), videoDetail?.str("title").orEmpty(),
+            videoData?.str("title").orEmpty(), videoData?.str("book_name").orEmpty(), videoData?.str("series_title").orEmpty(),
+        ).firstOrNull { it.isNotBlank() }?.let { org.jsoup.Jsoup.parse(it).text().trim().take(200) } ?: "剧集 $id"
+        val coverUrl = cover(
+            listOf(
+                row.str("series_cover_url"), row.str("thumb_url"), row.str("cover_url"), row.str("cover"),
+                videoDetail?.str("series_cover_url").orEmpty(), videoDetail?.str("thumb_url").orEmpty(),
+                videoDetail?.str("cover_url").orEmpty(), videoDetail?.str("cover").orEmpty(),
+                videoData?.str("cover").orEmpty(), videoData?.str("cover_url").orEmpty(), videoData?.str("thumb_url").orEmpty(),
+            ).firstOrNull { it.isNotBlank() }.orEmpty()
+        )
+        val count = maxOf(
+            row.optInt("episode_cnt"), row.optInt("episode_count"),
+            videoDetail?.optInt("episode_cnt") ?: 0, videoDetail?.optInt("episode_count") ?: 0,
+            videoData?.optInt("episode_cnt") ?: 0, videoData?.optInt("episode_count") ?: 0,
+        )
+        val intro = org.jsoup.Jsoup.parse(
+            videoDetail?.str("series_intro").orEmpty().ifBlank { videoData?.str("video_desc").orEmpty() }
+        ).text().trim()
+        return CloudFavorite(
+            series = Series(id, title, coverUrl, intro, if (count > 0) "全 $count 集" else ""),
+            collectedAt = 0L,
+            folderId = folderId,
+            folderName = folderName,
+        )
+    }
+
+    internal fun mergeFavorites(shelfRows: List<CloudFavorite>, folderRows: List<CloudFavorite>): List<CloudFavorite> {
+        val byId = linkedMapOf<String, CloudFavorite>()
+        for (row in shelfRows + folderRows) {
+            val existing = byId[row.series.id]
+            if (existing == null) {
+                byId[row.series.id] = row
+            } else {
+                val mergedSeries = existing.series.copy(
+                    cover = existing.series.cover.ifBlank { row.series.cover },
+                    badge = existing.series.badge.ifBlank { row.series.badge },
+                    description = existing.series.description.ifBlank { row.series.description },
+                    tags = existing.series.tags.ifBlank { row.series.tags },
+                )
+                byId[row.series.id] = existing.copy(
+                    series = mergedSeries,
+                    collectedAt = maxOf(existing.collectedAt, row.collectedAt),
+                    folderId = existing.folderId.ifBlank { row.folderId },
+                    folderName = existing.folderName.ifBlank { row.folderName },
+                )
+            }
+        }
+        return byId.values.sortedByDescending { it.collectedAt }
+    }
+
+    fun setFavorite(seriesId: String, add: Boolean) {
+        if (!idPattern.matches(seriesId)) throw IOException("剧集编号无效")
+        verifyIdentity()
+        val entry = JSONObject()
+            .put("book_id", seriesId)
+            .put("book_type", 2)
+            .put("modify_time", System.currentTimeMillis())
+            .put("video_shelf_operate_type", if (add) 0 else 1)
+        if (!add) entry.put("group_name", "")
+        val body = JSONObject()
+            .put("is_cancelled", false)
+            .put("update_bookshelf_video_list", JSONArray().put(entry))
+        if (add) {
+            body.put(
+                "shark_extra",
+                JSONObject()
+                    .put("enter_from", "MainFragmentActivity")
+                    .put("previous_page", "")
+                    .put("page_list", "MainFragmentActivity")
+                    .put("is_active_behavior", "true")
+                    .put("inactive_type", "0"),
+            )
+        }
+        callAccount("/reading/bookapi/bookshelf/video/update/v1/", value = body, retryOnConnectionFailure = false)
     }
 }

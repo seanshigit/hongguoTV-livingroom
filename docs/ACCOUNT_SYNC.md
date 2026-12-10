@@ -1,23 +1,18 @@
-# 红果账号同步接入调查（2026-09-22）
+# 红果账号登录与云端同步说明
 
-用户目标：用本人抖音账号登录红果，在电视端同步红果收藏、观看历史及续播位置。保持用户只安装 APK、无需自行部署服务。
+用户目标：用本人红果/抖音账号扫码登录红果 TV，在电视端同步红果云端收藏（含收藏夹）、观看历史及续播位置，同时保持纯 APK 安装，无需自行部署服务端。
 
-## 当前结论
+## 当前实现
 
-本轮没有实现红果登录或云端同步。缺少经过验证的红果用户授权、账号映射、收藏和进度读写接口；普通抖音 OAuth 授权不能作为这些权限已获授予的证据。不得将头像或昵称获取成功标记为“红果已登录/已同步”。
-
-- 当前客户端 `ContentRepository` 使用游客内容请求，搜索参数 `user_is_login=0`；`Library` 的收藏和进度在本机 SharedPreferences，没有平台账户会话。
-- 检查红果官网首页、首页直接引用的三个业务脚本，未找到登录入口或账户同步实现。范围仅限这些公开资源，不能据此推断平台没有内部或合作接口。
-- [抖音 SDK 概述](https://open.douyin.com/platform/resource/docs/develop/summarize/sdk) 描述抖音授权和获取公开用户资料；更多数据能力需对应申请。未找到明确开放红果收藏和观看进度的 scope。
-- [抖音网站 OAuth 文档](https://open.douyin.com/platform/resource/docs/develop/permission/web/oauth2) 要求注册开发者配置 ClientKey / ClientSecret，通过授权码交换令牌，并提示应用密钥放在客户端不安全。项目当前未配置该应用的平台注册凭据，不能挪用红果官方 App 的身份和应用密钥来声称已授权。
-- 本轮没有收集用户密码、验证码、Cookie 或令牌，没有登录或改动用户的平台收藏和进度。
-
-## 接通所需证据
-
-1. 平台允许此应用使用的授权方式、ClientKey、应用包名/签名配置，以及是否必须有服务端保管应用密钥。只有可安全运行于客户端的授权流才能直接保持纯 APK；服务端必需时必须另行明确托管方案，不能将密钥塞入 APK。
-2. 抖音身份到红果账户的受支持映射及用户数据授权范围。
-3. 收藏分页、历史与精确播放进度读取接口，含字段定义、权限错误及会话过期行为。
-4. 先完成本人真实账号只读验证，再接入收藏和进度写回。双端冲突按更新时间与明确的播放会话处理；不能简单取最大集数，避免覆盖用户重新观看较早集的意图。
-5. 退出、过期、换号测试；按平台账号隔离缓存，保留并区分既有本地游客记录，避免串号。
-
-账号功能依赖上述平台接入条件，不是只增加一个 UI 登录按钮即可交付。新版本中的“手机输入”二维码仅发送局域网搜索词；“版本与更新”二维码仅打开 GitHub Release 页面，都不是红果账号登录。
+1. **红果官网扫码登录（`QrLoginClient.kt`）**
+   - 通过 `https://hongguoduanju.com/passport/web/get_qrcode/` 与 `check_qrconnect/` 完成手机红果 App 扫码确认登录，获取会话 Cookie 并调用 `/passport/account/info/v2/` 校验 `user_id`；
+   - 会话凭据通过 Android Keystore AES-GCM 加密保存在 `AccountVault`（`official-account-v1`）中，请求严格锁定官方 HTTPS 域名且禁止重定向与 Cookie 泄漏。
+2. **观看历史与续播进度同步（`CloudHistoryClient.kt` / `CloudHistoryState.kt`）**
+   - 读取 `/reading/bookapi/read_history/list/v` 与 `/reading/bookapi/read_progress/get/v`，并将电视端播放进度通过 `/reading/bookapi/read_history/update/v` 与 `/reading/bookapi/read_progress/upload/v` 写回云端；
+   - 支持本地防抖队列与剧集元数据（`plan/v` / `multi_video_detail/preload/v1`）补全，按账号 `userId` 哈希隔离存储于 `official-history-v1`，退出登录立即切回游客本地记录。
+3. **云端收藏与官方收藏夹同步（`CloudHistoryClient.kt` / `CloudFavoritesState.kt`）**
+   - 书架主接口优先读取 `/reading/bookapi/bookshelf/video/list/v1/?target_user_id=<uid>`，空结果或异常时回退 `/reading/bookapi/bookshelf/video/info/v1/`（`code: 0, data: null` 按空书架处理）；
+   - 官方收藏夹读取 `POST /reading/distribution/bookshelf_folder/list/v1/` 与 `POST /reading/distribution/bookshelf_folder/detail/v1/`，合并去重并保留 19 位 `series_id` 精确字符串与所属收藏夹标签；
+   - 电视端收藏/取消收藏通过 `POST /reading/bookapi/bookshelf/video/update/v1/` 双向写回云端（支持离线队列待同步与登录后合并游客本地收藏），并在「收藏」页提供按官方收藏夹筛选。
+4. **电视端快捷入口**
+   - 「收藏」「最近观看」页顶部均提供直接的「扫码登录同步 / 红果账号」入口，「设置」页保留完整账号管理弹窗。

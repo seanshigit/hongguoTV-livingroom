@@ -64,9 +64,12 @@ class TvTools(private val activity: Activity) {
         val content=column()
         if(current.signedIn) {
             content.addView(label("已登录：${current.name}",18f))
+            val summary=label("云端收藏 ${current.favoritesCount} 部 · 观看记录 ${current.historyCount} 部",14f)
+            content.addView(summary)
             val status=label("",15f); content.addView(status)
             fun refresh() {
                 val state=manager.status()
+                summary.text="云端收藏 ${state.favoritesCount} 部 · 观看记录 ${state.historyCount} 部"
                 status.text=state.message + if(state.pending>0) " · 待同步 ${state.pending} 条" else ""
             }
             val actions=LinearLayout(activity)
@@ -75,13 +78,13 @@ class TvTools(private val activity: Activity) {
             }
             action("立即同步") { manager.requestSync() }
             action("合并本机记录") {
-                confirm("合并登录前的本机记录","较新的本机观看进度会合并到当前红果账号，并在同步时上传。",anchor) {
+                confirm("合并登录前的本机记录","较新的本机观看进度与本机收藏会合并到当前红果账号，并在同步时上传。",anchor) {
                     val count=runCatching { manager.importGuest() }.getOrNull()
                     Toast.makeText(activity,if(count==null) "记录无法合并，请稍后重试" else "已合并 $count 条本机记录",Toast.LENGTH_LONG).show()
                 }
             }
             action("退出登录") {
-                confirm("退出红果账号","退出后显示本机记录；该账号的待同步进度保留在本机。",anchor) {
+                confirm("退出红果账号","退出后恢复显示本机收藏与记录；该账号的待同步变更保留在本机。",anchor) {
                     manager.logout { ok -> Toast.makeText(activity,if(ok) "已退出红果账号" else "退出未完成，请重试",Toast.LENGTH_LONG).show() }
                 }
             }
@@ -92,7 +95,7 @@ class TvTools(private val activity: Activity) {
             actions.getChildAt(0).requestFocus()
             return
         }
-        content.addView(label("请打开手机红果短剧 App，使用扫一扫并在手机上确认登录。",16f))
+        content.addView(label("请打开手机红果短剧 App，使用扫一扫并在手机上确认登录，同步云端收藏（含收藏夹）与观看历史。",16f))
         val image=ImageView(activity).apply { contentDescription="红果账号登录二维码"; adjustViewBounds=true }
         content.addView(image,LinearLayout.LayoutParams(dp(200),dp(200)).apply { gravity=Gravity.CENTER_HORIZONTAL })
         val status=label("正在获取二维码…",15f); content.addView(status)

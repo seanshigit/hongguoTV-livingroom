@@ -20,6 +20,10 @@ interface AccountHistoryEvents {
     fun setWatched(id: String, value: Boolean)
 }
 
+interface AccountFavoriteEvents {
+    fun setFavorite(series: Series, add: Boolean)
+}
+
 /** Memory-only UI access; disk reads, JSON serialization and commits run on workers. */
 class Library(context: Context) {
     private companion object {
@@ -38,6 +42,9 @@ class Library(context: Context) {
     private var index: LibraryIndex? = null
     private var accountHistory: LibraryIndex? = null
     private var accountEvents: AccountHistoryEvents? = null
+    private var accountFavorites: MutableList<Series>? = null
+    private var accountFavoriteEvents: AccountFavoriteEvents? = null
+    private val accountFavoriteUpdates = mutableMapOf<String, FavoriteUpdate>()
     private val homes = mutableMapOf<ContentType, CatalogPage>()
     private val homeSavedAt = mutableMapOf<ContentType, Long>()
     private var loading = false
@@ -102,6 +109,18 @@ class Library(context: Context) {
         accountEvents = events
     }
     fun useGuestHistory() { accountHistory = null; accountEvents = null }
+    fun useAccountFavorites(favorites: List<Series>, events: AccountFavoriteEvents) {
+        val list = favorites.distinctBy { it.id }.toMutableList()
+        val ids = list.map { it.id }.toSet()
+        accountFavorites = list
+        accountFavoriteEvents = events
+        accountFavoriteUpdates.keys.retainAll(ids)
+    }
+    fun useGuestFavorites() {
+        accountFavorites = null
+        accountFavoriteEvents = null
+        accountFavoriteUpdates.clear()
+    }
     private fun put(key: String, value: Any?) { writes.submit(mapOf(key to { value })) }
     private fun persist(vararg keys: String) {
         val state = state()
@@ -121,8 +140,9 @@ class Library(context: Context) {
         }
         writes.submit(batch)
     }
-    fun favorites() = state().favorites()
-    fun favorite(id: String) = state().favorite(id)
+    fun favorites() = accountFavorites?.toList() ?: state().favorites()
+    fun guestFavorites() = state().favorites()
+    fun favorite(id: String) = accountFavorites?.any { it.id == id } ?: state().favorite(id)
     fun later() = state().later()
     fun queued(id: String) = state().queued(id)
     fun history(): List<WatchProgress> = historyState().history()
@@ -130,12 +150,22 @@ class Library(context: Context) {
     fun searches() = state().searches()
     fun watched(id: String) = historyState().watched(id)
     fun hidden() = state().hidden()
-    fun favoriteUpdate(id: String) = state().favoriteUpdate(id)
-    fun updatedFavorites() = state().updatedFavorites()
+    fun favoriteUpdate(id: String) = if (accountFavorites != null) accountFavoriteUpdates[id] else state().favoriteUpdate(id)
+    fun updatedFavorites() = if (accountFavorites != null) accountFavoriteUpdates.values.count { it.added > 0 } else state().updatedFavorites()
     fun favoriteLabel(id: String): String = favoriteUpdate(id)?.let {
         if (it.added > 0) "新增 ${it.added} 集 · 更新至 ${it.total} 集" else "更新至 ${it.total} 集"
     } ?: "尚未检查更新"
-    fun toggle(series: Series) = state().toggle(series).also { persist("favorites", "favoriteUpdates") }
+    fun toggle(series: Series): Boolean {
+        val remote = accountFavorites
+        if (remote != null) {
+            val existing = remote.indexOfFirst { it.id == series.id }
+            val added = existing < 0
+            if (added) remote.add(0, series) else { remote.removeAt(existing); accountFavoriteUpdates.remove(series.id) }
+            accountFavoriteEvents?.setFavorite(series, added)
+            return added
+        }
+        return state().toggle(series).also { persist("favorites", "favoriteUpdates") }
+    }
     fun toggleLater(series: Series) = state().toggleLater(series).also { persist("later") }
     fun save(progress: WatchProgress) {
         if (historyState().save(progress)) accountEvents?.checkpoint(progress) ?: persist("progress")
@@ -150,6 +180,13 @@ class Library(context: Context) {
     fun removeHistory(id: String) { historyState().removeHistory(id); accountEvents?.remove(id) ?: persist("progress", "watched") }
     fun clearHistory() { historyState().clearHistory(); accountEvents?.clear() ?: persist("progress", "watched") }
     fun observeFavorite(id: String, count: Int, now: Long, acknowledge: Boolean = false) {
+        if (accountFavorites != null) {
+            if (!favorite(id)) return
+            val previous = accountFavoriteUpdates[id]
+            val next = previous?.observe(count, now, acknowledge) ?: FavoriteUpdate.first(count, now)
+            if (previous != next) accountFavoriteUpdates[id] = next
+            return
+        }
         if (state().observeFavorite(id, count, now, acknowledge)) persist("favoriteUpdates")
     }
     fun cachedHome(type: ContentType): CatalogPage? {

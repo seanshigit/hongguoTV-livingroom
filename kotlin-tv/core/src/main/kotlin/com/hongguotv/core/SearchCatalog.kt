@@ -53,8 +53,11 @@ class SearchCatalog(
             val result=try { supplement.invoke(keyword,session.supplementPage,type) } catch(e: Exception) {
                 RequestScope.ensureActive()
                 session.supplementMore=false
-                notice="官网补充搜索暂不可用，结果可能不完整"
-                session.notice=notice
+                val blocked = e is WebsiteSearchBlockedException || (e is HttpStatusException && e.status == 444)
+                if (!blocked || session.pending.isEmpty()) {
+                    notice="官网补充搜索暂不可用，结果可能不完整"
+                    session.notice=notice
+                }
                 break
             }
             session.pending+=result.items.filter { session.seen.add(it.id) }
@@ -63,13 +66,27 @@ class SearchCatalog(
             if(result.hasMore && !session.supplementMore) notice="已达到公开片库安全分页上限，可换更具体的剧名继续查找"
         }
         if(page==1) {
+            fun expandRelated(expanded: String): List<Series> =
+                if (supplement != null) {
+                    try { supplement.invoke(expanded, 1, type).items }
+                    catch (e: Exception) {
+                        RequestScope.ensureActive()
+                        if (e is WebsiteSearchBlockedException || (e is HttpStatusException && e.status == 444)) {
+                            load(expanded, 1, type).items
+                        } else {
+                            throw e
+                        }
+                    }
+                } else {
+                    load(expanded, 1, type).items
+                }
             val season=seasonQuery(keyword)
             if(season!=null) {
                 val expansions=session.pending.mapNotNull { expandSeason(it,season) }
                     .filter { normalized(it)!=normalized(keyword) }.distinct().take(3)
                 for(expanded in expansions) {
                     RequestScope.ensureActive()
-                    val related=try { supplement?.invoke(expanded,1,type)?.items ?: load(expanded,1,type).items } catch(e: Exception) {
+                    val related=try { expandRelated(expanded) } catch(e: Exception) {
                         RequestScope.ensureActive()
                         continue
                     }
@@ -79,7 +96,7 @@ class SearchCatalog(
                 val root=normalized(keyword)
                 for((expanded,target) in nextSeasonQueries(session.pending,root)) {
                     RequestScope.ensureActive()
-                    val related=try { supplement?.invoke(expanded,1,type)?.items ?: load(expanded,1,type).items } catch(e: Exception) {
+                    val related=try { expandRelated(expanded) } catch(e: Exception) {
                         RequestScope.ensureActive()
                         continue
                     }
