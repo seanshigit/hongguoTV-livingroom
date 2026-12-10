@@ -110,6 +110,9 @@ class MainActivity: Activity() {
     private val favoriteBadges=mutableMapOf<String,TextView>()
     private var favoriteStatus: TextView?=null
     private var favoriteCheck: TextView?=null
+    private var favoriteFolderButton: TextView?=null
+    private var tabAccountButton: TextView?=null
+    private var favoriteFolderFilter: String?=null
     private var homeUpdates: TextView?=null
     private val resumeCards=mutableListOf<View>()
     private var episodePanel: EpisodePanel?=null
@@ -225,7 +228,13 @@ class MainActivity: Activity() {
         library=Library(this); playbackCache=PlaybackCache(File(cacheDir,"playback-v1")); artwork=ArtworkLoader(this); tvTools=TvTools(this); root=FrameLayout(this).apply { setBackgroundColor(bg) }; setContentView(root)
         account=OfficialAccountManager(this,library,{
             tvTools.refreshAccount()
+            val status=account.status()
             accountButton?.text=accountLabel()
+            tabAccountButton?.text=if(status.signedIn) "红果账号 · ${status.name}" else "扫码登录同步"
+            if(!status.signedIn || (favoriteFolderFilter!=null && favoriteFolderFilter!=CloudFavoritesState.UNFILED_FOLDER && favoriteFolderFilter !in status.folders)) {
+                favoriteFolderFilter=null
+            }
+            if(tab==3) favoriteStatus?.text=favoriteStatusText()
         },::refreshAccountHistory)
         updater=AppUpdater(this) { foreground && library.isLoaded && screen=="catalog" && !tvTools.showing }
         connectivity=getSystemService(ConnectivityManager::class.java)
@@ -258,7 +267,7 @@ class MainActivity: Activity() {
     private fun refreshAccountHistory() {
         if(!accountReady || !foreground || screen!="catalog") return
         if(tab==0 && collection==null) homeScreen?.updateShelves(homeShelves())
-        else if(tab==4 || collection=="resume") showCatalog()
+        else if(tab==3 || tab==4 || collection=="resume" || collection=="updates") showCatalog()
     }
     private fun applyPlaybackCacheLimit() {
         if(::playbackCache.isInitialized && ::library.isInitialized && library.isLoaded) {
@@ -297,7 +306,7 @@ class MainActivity: Activity() {
         homeScreen=null; selectionPreview=null; catalogScroll=null
         nav.clear(); typeButtons.clear(); searchInput=null; searchButton=null; searchStatus=null; searchActions.clear()
         historyManage=null; rankRefresh=null; rankSubtitle=null; collectionBack=null; favoriteBadges.clear()
-        favoriteStatus=null; favoriteCheck=null; homeUpdates=null; accountButton=null; resumeCards.clear()
+        favoriteStatus=null; favoriteCheck=null; favoriteFolderButton=null; tabAccountButton=null; homeUpdates=null; accountButton=null; resumeCards.clear()
         catalogCards.clear(); cardImages.clear()
     }
     private fun <T> work(action: ()->T,done: (T)->Unit,failed: (Throwable)->Unit) {
@@ -363,7 +372,10 @@ class MainActivity: Activity() {
         "updates" -> library.favorites().filter { (library.favoriteUpdate(it.id)?.added ?: 0)>0 }
         "resume" -> library.history().filterNot { library.watched(it.series.id) }.map { it.series }
         else -> if(collection?.startsWith("topic:")==true) DiscoveryShelves.from(collectionReturn?.items.orEmpty().filterNot { it.id in library.hidden() }).firstOrNull { "topic:${it.key}"==collection }?.items.orEmpty()
-            else if(tab==3) library.favorites() else library.history().map { it.series }
+            else if(tab==3) {
+                val status=account.status()
+                if(status.signedIn && favoriteFolderFilter!=null) account.favoritesForFolder(favoriteFolderFilter) else library.favorites()
+            } else library.history().map { it.series }
     }
     private fun showCatalog(load: Boolean=false,focusNav: Boolean=false,focusType: Boolean=false) {
         val previousSearch=if(tab==1 && catalog.isNotEmpty()) CatalogState(lastSearchPage,catalog,hasMore,ranking,loadedPages,catalogNotice,foundCount) else null
@@ -436,8 +448,29 @@ class MainActivity: Activity() {
             container.addView(rankSubtitle)
             nav.forEach { it.nextFocusDownId=rankRefresh!!.id }
         } else if(tab>2) {
+            val status=account.status()
             val heading=row().apply { setPadding(0,dp(14),0,dp(6)) }
             heading.addView(text(if(tab==3) "我的收藏" else "接着上次看",25f).apply { setTypeface(null,Typeface.BOLD) },lp(0,-2).apply { weight=1f })
+            if(tab==3 && status.signedIn && status.folders.isNotEmpty()) {
+                val filterLabel=when(favoriteFolderFilter) {
+                    null -> "全部"
+                    CloudFavoritesState.UNFILED_FOLDER -> "未分类"
+                    else -> favoriteFolderFilter!!
+                }
+                favoriteFolderButton=addButton(heading,"收藏夹：$filterLabel") {
+                    val labels=mutableListOf("全部")
+                    val values=mutableListOf<String?>(null)
+                    if(status.hasUnfiledFavorites) { labels+="未分类"; values+=CloudFavoritesState.UNFILED_FOLDER }
+                    status.folders.forEach { folder -> labels+=folder; values+=folder }
+                    tvTools.choose("筛选官方收藏夹",labels,favoriteFolderButton,{ index ->
+                        favoriteFolderFilter=values[index]
+                        page=1; catalogFocus=""; showCatalog()
+                    })
+                }.apply { nextFocusUpId=nav[tab].id }
+            }
+            tabAccountButton=addButton(heading,if(status.signedIn) "红果账号 · ${status.name}" else "扫码登录同步") {
+                tvTools.account(account,tabAccountButton)
+            }.apply { nextFocusUpId=nav[tab].id }
             if(tab==3) {
                 favoriteCheck=addButton(heading,"检查更新") { favoriteMonitor.check(force=true) }.apply { nextFocusUpId=nav[tab].id }
             }
@@ -450,8 +483,13 @@ class MainActivity: Activity() {
                 }.apply { nextFocusUpId=nav[tab].id }
             }
             container.addView(heading)
+            val headingButtons=listOfNotNull(favoriteFolderButton,tabAccountButton,favoriteCheck,historyManage)
+            headingButtons.firstOrNull()?.let { first -> nav.forEach { it.nextFocusDownId=first.id } }
             if(tab==3) {
-                favoriteStatus=text(favoriteMonitor.status,13f,muted).apply { setPadding(0,0,0,dp(6)) }; container.addView(favoriteStatus)
+                favoriteStatus=text(favoriteStatusText(),13f,muted).apply { setPadding(0,0,0,dp(6)) }; container.addView(favoriteStatus)
+            } else if(tab==4) {
+                val accountHint=if(status.signedIn) "云端已登录：${status.name} · ${status.message}" else "本机记录 · 点击右上角「扫码登录同步」同步红果观看历史"
+                container.addView(text(accountHint,13f,muted).apply { setPadding(0,0,0,dp(6)) })
             }
         }
         val body=column(); catalogBody=body; container.addView(body,lp(-1,0).apply { weight=1f })
@@ -553,7 +591,7 @@ class MainActivity: Activity() {
                 }
                 card.addView(text(item.title,14f).apply { maxLines=2; minLines=2; ellipsize=TextUtils.TruncateAt.END; setPadding(dp(3),dp(7),dp(3),0) },lp(-1,-2).apply { weight=1f })
                 val progress=if(tab==4 || collection=="resume") library.progress(item.id) else null
-                val badge=text(if(tab==3) library.favoriteLabel(item.id) else if(tab==2) position?.heat?.ifBlank { "热度暂无" } ?: "热度暂无" else if(progress!=null) if(library.watched(item.id)) "整剧已看完" else "第 ${progress.episodeIndex+1} 集 · ${formatTime(progress.position)}" else item.badge,12f,if(tab==2 || tab==3) accent else muted).apply { maxLines=1; minLines=1; minHeight=dp(19); ellipsize=TextUtils.TruncateAt.END; setPadding(dp(3),0,0,0) }
+                val badge=text(if(tab==3) favoriteBadgeText(item.id) else if(tab==2) position?.heat?.ifBlank { "热度暂无" } ?: "热度暂无" else if(progress!=null) if(library.watched(item.id)) "整剧已看完" else "第 ${progress.episodeIndex+1} 集 · ${formatTime(progress.position)}" else item.badge,12f,if(tab==2 || tab==3) accent else muted).apply { maxLines=1; minLines=1; minHeight=dp(19); ellipsize=TextUtils.TruncateAt.END; setPadding(dp(3),0,0,0) }
                 card.addView(badge,lp(-1,-2)); if(tab==3) favoriteBadges[item.id]=badge
                 card.setOnClickListener { catalogFocus=item.id; openDetail(item,tab==4 || collection=="resume" || collection=="updates") }
                 card.setOnLongClickListener { catalogFocus=item.id; quickActions(item,card); true }
@@ -585,11 +623,13 @@ class MainActivity: Activity() {
         cards.forEachIndexed { index,card ->
             card.nextFocusLeftId=if(index%count==0) card.id else cards[index-1].id
             card.nextFocusRightId=if(index%count==count-1 || index==cards.lastIndex) card.id else cards[index+1].id
-            card.nextFocusUpId=if(index<count) (searchInput?.id ?: collectionBack?.id ?: typeButtons[library.contentType]?.id ?: rankRefresh?.id ?: favoriteCheck?.id ?: historyManage?.id ?: resumeCards.getOrNull(minOf(index,2))?.id ?: nav[tab].id) else cards[index-count].id
+            card.nextFocusUpId=if(index<count) (searchInput?.id ?: collectionBack?.id ?: typeButtons[library.contentType]?.id ?: rankRefresh?.id ?: favoriteFolderButton?.id ?: tabAccountButton?.id ?: favoriteCheck?.id ?: historyManage?.id ?: resumeCards.getOrNull(minOf(index,2))?.id ?: nav[tab].id) else cards[index-count].id
             card.nextFocusDownId=if(index+count<cards.size) cards[index+count].id else if(index/count<cards.lastIndex/count) cards.last().id else next?.takeIf { it.isFocusable }?.id ?: prev?.takeIf { it.isFocusable }?.id ?: card.id
         }
-        nav.forEach { it.nextFocusDownId=if(tab==1 && inlineContentFilters()) searchInput!!.id else typeButtons[library.contentType]?.id ?: rankRefresh?.id ?: favoriteCheck?.id ?: historyManage?.id ?: cards.first().id }
+        nav.forEach { it.nextFocusDownId=if(tab==1 && inlineContentFilters()) searchInput!!.id else typeButtons[library.contentType]?.id ?: rankRefresh?.id ?: favoriteFolderButton?.id ?: tabAccountButton?.id ?: favoriteCheck?.id ?: historyManage?.id ?: cards.first().id }
         rankRefresh?.nextFocusDownId=cards.first().id
+        favoriteFolderButton?.nextFocusDownId=cards.first().id
+        tabAccountButton?.nextFocusDownId=cards.first().id
         historyManage?.nextFocusDownId=cards.first().id
         favoriteCheck?.nextFocusDownId=cards.first().id
         collectionBack?.nextFocusDownId=cards.first().id
@@ -634,8 +674,19 @@ class MainActivity: Activity() {
     }
     private fun selectionStatus(series: Series): String {
         val progress=library.progress(series.id)
-        return listOf(if(library.favorite(series.id)) "已收藏" else "",if(library.queued(series.id)) "稍后看" else "",
+        val folder=if(account.status().signedIn) account.favoriteFolder(series.id) else ""
+        return listOf(if(library.favorite(series.id)) (if(folder.isNotBlank()) "已收藏 · $folder" else "已收藏") else "",if(library.queued(series.id)) "稍后看" else "",
             if(library.watched(series.id)) "整剧已看完" else progress?.let { "上次第 ${it.episodeIndex+1} 集 · ${formatTime(it.position)}" }.orEmpty()).filter { it.isNotBlank() }.joinToString(" · ")
+    }
+    private fun favoriteBadgeText(id: String): String {
+        val folder=if(account.status().signedIn) account.favoriteFolder(id) else ""
+        val update=library.favoriteLabel(id)
+        return if(folder.isNotBlank()) "$folder · $update" else update
+    }
+    private fun favoriteStatusText(): String {
+        val status=account.status()
+        val accountHint=if(status.signedIn) "云端已登录：${status.name} · ${status.message}" else "未登录 · 点击右上角「扫码登录同步」同步红果收藏与进度"
+        return "${favoriteMonitor.status} · $accountHint"
     }
     private fun renderHome(body: LinearLayout,focusNav: Boolean,focusType: Boolean,loading: Boolean) {
         homeScreen?.let { homePosition=it.capturePosition() }
@@ -721,8 +772,8 @@ class MainActivity: Activity() {
     }
     private fun refreshFavoriteLabels() {
         if(screen!="catalog" || !library.isLoaded) return
-        favoriteBadges.forEach { (id,label) -> val value=library.favoriteLabel(id); if(label.text.toString()!=value) label.text=value }
-        favoriteStatus?.text=favoriteMonitor.status
+        favoriteBadges.forEach { (id,label) -> val value=favoriteBadgeText(id); if(label.text.toString()!=value) label.text=value }
+        favoriteStatus?.text=favoriteStatusText()
         favoriteCheck?.text=if(favoriteMonitor.running) "正在检查…" else "检查更新"
         homeUpdates?.text="收藏更新 ${library.updatedFavorites()} 部"
         val home=homeScreen
@@ -823,7 +874,7 @@ class MainActivity: Activity() {
         left.forEachIndexed { i,v -> v.nextFocusLeftId=v.id; v.nextFocusRightId=right.getOrNull(i)?.id ?: v.id }
         right.forEachIndexed { i,v -> v.nextFocusLeftId=left.getOrNull(i)?.id ?: v.id; v.nextFocusRightId=v.id }
         nav.forEach { it.nextFocusDownId=qualityButton.id }
-        parent.addView(text("红果 TV  /  ${BuildConfig.VERSION_NAME}    ·    登录红果账号可同步观看进度",12f,muted).apply { setPadding(dp(2),dp(18),0,dp(10)) })
+        parent.addView(text("红果 TV  /  ${BuildConfig.VERSION_NAME}    ·    登录红果账号可同步收藏与观看历史",12f,muted).apply { setPadding(dp(2),dp(18),0,dp(10)) })
         nav[tab].requestFocus()
     }
     private fun runSearch(value: String,type: ContentType=library.contentType) {

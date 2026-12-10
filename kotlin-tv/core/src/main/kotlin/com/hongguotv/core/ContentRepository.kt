@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.core
 
+import okhttp3.CookieJar
 import okhttp3.OkHttpClient
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
@@ -30,6 +31,7 @@ class SearchSessionExpiredException: IOException("搜索结果已过期，请从
 class ProviderPlaybackException(val sourceCode: Int): IOException("片源暂不可播放（错误 $sourceCode）")
 private class IncompatiblePlaybackCodecException: IOException("片源仅提供电视暂不支持的视频编码")
 private class EmptySearchResponseException: IOException("搜索接口未返回内容")
+internal class WebsiteSearchBlockedException: IOException("官网搜索暂不可用（HTTP 444）")
 internal const val MAX_CATALOG_PAGES = 1000
 
 class ContentRepository(
@@ -40,8 +42,18 @@ class ContentRepository(
     private val signer = Signer()
     private val playbackSigner = PlaybackV5Signer(clock)
     private val site = "https://hongguoduanju.com"
-    private data class SearchCursor(val searchId: String, val passback: String, val offset: Int?, val updatedAt: Long)
+    private data class SearchCursor(
+        val searchId: String,
+        val passback: String,
+        val offset: Int?,
+        val updatedAt: Long,
+        val hasMore: Boolean,
+        val identity: PlaybackDeviceSession.Profile,
+    )
     private val searchCursors=linkedMapOf<Triple<ContentType,String,Int>,SearchCursor>()
+    private var searchSigner: Pair<PlaybackDeviceSession.Profile, Signer>? = null
+    @Volatile private var websiteSearchBlockedUntil = 0L
+    private val searchHttp by lazy { http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build() }
     private val websiteSearches=linkedMapOf<Pair<ContentType,String>,Long>()
     private data class CatalogSearch(val touched: Long, val candidates: List<Series>, val keywordAvailable: Boolean)
     private val catalogSearches=linkedMapOf<Pair<ContentType,String>,CatalogSearch>()
@@ -63,9 +75,10 @@ class ContentRepository(
             .callTimeout(10,TimeUnit.SECONDS).retryOnConnectionFailure(false).build()
     }
     private fun text(url: String, signed: Signer.Request? = null, client: OkHttpClient = http, retry: Boolean = true,
-                     honorEmptyBackoff: Boolean = false): String {
+                     honorEmptyBackoff: Boolean = false, cookieHeader: String = ""): String {
         val request = Request.Builder().url(url).header("User-Agent",VendorConstants.VIDEO_UA).header("Accept-Language","zh-CN,zh;q=0.9")
         signed?.headers?.forEach { (k,v) -> request.header(k,v) }
+        if (cookieHeader.isNotBlank()) request.header("Cookie", cookieHeader)
         signed?.body?.let { request.post(it.toRequestBody("application/json; charset=utf-8".toMediaType())) }
         val built=request.build()
         val action={ RequestScope.execute(client.newCall(built)) { response ->
@@ -151,7 +164,7 @@ class ContentRepository(
         // Empty app tabs can be stale or incomplete; keep the type and fall back to the public index.
         if(type==ContentType.COMIC) return try {
             val app=appSearch(keyword,page,type)
-            if(app.items.isNotEmpty()) app
+            if(app.items.isNotEmpty() || page > 1) app
             else if(page==1) {
                 val public=runCatching { publicSearch(keyword,page,type) }.getOrNull()
                 if(public!=null) {
@@ -181,7 +194,7 @@ class ContentRepository(
         }
         if(!website) try {
             val result=appSearch(keyword,page,type)
-            if(result.items.isNotEmpty()) return result
+            if(result.items.isNotEmpty() || page > 1) return result
             val public=runCatching { publicSearch(keyword,page,type) }.getOrNull()
             if(public!=null) {
                 if(public.hasMore) synchronized(publicFallbacks) { publicFallbacks[key]=PublicFallback(clock(),0) }
@@ -231,10 +244,19 @@ class ContentRepository(
     }
     private fun publicSearch(keyword: String,page: Int,type: ContentType,quick: Boolean=false): CatalogPage {
         require(page in 1..MAX_CATALOG_PAGES)
+        if (clock() < websiteSearchBlockedUntil) throw WebsiteSearchBlockedException()
         // The public endpoint intermittently serves a cached 502 for the bare page URL;
         // keep the documented web client marker in the cache key.
-        val response=text("$site/api/search/result/?query=${Signer.encode(keyword)}&page=$page&client=web",
-            client=if(quick) supplementHttp else http,retry=!quick)
+        val response=try {
+            text("$site/api/search/result/?query=${Signer.encode(keyword)}&page=$page&client=web",
+                client=if(quick) supplementHttp else http,retry=!quick)
+        } catch (error: HttpStatusException) {
+            if (error.status == 444) {
+                websiteSearchBlockedUntil = clock() + 600_000L
+                throw WebsiteSearchBlockedException()
+            }
+            throw error
+        }
         return runCatching {
             val data=JSONObject(response)
             val rows=data.optJSONArray("searchList") ?: throw IOException("官网关键词搜索暂不可用")
@@ -321,49 +343,100 @@ class ContentRepository(
             notice=listOf(if(supplement.keywordAvailable) "官网关键词搜索＋公开片库" else "关键词搜索暂不可用 · 官网片库", "已检索 ${items.size} 部", index.notice).filter { it.isNotBlank() }.joinToString(" · "))
     }
     private fun appSearch(keyword: String, page: Int, type: ContentType): CatalogPage {
-        val values=VendorConstants.device.toMutableMap()
-        for(k in listOf("version_code","manifest_version_code","update_version_code","pv_player")) values[k]="72232"
-        values["version_name"]="7.2.2.32"
-        values.putAll(linkedMapOf("query" to keyword,"count" to "20","offset" to ((page-1)*20).toString(),"tab_type" to type.searchTab.toString(),"bookshelf_search_plan" to "4","use_correct" to "true","user_is_login" to "0"))
-        val cursor=synchronized(searchCursors) {
-            val now=clock()
-            searchCursors.entries.removeAll { now-it.value.updatedAt>300000 || (page==1 && it.key.first==type && it.key.second==keyword) }
-            searchCursors[Triple(type,keyword,page-1)]
+        RequestScope.ensureActive()
+        var identity = playbackSession.profile(searchHttp)
+        val cursor = synchronized(searchCursors) {
+            val now = clock()
+            searchCursors.entries.removeAll {
+                now - it.value.updatedAt !in 0..300_000 || it.value.identity !== identity ||
+                    (page == 1 && it.key.first == type && it.key.second == keyword)
+            }
+            searchCursors[Triple(type, keyword, page - 1)]
         }
-        if(page>1 && cursor==null) throw SearchSessionExpiredException()
-        cursor?.let {
-            if(it.searchId.isNotBlank()) values["search_id"]=it.searchId
-            if(it.passback.isNotBlank()) values["passback"]=it.passback
-            it.offset?.takeIf { offset -> offset>=0 }?.let { offset -> values["offset"]=offset.toString() }
+        if (page > 1 && cursor == null) throw SearchSessionExpiredException()
+        if (cursor != null && !cursor.hasMore) {
+            synchronized(searchCursors) {
+                searchCursors[Triple(type, keyword, page)] = cursor.copy(updatedAt = clock())
+                while (searchCursors.size > 100) searchCursors.remove(searchCursors.keys.first())
+            }
+            return CatalogPage(emptyList(), false)
         }
-        val signed=signer.sign("https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v",values)
-        val response=text(signed.url,signed)
-        if(response.isBlank()) throw EmptySearchResponseException()
-        val data=try { JSONObject(response) } catch(e: org.json.JSONException) { throw IOException("搜索接口返回了无法读取的数据，请稍后重试",e) }
-        if(data.optInt("code",-1)!=0) throw IOException("搜索接口暂不可用")
-        val tabs=data.optJSONArray("search_tabs") ?: data.optJSONObject("data")?.optJSONArray("search_tabs") ?: throw IOException("搜索格式异常")
-        val tab=tabs.objects().firstOrNull { it.optInt("tab_type")==type.searchTab } ?: throw IOException("${type.label}搜索暂不可用")
-        val list=mutableListOf<Series>()
-        for(cell in (tab.optJSONArray("data") ?: JSONArray()).objects()) {
-            val cells=mutableListOf(cell)
+        fun requestAppSearch(profile: PlaybackDeviceSession.Profile): String {
+            val values = profile.values.toMutableMap()
+            for (k in listOf("version_code", "manifest_version_code", "update_version_code", "pv_player")) values[k] = "72232"
+            values["version_name"] = "7.2.2.32"
+            val activeSigner = synchronized(searchCursors) {
+                searchSigner?.takeIf { it.first === profile }?.second
+                    ?: Signer(clock).also { searchSigner = profile to it }
+            }
+            values.putAll(
+                linkedMapOf(
+                    "query" to keyword,
+                    "count" to "20",
+                    "offset" to (cursor?.offset ?: ((page - 1) * 20)).toString(),
+                    "tab_type" to type.searchTab.toString(),
+                    "bookshelf_search_plan" to "4",
+                    "use_correct" to "true",
+                    "user_is_login" to "0",
+                )
+            )
+            cursor?.let {
+                if (it.searchId.isNotBlank()) values["search_id"] = it.searchId
+                if (it.passback.isNotBlank()) values["passback"] = it.passback
+            }
+            val signed = activeSigner.sign("https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v", values)
+            return text(signed.url, signed, client = searchHttp, cookieHeader = profile.cookie)
+        }
+        var response = requestAppSearch(identity)
+        if (response.isBlank() && page == 1) {
+            val refreshed = playbackSession.refresh(searchHttp, identity)
+            if (refreshed !== identity) {
+                identity = refreshed
+                response = requestAppSearch(identity)
+            }
+        }
+        if (response.isBlank()) throw EmptySearchResponseException()
+        val data = try { JSONObject(response) } catch (e: org.json.JSONException) { throw IOException("搜索接口返回了无法读取的数据，请稍后重试", e) }
+        if (data.optInt("code", -1) != 0) throw IOException("搜索接口暂不可用")
+        val tabs = data.optJSONArray("search_tabs") ?: data.optJSONObject("data")?.optJSONArray("search_tabs") ?: throw IOException("搜索格式异常")
+        val tab = tabs.objects().firstOrNull { it.optInt("tab_type") == type.searchTab } ?: throw IOException("${type.label}搜索暂不可用")
+        val list = mutableListOf<Series>()
+        for (cell in (tab.optJSONArray("data") ?: JSONArray()).objects()) {
+            val cells = mutableListOf(cell)
             runCatching { JSONObject(cell.str("lynx_data")).optJSONArray("cell_data")?.objects() }.getOrNull()?.let { cells.addAll(it) }
-            for(row in cells) {
-                val videos=row.optJSONArray("video_data")?.objects() ?: row.optJSONObject("video_data")?.let { listOf(it) } ?: emptyList()
-                for(video in videos) {
-                val id=video.str("series_id").ifEmpty { row.str("book_id").ifEmpty { row.str("search_result_id") } }
-                val title=video.str("series_name").ifEmpty { video.str("series_title").ifEmpty { video.str("title").ifEmpty {
-                    if(videos.size==1) row.optJSONObject("search_high_light")?.optJSONObject("title")?.str("text").orEmpty().ifEmpty { row.str("cell_name") } else ""
-                } } }
-                val count=video.optInt("episode_cnt")
-                list+=Series(id,org.jsoup.Jsoup.parse(title).text(),cleanUrl(video.str("cover").ifEmpty { video.str("cover_url").ifEmpty { video.str("series_cover") } }),video.str("video_desc").ifEmpty { video.str("series_intro") },if(count>0) "全 $count 集" else video.str("rec_text"),video.str("sub_title"))
+            for (row in cells) {
+                val videos = row.optJSONArray("video_data")?.objects() ?: row.optJSONObject("video_data")?.let { listOf(it) } ?: emptyList()
+                for (video in videos) {
+                    val id = video.str("series_id_str").ifEmpty { video.str("series_id").ifEmpty { row.str("book_id_str").ifEmpty { row.str("book_id").ifEmpty { row.str("search_result_id") } } } }
+                    val title = video.str("series_name").ifEmpty { video.str("series_title").ifEmpty { video.str("title").ifEmpty {
+                        if (videos.size == 1) row.optJSONObject("search_high_light")?.optJSONObject("title")?.str("text").orEmpty().ifEmpty { row.str("cell_name") } else ""
+                    } } }
+                    val count = video.optInt("episode_cnt")
+                    val tags = video.str("sub_title").ifEmpty { video.str("category") }
+                    list += Series(
+                        id,
+                        org.jsoup.Jsoup.parse(title).text().trim(),
+                        cleanUrl(video.str("cover").ifEmpty { video.str("cover_url").ifEmpty { video.str("series_cover") } }),
+                        video.str("video_desc").ifEmpty { video.str("series_intro") },
+                        if (count > 0) "全 $count 集" else video.str("rec_text"),
+                        tags,
+                    )
                 }
             }
         }
+        val hasMore = tab.optBoolean("has_more", false)
         synchronized(searchCursors) {
-            searchCursors[Triple(type,keyword,page)]=SearchCursor(tab.str("search_id"),tab.str("passback"),tab.str("next_offset").toIntOrNull(),clock())
-            while(searchCursors.size>100) searchCursors.remove(searchCursors.keys.first())
+            searchCursors[Triple(type, keyword, page)] = SearchCursor(
+                tab.str("search_id"),
+                tab.str("passback"),
+                tab.str("next_offset").toIntOrNull(),
+                clock(),
+                hasMore,
+                identity,
+            )
+            while (searchCursors.size > 100) searchCursors.remove(searchCursors.keys.first())
         }
-        return CatalogPage(valid(list),tab.optBoolean("has_more",false) && page<MAX_CATALOG_PAGES)
+        return CatalogPage(valid(list), hasMore && page < MAX_CATALOG_PAGES)
     }
     fun detail(id: String): Detail {
         require(id.matches(Regex("[0-9]{1,30}")))
@@ -388,6 +461,7 @@ class ContentRepository(
     private fun directoryEpisodes(id: String, expectedCount: Int): List<String> {
         // The website can expose only preview tokens; keep its metadata and get the full ordered directory.
         var failure: IOException?=null
+        var unavailable101104 = false
         for(host in listOf("api5-normal-sinfonlinea.fqnovel.com","api5-normal-sinfonlineb.fqnovel.com")) {
             RequestScope.ensureActive()
             val request=signer.sign("https://$host/reading/bookapi/directory/all_items/v/",
@@ -395,9 +469,15 @@ class ContentRepository(
             try {
                 val body=text(request.url,request,client=playbackModelHttp,retry=false)
                 val root=try { JSONObject(body) } catch(error: org.json.JSONException) { throw IOException("完整分集响应格式异常",error) }
-                val data=root.optJSONObject("data") ?: throw IOException("完整分集为空")
-                if(root.optInt("code",root.optInt("Code",-1))!=0 || data.str("book_id").let { it.isNotEmpty() && it!=id })
-                    throw IOException("完整分集与所选剧集不匹配")
+                val code=root.optInt("code",root.optInt("Code",-1))
+                val data=root.optJSONObject("data") ?: run {
+                    if (code == 101104) unavailable101104 = true
+                    throw IOException(if (code == 101104) "当前剧集完整目录暂不可用（代码 101104）" else "完整分集为空")
+                }
+                if(code!=0 || data.str("book_id").let { it.isNotEmpty() && it!=id }) {
+                    if (code == 101104) unavailable101104 = true
+                    throw IOException(if (code == 101104) "当前剧集完整目录暂不可用（代码 101104）" else "完整分集与所选剧集不匹配")
+                }
                 val rows=data.optJSONArray("item_data_list") ?: throw IOException("完整分集为空")
                 val ids=(0 until rows.length()).map { rows.optJSONObject(it)?.str("item_id").orEmpty() }
                 if(!validEpisodeIds(ids,expectedCount)) throw IOException("完整分集数据缺失或异常")
@@ -408,6 +488,7 @@ class ContentRepository(
                 failure=error
             }
         }
+        if (unavailable101104) throw IOException("当前剧集完整目录暂不可用（代码 101104），请返回重试或选择其他剧集", failure)
         throw IOException("完整分集暂不可用",failure)
     }
     private fun appDetail(id: String): Detail {
