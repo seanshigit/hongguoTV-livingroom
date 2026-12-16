@@ -32,6 +32,7 @@ class ProviderPlaybackException(val sourceCode: Int): IOException("片源暂不�
 private class IncompatiblePlaybackCodecException: IOException("片源仅提供电视暂不支持的视频编码")
 private class EmptySearchResponseException: IOException("搜索接口未返回内容")
 internal class WebsiteSearchBlockedException: IOException("官网搜索暂不可用（HTTP 444）")
+private class WebsitePageException: IOException("页面没有内容数据")
 internal const val MAX_CATALOG_PAGES = 1000
 
 class ContentRepository(
@@ -251,7 +252,7 @@ class ContentRepository(
             text("$site/api/search/result/?query=${Signer.encode(keyword)}&page=$page&client=web",
                 client=if(quick) supplementHttp else http,retry=!quick)
         } catch (error: HttpStatusException) {
-            if (error.status == 444) {
+            if (error.status == 403 || error.status == 444) {
                 websiteSearchBlockedUntil = clock() + 600_000L
                 throw WebsiteSearchBlockedException()
             }
@@ -438,7 +439,17 @@ class ContentRepository(
         }
         return CatalogPage(valid(list), hasMore && page < MAX_CATALOG_PAGES)
     }
-    fun detail(id: String): Detail {
+    private fun Throwable.isBlockedWebsitePage(): Boolean =
+        this is WebsitePageException || (this is HttpStatusException && (status == 403 || status == 444))
+
+    private fun Series.listedEpisodeCount(): Int =
+        Regex("""全\s*(\d+)\s*集""").find(badge)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+
+    fun detail(series: Series): Detail = detail(series.id, series)
+
+    fun detail(id: String): Detail = detail(id, Series(id, ""))
+
+    private fun detail(id: String, selected: Series): Detail {
         require(id.matches(Regex("[0-9]{1,30}")))
         try {
             val o=router("$site/detail?series_id=$id").optJSONObject("detail_page")?.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
@@ -449,9 +460,31 @@ class ContentRepository(
             return Detail(card(o).copy(id=id),episodes)
         } catch(websiteFailure: Exception) {
             RequestScope.ensureActive()
+            if (websiteFailure.isBlockedWebsitePage()) {
+                try {
+                    return Detail(selected.copy(id=id), directoryEpisodes(id, selected.listedEpisodeCount()))
+                } catch(directoryFailure: Exception) {
+                    RequestScope.ensureActive()
+                    try { return appDetail(id) } catch(fallbackFailure: Exception) {
+                        RequestScope.ensureActive()
+                        throw IOException("官网和备用详情接口均暂不可用，请稍后重试", directoryFailure).also {
+                            it.addSuppressed(websiteFailure)
+                            it.addSuppressed(fallbackFailure)
+                        }
+                    }
+                }
+            }
             try { return appDetail(id) } catch(fallbackFailure: Exception) {
                 RequestScope.ensureActive()
-                throw IOException("官网和备用详情接口均暂不可用，请稍后重试",fallbackFailure).also { it.addSuppressed(websiteFailure) }
+                try {
+                    return Detail(selected.copy(id=id), directoryEpisodes(id, selected.listedEpisodeCount()))
+                } catch(directoryFailure: Exception) {
+                    RequestScope.ensureActive()
+                    throw IOException("官网和备用详情接口均暂不可用，请稍后重试", fallbackFailure).also {
+                        it.addSuppressed(websiteFailure)
+                        it.addSuppressed(directoryFailure)
+                    }
+                }
             }
         }
     }
@@ -764,7 +797,7 @@ class ContentRepository(
     }
     companion object {
         fun extractRouter(html: String): JSONObject {
-            val marker=html.indexOf("_ROUTER_DATA"); if(marker<0) throw IOException("页面没有内容数据")
+            val marker=html.indexOf("_ROUTER_DATA"); if(marker<0) throw WebsitePageException()
             val first=html.indexOf('{',marker); if(first<0) throw IOException("页面数据格式错误")
             var depth=0; var quoted=false; var escaped=false
             for(i in first until html.length) {

@@ -25,7 +25,7 @@ fun main(args: Array<String>) {
             for(type in ContentType.entries) for(series in repository.home(type=type).items.take(2)) {
                 var stage="detail"
                 try {
-                    val detail=repository.detail(series.id); stage="stream"
+                    val detail=repository.detail(series); stage="stream"
                     val stream=repository.stream(detail.episodes.first(),720); stage="range/index"
                     RemoteVideo(repository.http,stream).use { remote ->
                         remote.prepare(); val bytes=remote.read(0,65536)
@@ -97,7 +97,8 @@ fun main(args: Array<String>) {
         val next=repository.home(2,type)
         println("homePage2=${next.items.size}; overlap=${home.items.map { it.id }.intersect(next.items.map { it.id }.toSet()).size}")
     }
-    val detail=repository.detail(args.firstOrNull { it.matches(Regex("[0-9]{1,30}")) } ?: home.items.first().id)
+    val explicitId=args.firstOrNull { it.matches(Regex("[0-9]{1,30}")) }
+    val detail=if(explicitId!=null) repository.detail(explicitId) else repository.detail(home.items.first())
     println("detail=${detail.series.title}; episodes=${detail.episodes.size}")
     val stream=repository.stream(detail.episodes.first())
     RemoteVideo(repository.http,stream).use { remote ->

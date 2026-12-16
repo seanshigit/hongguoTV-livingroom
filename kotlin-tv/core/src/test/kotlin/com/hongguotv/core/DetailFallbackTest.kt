@@ -103,6 +103,42 @@ class DetailFallbackTest {
         }
     }
 
+    @Test fun blockedWebsiteDetailFallsBackDirectlyToDirectoryAndPreservesSeriesMetadata() {
+        val paths=mutableListOf<String>()
+        val repo=repository { request ->
+            paths+=request.url.encodedPath
+            when (request.url.host) {
+                "hongguoduanju.com" -> "<html><body>challenge page without router data</body></html>"
+                "api5-normal-sinfonlinea.fqnovel.com" -> {
+                    assertEquals("/reading/bookapi/directory/all_items/v/",request.url.encodedPath)
+                    assertEquals("42",request.url.queryParameter("book_id"))
+                    """{"code":0,"data":{"book_id":"42","item_data_list":[{"item_id":"101"},{"item_id":"102"},{"item_id":"103"}]}}"""
+                }
+                else -> error("Unexpected host: ${request.url.host}")
+            }
+        }
+        val selected=Series("42","已选剧集","https://example.com/c.jpg","全3集","都市","简介")
+        val detail=repo.detail(selected)
+        assertEquals(selected,detail.series)
+        assertEquals(listOf("101","102","103"),detail.episodes)
+        assertEquals(listOf("/detail","/reading/bookapi/directory/all_items/v/"),paths)
+    }
+
+    @Test fun emptyPreloadDetailFallsBackToDirectory() {
+        val repo=repository { request ->
+            when {
+                request.url.host=="hongguoduanju.com" -> throw SocketException("Connection reset")
+                request.url.encodedPath=="/novel/player/multi_video_detail/preload/v1" -> ""
+                request.url.encodedPath=="/reading/bookapi/directory/all_items/v/" ->
+                    """{"code":0,"data":{"book_id":"42","item_data_list":[{"item_id":"201"},{"item_id":"202"}]}}"""
+                else -> error("Unexpected request: ${request.url}")
+            }
+        }
+        val detail=repo.detail(Series("42","测试短剧",badge="全2集"))
+        assertEquals("测试短剧",detail.series.title)
+        assertEquals(listOf("201","202"),detail.episodes)
+    }
+
     @Test fun cancelledWebsiteRequestNeverStartsFallback() {
         val scope=RequestScope(); var requests=0
         val repo=repository { requests++; scope.cancel(); throw IOException("cancelled") }

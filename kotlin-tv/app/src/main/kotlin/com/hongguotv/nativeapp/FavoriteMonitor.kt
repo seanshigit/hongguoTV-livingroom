@@ -53,7 +53,7 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
             lastChangedId = null
             job = worker.submit {
                 if (ticket != epoch) return@submit
-                val result = runCatching { owned.run { repository.detail(item.id).episodes.size } }
+                val result = runCatching { owned.run { repository.detail(item).episodes.size } }
                 main.post {
                     if (ticket != epoch) return@post
                     job = null
