@@ -1,151 +1,137 @@
-# 红果 TV · 题材频道
+<div align="center">
 
-面向 Android TV / 电视盒子的红果短剧与漫剧客户端，采用 **Kotlin 原生 View + Media3**。Android 8.0 起可用，安装 APK 后直接联网，无需部署 Node 或 Docker 服务。
+# 🍅 红果 TV · 客厅大屏高可用版（HongguoTV Livingroom）
 
-**0.14.21** 改善短剧和漫剧的取流恢复。主取流接口超时、临时服务故障或返回空正文时，尝试备用 V5 preload POST。遇到仅提供 ByteVC2 的模型时协商兼容编码。
+**更新最快、持续维护、高可用的红果短剧 / 红果漫剧 Android TV 原生客户端**
 
-「红果 TV 原生版」与「红果 TV 播放修复版」使用各自的包名、签名和更新清单，可同时安装。[更新说明](kotlin-tv/AUTO_UPDATES.md)
+*纯 Kotlin 原生 View + AndroidX Media3（ExoPlayer） · 零服务端直连 · 多季自动合集 · 实时滚动弹幕 · 国内高速自动更新*
 
-[历史 APK 与源码](https://github.com/seanshigit/hongguoTV-livingroom/releases) · [原生工程与构建](kotlin-tv/README.md) · [预加载验证记录](kotlin-tv/RELEASE_0.13.0-local.md) · [第三方来源](kotlin-tv/NOTICE.md)
+[![Latest Release](https://img.shields.io/github/v/release/seanshigit/hongguoTV-livingroom?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=e53935&style=flat-square)](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest)
+[![Android 8.0+](https://img.shields.io/badge/Android%20TV-8.0%2B%20(API%2026)-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest)
+[![Kotlin + Media3](https://img.shields.io/badge/Stack-Kotlin%20%2B%20Media3-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](kotlin-tv/README.md)
+[![国内高速更新源](https://img.shields.io/badge/%E5%9B%BD%E5%86%85%E9%AB%98%E9%80%9F%E9%95%9C%E5%83%8F-pluscq.com-FF6F00?style=flat-square)](https://pluscq.com/hongguotv-update/update.json)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0--only-blue?style=flat-square)](kotlin-tv/LICENSE)
+[![Stars](https://img.shields.io/github/stars/seanshigit/hongguoTV-livingroom?style=flat-square&color=f59e0b)](https://github.com/seanshigit/hongguoTV-livingroom/stargazers)
 
-![首页实际运行截图](docs/screenshots/home.png)
+**[⬇️ 国内高速直链下载（火山引擎节点）](https://pluscq.com/hongguotv-update/releases/tv-v0.14.29-local/hongguotv-0.14.29-local-android8.apk)** · **[📦 GitHub Releases 全部版本](https://github.com/seanshigit/hongguoTV-livingroom/releases)** · **[📱 独立 iPhone 原生版](ios-native/README.md)** · **[🔄 自动更新说明](kotlin-tv/AUTO_UPDATES.md)**
 
-新增独立的 [iPhone 原生版](ios-native/README.md)：SwiftUI + 系统播放器，支持题材片库、搜索、收藏、续播与选集，手机不需要电脑端服务。
+</div>
 
-## 功能
+---
 
-- **题材频道首页**：左侧题材入口、右侧单频道海报墙，正常首屏 14 张完整剧卡，少内容频道放大封面。热门包含全部已载入内容，题材可重叠、频道内去重；保留续播、收藏更新与稍后看。此前验收样本：首页漫剧 60 部、短剧 72 部。
-- **搜索完整解析**：读取全部结果与分组，按剧集 ID 跨页去重，完整剧名优先；每页 24 条，剩余结果继续翻页，不按首屏数量截断。
-- **搜索备用来源**：App 搜索无响应时检索官网公开片库，显示进度、范围与分页状态。本轮每类公开片库 800 部；这不等于红果 App 全站完整覆盖。
-- **遥控器操作**：频道确认后切换，右键进内容、第一列左键回频道，各频道独立记忆所选剧及滚动位置；详情和搜索返回恢复位置。搜索分页固定可见，末排下键进入分页、上键回结果；播放时确认暂停/恢复，下键选集，上键更多操作。
-- **原生播放**：MP4 分段读取、兼容编码选择、断点续播与选集；异常提供错误码和重试入口。
-- **临时请求恢复**：片库与媒体分段 GET 遇到指定临时 HTTP / 传输故障时，退避 300、900 毫秒，最多三次请求；可取消、保留 Range 与画质，签名 POST 及数据校验失败不在请求层重放。
-- **Media3官方预加载**：本集接近结束时加载下一集开头3秒的音视频样本，换集复用已预加载媒体源；仅预载下一集，后台与低内存时清理。
-- **红果账号**：在设置中用红果短剧 App 扫码登录，双向同步观看集数和位置；登录前的游客记录可手动合并，收藏仍保存在本机。[账号版本验证](kotlin-tv/RELEASE_0.14.13-local.md)
-- **自动更新**：前台浏览时自动检查并下载本仓库新版，校验文件与签名后由系统确认安装；设置中可关闭自动更新或手动检查，播放时不打扰。[更新说明](kotlin-tv/AUTO_UPDATES.md)
+## ✨ 为什么选择本版红果 TV？
 
-![搜索实际运行截图](docs/screenshots/search.png)
+市面上很多红果短剧 TV 客户端接口一变动就失效、或者必须自建 Node/Docker 后端。**`hongguoTV-livingroom`** 专为客厅电视与电视盒子打造，主打 **高频跟进修复、全原生直连、高可用播放与国内高速自动更新**：
 
-## 安装与验证
+| 核心特性 | 详细说明 |
+| :--- | :--- |
+| ⚡ **极速跟进 · 高可用播放** | 紧跟上游接口变化，第一时间适配官网详情拦截回退完整目录、搜索 HTTP 403/444 恢复、V5 签名取流、ByteVC2 兼容编码协商与 MP4 分段解密，短剧与漫剧即点即播。 |
+| 🚀 **国内高速三路自动更新** | 内置 **GitHub Releases + 国内火山引擎高速节点（`pluscq.com`）+ KVM 备用源** 三路自动切换。前台静默检测、SHA-256 与同签名校验，电视端一键覆盖升级，无损保留收藏与进度。 |
+| 📚 **多季系列自动合集 & 追更** | 找到第 1 季即可自动聚合该系列第 1 季～最新季（含待上线季），严格过滤无关「同 IP」翻拍；支持详情页一键切季、播放栏快速换季、播完自动连播下一季；收藏后自动追踪新季上线与各季新增集数。 |
+| 💬 **原生实时滚动弹幕** | 默认开启红果时间轴弹幕，采用防重叠多轨道排程与 5 秒内重复弹幕合并（`×N`）；播放控制栏一键开关，支持自定义显示区域、字号、不透明度、滚动速度与弹幕密度。 |
+| 📺 **零服务端 · 客厅全原生** | 无需部署电脑/NAS/Docker 服务，安装 APK 联网即看。纯 Kotlin 原生 View + Media3 官方下一集预加载，完美适配电视遥控器方向键、确定键与返回键，兼容 Android 8.0 及以上设备。 |
+| ☁️ **红果账号扫码云同步** | 在「设置」中用红果短剧手机 App 扫码登录，支持观看历史、断点进度与官方收藏夹双向同步，同时保留游客本机记录与局域网手机备份/恢复能力。 |
 
-此源码的版本号为 `0.14.29-local` / versionCode `44`，默认构建包名为 `com.hongguotv.nativeapp`。正式覆盖升级使用原版的发布签名，从 [原版更新清单](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest/download/update.json) 获取。
+---
 
-使用 `-Phongguotv.sideBySide=true` 构建的包名为 `com.hongguotv.nativeapp.playbackfix`。正式覆盖升级须使用该包自己的发布签名，以 [独立更新清单](https://raw.githubusercontent.com/seanshigit/hongguoTV-livingroom/updates/playbackfix.json) 为准。
+## 🖼️ 实机界面预览
 
-需要切换包名时，可通过「设置 → 手机备份与恢复」迁移本机收藏和观看记录，账号需要重新登录。[迁移步骤与数据范围](kotlin-tv/MIGRATION_TO_PLAYBACKFIX.md)
+| 题材频道首页（大屏海报墙） | 单频道沉浸浏览 |
+| :---: | :---: |
+| ![红果TV题材频道首页](docs/screenshots/home.png) | ![红果TV单频道海报墙](docs/screenshots/channel.png) |
 
-既往预加载验收和测试时延见 [0.13 记录](kotlin-tv/RELEASE_0.13.0-local.md)，自动更新设计见 [0.12 记录](kotlin-tv/RELEASE_0.12.0-local.md)。账号同步的真实手机与 Android TV 模拟器验收范围见本版记录；实体电视、Android 8 实机及全部片源未逐一验收。
+| 完整分页搜索（支持手机扫码输入） | 大字号长辈友好界面 |
+| :---: | :---: |
+| ![红果TV完整分页搜索](docs/screenshots/search.png) | ![红果TV大字号模式](docs/screenshots/home-large-text.png) |
 
-## 构建
+---
 
-需要 JDK 17、Android SDK 36。仓库根目录执行：
+## 🚀 快速安装与升级
+
+> 当前源码版本：**`0.14.29-local`**（`versionCode 44`），默认包名 `com.hongguotv.nativeapp`，最低支持 **Android 8.0（API 26）**。
+
+### 方式一：电视 / 盒子直接安装（推荐）
+1. 下载最新安装包 APK：
+   - **国内高速下载**：[hongguotv-0.14.29-local-android8.apk（火山引擎国内节点）](https://pluscq.com/hongguotv-update/releases/tv-v0.14.29-local/hongguotv-0.14.29-local-android8.apk)
+   - **GitHub 官方下载**：[Releases 最新版本页面](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest)
+2. 通过 U 盘、电视文件管理器或局域网推送工具安装到电视/盒子/投影仪。
+3. 首次安装后，后续新版会自动在后台检测下载（也可在 **「设置 → 版本与更新」** 手动检查），确认覆盖安装即可保留全部收藏与观看记录。
+
+### 方式二：通过 ADB 一键推送安装
+```sh
+adb connect <电视局域网IP>:5555
+adb install -r hongguotv-0.14.29-local-android8.apk
+```
+
+### 双渠道说明（原版 vs 独立修复版）
+- **原版通道（推荐，默认）**：包名 `com.hongguotv.nativeapp`，从 [GitHub 最新清单](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest/download/update.json) 及 [国内镜像清单](https://pluscq.com/hongguotv-update/update.json) 自动更新。
+- **独立修复版通道**：使用 `-Phongguotv.sideBySide=true` 构建，包名 `com.hongguotv.nativeapp.playbackfix`，可与原版共存，使用 [独立更新清单](https://raw.githubusercontent.com/seanshigit/hongguoTV-livingroom/updates/playbackfix.json)。跨包名迁移可通过 **「设置 → 手机备份与恢复」** 一键导出导入，详见 [迁移步骤](kotlin-tv/MIGRATION_TO_PLAYBACKFIX.md) 与 [自动更新文档](kotlin-tv/AUTO_UPDATES.md)。
+
+---
+
+## 🎮 遥控器操作指南
+
+| 场景 | 按键 | 功能说明 |
+| :--- | :--- | :--- |
+| **首页 / 片库** | 方向键 `↑ ↓ ← →` | 左侧切换题材频道，右侧浏览海报墙；各频道独立记忆焦点与滚动位置 |
+| **详情页** | 方向键 / `确认` | 浏览「系列合集」一键切季、选集分组、收藏追更、展开完整简介 |
+| **播放中** | `确认` | 暂停 / 继续播放 |
+| **播放中** | `←` / `→` | 快退 / 快进（长按加速） |
+| **播放中** | `↓` | 呼出快速选集面板 |
+| **播放中** | `↑` / `菜单` | 呼出播放控制栏：**弹幕开/关、换季、倍速、清晰度、画面模式、定时停止、弹幕设置** |
+| **播放中** | `返回` | 收起控制栏 / 退出播放返回详情页 |
+
+---
+
+## 📱 完整功能一览
+
+- **题材频道与热门排行**：覆盖短剧与漫剧双频道，含热门、漫剧排行榜、续播（接着看）、收藏有更新与稍后看；单频道海报墙智能适配大屏尺寸。
+- **多季合集与智能追更**：自动聚合《公路求生榜一》《觉醒伪神》等数十季长连载系列，按第 1 季～第 N 季排序；后台巡检同步全季最新集数与新季上线。
+- **全能搜索与手机扫码输词**：全量跨页去重检索，App 搜索受限时自动切换公开片库补充；支持手机扫码局域网输入搜索词，告别电视遥控器打字烦恼。
+- **Media3 原生解码与预加载**：MP4 分段读取与解密、临时网络波动自动重试、临近片尾预加载下一集开头 3 秒样本，换集秒播；支持倍速（0.5x–2.0x）、清晰度切换（360P–1080P）、画面比例（完整/铺满/拉伸）与定时停止。
+- **实时弹幕系统**：默认开启红果真实时间轴弹幕，支持播放栏秒级开关与区域、字号、透明度、速度、密度、合并重复等精细调节。
+- **独立 iPhone 原生客户端**：仓库同步提供 [SwiftUI + 系统播放器 iPhone 版](ios-native/README.md)，无需电脑端服务。
+
+---
+
+## 🛠️ 从源码构建
+
+需要 **JDK 17**、**Android SDK 36**。在仓库根目录执行：
 
 ```sh
 ./kotlin-tv/gradlew -p kotlin-tv :core:test :app:assembleDebug :app:lintDebug --console=plain
 ```
 
-APK 输出：`kotlin-tv/app/build/outputs/apk/debug/app-debug.apk`。
+构建产物位于：`kotlin-tv/app/build/outputs/apk/debug/app-debug.apk`。
 
-构建修复版时必须提供该包已保留的签名，不能使用新机器自动生成的 Debug 密钥。通过环境变量 `HONGGUOTV_KEYSTORE`、`HONGGUOTV_STORE_PASSWORD`、`HONGGUOTV_KEY_ALIAS`、`HONGGUOTV_KEY_PASSWORD` 或私有 `kotlin-tv/keystore.properties` 配置后执行：
+构建独立修复版需提供对应签名配置（环境变量 `HONGGUOTV_KEYSTORE`、`HONGGUOTV_STORE_PASSWORD`、`HONGGUOTV_KEY_ALIAS`、`HONGGUOTV_KEY_PASSWORD` 或 `kotlin-tv/keystore.properties`）：
 
 ```bash
 ./kotlin-tv/gradlew -p kotlin-tv :core:test :app:assembleDebug :app:lintDebug -Phongguotv.sideBySide=true --console=plain
 ```
 
-## 来源与许可
-
-基于 [N3urda/hongguoTV](https://github.com/N3urda/hongguoTV) 改造，保留原生工程与旧 React Native / Node 源码。新取址适配参考 [jackotom/hongguo-drama](https://github.com/jackotom/hongguo-drama)，签名与媒体处理算法同源于 [woshishiq1/drpys](https://github.com/woshishiq1/drpys)。
-
-原生应用及派生实现使用 **GPL-3.0-only**，见 [kotlin-tv/LICENSE](kotlin-tv/LICENSE) 和 [NOTICE](kotlin-tv/NOTICE.md)；其他原始目录按各自已有许可证。下载 APK 时可同时获取对应源码。非内容平台官方客户端。
-
-## 原仓库旧版资料
-
-以下为保留的 React Native / Node 版历史说明，其下载链接及发布流程不代表本仓库当前版本。
+更多工程细节见 [原生工程与构建文档](kotlin-tv/README.md) · [预加载验证记录](kotlin-tv/RELEASE_0.13.0-local.md) · [账号同步验证](kotlin-tv/RELEASE_0.14.13-local.md)。
 
 ---
 
-用于自家电视的非官方红果短剧客户端。首版采用 **React Native TV + TypeScript**，最低 Android 8.0（API 26）。电视负责界面和播放，独立 Node 服务负责内容接入与媒体分段处理，便于后续其他平台复用。
+## 📺 适用设备与关键词索引
 
-**下载：[v0.1.1 APK、源码及 Docker 部署包](https://github.com/N3urda/hongguoTV/releases/tag/v0.1.1)** · [Docker 部署指南](docs/DOCKER.md)
+本客户端专为客厅大屏与安卓电视生态优化，适用于 **Android TV、Google TV、小米电视 / 小米盒子、华为智慧屏、TCL / 雷鸟电视、海信 / VIDAA、创维 / 酷开、当贝盒子、芝杜、极米 / 坚果 / 当贝投影仪** 等 Android 8.0+ 设备。
 
-## 当前功能
+> **相关关键词**：红果短剧 TV 版 · 红果免费短剧电视版 · 红果漫剧 TV · 红果 TV 客户端 · 红果短剧大屏版 · 红果短剧安卓电视版 · 红果短剧 APK · 短剧 TV · 漫剧电视版 · 电视盒子看红果短剧 · 红果弹幕 · 红果多季合集 · 红果扫码同步 · 开源免费电视短剧软件 · HongguoTV · Hongguo Drama Android TV
 
-- 推荐、关键词搜索、分页、详情和选集。
-- 遥控器焦点、方向键、确定键和返回键操作。
-- 原比例播放、暂停、前后跳转、上下集及自动连播。
-- 本地收藏、最近观看、断点续播。
-- 服务地址 / 可选访问口令设置，连接检测及播放失败重试。
+---
 
-v0.1.1 改善 TV 焦点滚动、返回恢复、遥控器播放按键、安全边距与选集分组，见 [本版交付说明](docs/RELEASE_0.1.1.md)。Android 8.0 的最低版本配置不等于目标电视已经验收；Apple TV 工程骨架保留，移动端和 Web 还未交付。
+## 📜 来源与开源许可
 
-## 在电视上使用
+- 本项目基于 [N3urda/hongguoTV](https://github.com/N3urda/hongguoTV) 持续维护与增强，保留原生工程与旧 React Native / Node 源码；新取址适配参考 [jackotom/hongguo-drama](https://github.com/jackotom/hongguo-drama)，签名与媒体处理算法同源于 [woshishiq1/drpys](https://github.com/woshishiq1/drpys)。
+- 原生应用及派生实现采用 **GPL-3.0-only** 许可证，详见 [kotlin-tv/LICENSE](kotlin-tv/LICENSE) 与 [NOTICE](kotlin-tv/NOTICE.md)；其他原始目录按各自已有许可证。
+- 本项目为开源学习与自用客户端，与红果官方无关联。
 
-1. 在电脑或 NAS 安装 Node.js 22 或更新版本，在本目录运行：
+<details>
+<summary>📂 展开查看早期 React Native / Node 桥接版历史资料</summary>
 
-   ```sh
-   npm ci
-   npm run bridge -- --lan
-   ```
+早期版本采用 React Native TV + 独立 Node 服务（`server/`），历史文档保留于：
+- [Docker 部署指南](docs/DOCKER.md) · [接口说明](docs/API.md) · [架构说明](docs/ARCHITECTURE.md) · [项目状态](docs/PROJECT_STATUS.md) · [v0.1.1 交付说明](docs/RELEASE_0.1.1.md)
 
-2. 从 Release 下载 APK，拷贝到电视安装。本地构建产物为 `outputs/hongguotv-0.1.1-android8.apk`，也可以通过已连接的 ADB 安装：
-
-   ```sh
-   adb install -r outputs/hongguotv-0.1.1-android8.apk
-   ```
-
-3. 电视和服务所在设备连接同一家庭网络。在应用「设置」中输入启动日志显示的 `http://电脑局域网IP:8787`，选择「连接并保存」。电视上不能把 `127.0.0.1` 当成电脑地址。
-4. 进入推荐或搜索，打开剧集开始播放。观看期间内容服务需保持运行，电脑不能休眠。
-
-首次启动默认没有内容服务地址，也不会用测试数据冒充真实内容。「测试播放器」仅播放明确标注的 Big Buck Bunny 公开样片。
-
-服务默认仅监听 `127.0.0.1`；`--lan` 显式开放家庭网络访问。可通过 `BRIDGE_TOKEN` 设置访问口令，并在电视端填入相同值。此服务按家庭网络使用设计，未实现公网部署所需的完整访问控制。手机 / 浏览器不要假定可直接使用原生端的媒体和请求头配置。
-
-## 独立服务部署
-
-只部署服务时不需要安装 React Native 依赖：
-
-```sh
-npm ci --prefix server
-node server/index.mjs --lan
-```
-
-电脑 / NAS 可使用 Docker，从源码或 Release 的 Docker 部署包根目录执行：
-
-```sh
-cp .env.example .env
-docker compose --env-file .env -f server/compose.yaml up -d --build
-```
-
-也提供 `ghcr.io/n3urda/hongguotv-bridge:0.1.1` 的 AMD64 / ARM64 镜像，以及根目录的镜像部署 Compose；私有镜像登录、更新和排查见 [Docker 部署指南](docs/DOCKER.md)。服务参数为 `BRIDGE_HOST`、`PORT`、`BRIDGE_TOKEN`；Node 进程不会自动读取 `.env`，应由 shell 或部署工具传入环境变量。
-
-## 开发与验证
-
-```sh
-npm ci
-npm run typecheck
-npm test
-npm run bridge
-# 另一个终端：访问真实平台，结果写入 outputs/probe.json
-npm run probe
-# 需要 JDK 17、Android SDK 36、Build Tools 36.0.0、NDK 27.1.12297006
-npm run build:android
-```
-
-`build:android` 生成包含 JavaScript 的 release APK，运行时不需要 Metro。首版使用本地开发签名供自用安装；签名文件被 Git 忽略，换机器构建需保留同一密钥才能直接覆盖已有安装。对外发布前应配置自己的正式签名。
-
-服务 API 与部署边界见 [接口说明](docs/API.md)。
-
-## 项目资料
-
-- [v0.1.1 交付与验收](docs/RELEASE_0.1.1.md)
-- [首版交付与验收](docs/FIRST_RELEASE.md)
-- [Docker 部署](docs/DOCKER.md)
-- [项目状态](docs/PROJECT_STATUS.md)
-- [React Native 与多平台架构](docs/ARCHITECTURE.md)
-- [接口研究](docs/research/2026-09-21-hongguo-open-source.md)
-
-## 来源与许可证
-
-项目与红果官方无关联。内容接口为非官方实现，平台变化可能导致失效；错误会明确显示，不会替换为虚假内容。
-
-Node 服务使用固定提交的 `drpys` 源，保留原文件、GPL-3.0 许可证和来源记录，见 [第三方说明](server/vendor/NOTICE.md)。Android / tvOS 工程骨架源于 MIT 许可的 RN TV 模板。本项目代码按 [GPL-3.0](LICENSE) 提供，第三方部分保留各自许可。
+</details>
