@@ -879,7 +879,7 @@ class MainActivity: Activity() {
         val license=setting(device,"开源许可") {
             AlertDialog.Builder(this).setTitle("开源许可").setMessage("本原生版以 GPL-3.0 发布。\n内容协议与加密处理移植自 drpys（22261ad）。\nAndroidX Media3 / OkHttp：Apache-2.0\nKotlin：Apache-2.0\nBouncy Castle：MIT\n完整源码和许可证见 GitHub：N3urda/hongguoTV-updates。").setPositiveButton("关闭",null).show()
         }
-        val left=listOf(qualityButton,defaultSpeed,frame,autoNextButton); val right=listOf(playbackCacheButton,accountSetting,backup,hidden,updates,license)
+        val left=listOf(qualityButton,defaultSpeed,frame,autoNextButton,danmakuSetting); val right=listOf(playbackCacheButton,accountSetting,backup,hidden,updates,license)
         listOf(left,right).forEach { items -> items.forEachIndexed { index,view ->
             view.nextFocusUpId=items.getOrNull(index-1)?.id ?: nav[tab].id
             view.nextFocusDownId=items.getOrNull(index+1)?.id ?: view.id
@@ -919,14 +919,13 @@ class MainActivity: Activity() {
     }
     private fun loadSeasonCollection(series: Series, episodeCount: Int) {
         cancelRelatedLoad()
-        val ticket=generation
         val owned=RequestScope()
         relatedScope=owned
         relatedTask=io.submit {
             val rows=runCatching { owned.run { repository.related(series.id) } }.getOrNull() ?: return@submit
             val col=RelatedWorks.seasonCollection(series,rows,episodeCount)
             main.post {
-                if(ticket!=generation || detail?.series?.id!=series.id) return@post
+                if(detail?.series?.id!=series.id) return@post
                 currentRelated=rows
                 if(col!=null) {
                     currentCollection=col
@@ -937,7 +936,7 @@ class MainActivity: Activity() {
                         }.coerceAtLeast(episodeCount)
                         library.observeFavorite(series.id,total,System.currentTimeMillis(),acknowledge=true)
                     }
-                    seasonStripContainer?.let { renderSeasonStrip(it,series,col) }
+                    seasonStripContainer?.takeIf { it.isAttachedToWindow && screen=="detail" }?.let { renderSeasonStrip(it,series,col) }
                 }
             }
         }
@@ -1004,11 +1003,11 @@ class MainActivity: Activity() {
         val body=base(series.title); message(body,"正在加载剧集…")
         work({ repository.detail(series) }, { result ->
             detail=result; library.observeFavorite(series.id,result.episodes.size,System.currentTimeMillis(),acknowledge=true)
-            loadSeasonCollection(result.series,result.episodes.size)
             val progress=library.progress(series.id)
             val target=ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true,progress?.episodeIndex)
             episodeIndex=target.index; group=episodeIndex/20
-            if(resume) playEpisode(target.index,target.position,autoplay=detailAutoplay) else showDetail(false)
+            if(resume) { playEpisode(target.index,target.position,autoplay=detailAutoplay); loadSeasonCollection(result.series,result.episodes.size) }
+            else showDetail(false)
         }, { problem -> error(body,problem) { openDetail(series,resume,detailAutoplay) } })
     }
     private fun showDetail(focusEpisode: Boolean) {
@@ -1052,6 +1051,7 @@ class MainActivity: Activity() {
             currentCollection=col
             renderSeasonStrip(stripBox,data.series,col)
         }
+        loadSeasonCollection(data.series,data.episodes.size)
         val groupRow=row(); groupRow.setPadding(0,dp(3),0,dp(5))
         val maxGroup=data.episodes.lastIndex/20; group=group.coerceIn(0,maxGroup)
         val previous=addButton(groupRow,"‹ 上一组") { if(group>0) { group--; showDetail(true) } }.apply { isEnabled=group>0; isFocusable=group>0; alpha=if(group>0) 1f else .4f }
