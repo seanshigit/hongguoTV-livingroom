@@ -42,8 +42,8 @@ data class SeasonCollection(
  * video types are actionable; novels/audio are intentionally excluded.
  */
 object RelatedWorks {
-    private val seasonSuffix = Regex("(?:第?([0-9零〇一二两三四五六七八九十百]+)[季部]|[（(]?([0-9]{1,2})[）)]?)$")
-    private val seasonWithEdition = Regex("第([0-9零〇一二两三四五六七八九十百]+)[季部]\\s*(?:完结篇|完結篇)$")
+    private val seasonSuffix = Regex("(?:[（(]?第?([0-9零〇一二两三四五六七八九十百]+)[季部][）)]?|[（(](?<!\\d)([0-9]{1,2})[）)]|(?<!\\d)([0-9]{1,2}))$")
+    private val seasonWithEdition = Regex("第([0-9零〇一二两三四五六七八九十百]+)[季部]\\s*(?:完结篇|完結篇|[（(][^）)]{1,8}[）)])?$")
     private val seasonTag = Regex("^第\\s*([0-9零〇一二两三四五六七八九十百]+)\\s*[季部]$")
 
     internal fun seasonNumber(value: String): Int? {
@@ -74,11 +74,17 @@ object RelatedWorks {
             return trimmed.substring(0, edition.range.first) to seasonNumber(edition.groupValues[1])
         }
         val match = seasonSuffix.find(trimmed) ?: return null
-        val rawNum = match.groupValues[1].ifEmpty { match.groupValues[2] }
+        val explicitSeason = match.groupValues[1]
+        val bareNumber = match.groupValues[2].ifEmpty { match.groupValues[3] }
+        val rawNum = explicitSeason.ifEmpty { bareNumber }
         val prefix = trimmed.substring(0, match.range.first)
-        // Guard against stripping a bare number from very short titles like "749".
-        if (match.groupValues[1].isEmpty() && prefix.trim().length < 2) return null
-        return prefix to seasonNumber(rawNum)
+        // Guard against stripping a bare number from very short titles like "749" or years/large numbers.
+        val parsed = seasonNumber(rawNum)
+        if (explicitSeason.isEmpty()) {
+            if (prefix.trim().length < 2) return null
+            if (parsed == null || parsed > 30) return null
+        }
+        return prefix to parsed
     }
 
     /** The season Hongguo itself tagged on [work]; null for 「同IP」, a missing tag or a synthesised one. */
@@ -93,8 +99,8 @@ object RelatedWorks {
         (marker(title)?.first ?: title.trim()).trimEnd(' ', '：', ':', '-', '—', '·', '（', '(').ifBlank { title.trim() }
 
     private fun inferredSeasonNumber(series: Series, explicitIndex: Int = 0, rawTag: String = ""): Int {
-        if (explicitIndex > 0) return explicitIndex
         seasonTag.find(rawTag.trim())?.let { seasonNumber(it.groupValues[1]) }?.let { return it }
+        if (explicitIndex > 0) return explicitIndex
         return marker(series.title)?.second ?: 1
     }
 
@@ -112,13 +118,30 @@ object RelatedWorks {
     fun seasonCollection(current: Series, rows: List<RelatedWork>, currentEpisodeCount: Int = 0): SeasonCollection? {
         val currentStem = stem(current.title)
         val sameSeries = rows.filter { row ->
-            row.series.id != current.id && (
-                taggedSeason(row) != null ||
-                    (currentStem.isNotBlank() && stem(row.series.title) == currentStem)
-            )
+            row.series.id != current.id &&
+                row.rawTag != "同IP" &&
+                (taggedSeason(row) != null ||
+                    (row.rawTag.isBlank() && currentStem.isNotBlank() && stem(row.series.title) == currentStem))
         }
         if (sameSeries.isEmpty()) return null
-        val currentNum = marker(current.title)?.second ?: 1
+        val taken = sameSeries.map { inferredSeasonNumber(it.series, it.seasonIndex, it.rawTag) }.toSet()
+        val fromTag = seasonTag.find(current.tags.trim())?.let { seasonNumber(it.groupValues[1]) }
+        val fromTitle = marker(current.title)?.second
+        val direct = fromTag ?: fromTitle
+        val currentNum = when {
+            direct != null && direct !in taken -> direct
+            taken.isNotEmpty() -> {
+                val maxTaken = taken.max()
+                val gaps = (1..maxTaken).filter { it !in taken }
+                when {
+                    gaps.size == 1 -> gaps.first()
+                    direct != null -> direct
+                    1 !in taken -> 1
+                    else -> maxTaken + 1
+                }
+            }
+            else -> direct ?: 1
+        }
         val currentWork = RelatedWork(
             series = current,
             season = "第${currentNum}季",

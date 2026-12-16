@@ -61,4 +61,44 @@ class RelatedWorksTest {
         assertEquals("102", RelatedWorks.nextSeason(current, rows)?.series?.id)
         assertNull(RelatedWorks.nextSeason(Series("102", "公路求生榜一第二季"), rows))
     }
+
+    @Test fun excludesSameIpEvenWithIdenticalTitleStem() {
+        val raw = """
+        {
+          "code": 0,
+          "data": [{
+            "show_type": 547,
+            "video_data": [
+              {"series_id":"301","title":"贴地武夫，谁教他练剑起飞的！","content_type":1004,"episode_cnt":90,"season_index":0,"tag_info":{"text":"同IP"}},
+              {"series_id":"302","title":"贴地武夫，谁教他练剑起飞的！第二季","content_type":1004,"episode_cnt":100,"season_index":2,"tag_info":{"text":"第2季"}}
+            ]
+          }]
+        }
+        """.trimIndent()
+        val current = Series("300", "贴地武夫，谁教他练剑起飞的！第一季")
+        val col = RelatedWorks.seasonCollection(current, RelatedWorks.parse(raw, current.id), 80)
+        assertNotNull(col)
+        assertEquals(listOf("300", "302"), col!!.seasons.map { it.series.id })
+        assertEquals(listOf("第1季", "第2季"), col.seasons.map { it.season })
+    }
+
+    @Test fun doesNotMisparseYearEndingTitleAsSeasonNumber() {
+        assertNull(RelatedWorks.marker("重返2026"))
+        assertNull(RelatedWorks.marker("梦回1988"))
+        assertEquals(3, RelatedWorks.marker("神明弃我（第三季）")?.second)
+        assertEquals(4, RelatedWorks.marker("公路求生第四季完结篇")?.second)
+        assertEquals(10, RelatedWorks.marker("觉醒伪神10")?.second)
+    }
+
+    @Test fun infersCurrentSeasonFromUniqueGapWhenTitleOmitsNumber() {
+        val rows = listOf(
+            RelatedWork(Series("1", "破界之战"), "第1季", upcoming = false, seasonIndex = 1, rawTag = "第1季", episodeCount = 60),
+            RelatedWork(Series("2", "破界之战第二季"), "第2季", upcoming = false, seasonIndex = 2, rawTag = "第2季", episodeCount = 60),
+            RelatedWork(Series("4", "破界之战第四季"), "第4季", upcoming = false, seasonIndex = 4, rawTag = "第4季", episodeCount = 60),
+        )
+        val current = Series("3", "破界之战：终极觉醒")
+        val col = RelatedWorks.seasonCollection(current, rows, 65)!!
+        assertEquals(listOf("1", "2", "3", "4"), col.seasons.map { it.series.id })
+        assertEquals(listOf("第1季", "第2季", "第3季", "第4季"), col.seasons.map { it.season })
+    }
 }
