@@ -35,6 +35,9 @@ class Library(context: Context) {
     private val loader = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-library-load") }
     private val prefs by lazy { app.getSharedPreferences("native-library-v1", Context.MODE_PRIVATE) }
     private val homePrefs by lazy { app.getSharedPreferences("native-home-cache-v1", Context.MODE_PRIVATE) }
+    private val collectionPrefs by lazy { app.getSharedPreferences("native-season-collections-v1", Context.MODE_PRIVATE) }
+    private val collectionCache = mutableMapOf<String, SeasonCollection>()
+    private val seriesToCollectionStem = mutableMapOf<String, String>()
     private val writes = LatestWriteQueue<String, () -> Any?>("hongguotv-library-write", write = { batch -> commit(prefs, batch) },
         failed = { Log.w("HongguoTV", "Local library commit failed; pending changes retained for retry") })
     private val homeWrites = LatestWriteQueue<String, () -> Any?>("hongguotv-home-write", write = { batch -> commit(homePrefs, batch) },
@@ -88,15 +91,26 @@ class Library(context: Context) {
                 if (oldKeys.isNotEmpty() && migration.commit()) {
                     prefs.edit().also { edit -> oldKeys.forEach(edit::remove) }.commit()
                 }
-                Triple(loaded, cached, stamps)
+                val collections = mutableMapOf<String, SeasonCollection>()
+                collectionPrefs.all.values.forEach { raw ->
+                    val encoded = raw as? String ?: return@forEach
+                    val col = RelatedWorks.decodeCollection(encoded) ?: return@forEach
+                    collections[col.stem] = col
+                }
+                Triple(loaded, cached, Pair(stamps, collections))
             }
             main.post {
                 loading = false
                 if (closed) { readyCallbacks.clear(); errorCallbacks.clear(); return@post }
                 val ready = readyCallbacks.toList(); readyCallbacks.clear()
                 val errors = errorCallbacks.toList(); errorCallbacks.clear()
-                result.onSuccess { (loaded, cached, stamps) ->
+                result.onSuccess { (loaded, cached, meta) ->
+                    val (stamps, collections) = meta
                     index = loaded; homes.putAll(cached); homeSavedAt.putAll(stamps)
+                    collections.values.forEach { col ->
+                        collectionCache[col.stem] = col
+                        col.seasons.forEach { w -> seriesToCollectionStem[w.series.id] = col.stem }
+                    }
                     ready.forEach { it() }
                 }.onFailure { failure -> errors.forEach { it(failure) } }
             }
@@ -152,9 +166,23 @@ class Library(context: Context) {
     fun hidden() = state().hidden()
     fun favoriteUpdate(id: String) = if (accountFavorites != null) accountFavoriteUpdates[id] else state().favoriteUpdate(id)
     fun updatedFavorites() = if (accountFavorites != null) accountFavoriteUpdates.values.count { it.added > 0 } else state().updatedFavorites()
-    fun favoriteLabel(id: String): String = favoriteUpdate(id)?.let {
-        if (it.added > 0) "新增 ${it.added} 集 · 更新至 ${it.total} 集" else "更新至 ${it.total} 集"
-    } ?: "尚未检查更新"
+    fun seasonCollection(seriesId: String): SeasonCollection? {
+        val stem = seriesToCollectionStem[seriesId] ?: return null
+        return collectionCache[stem]
+    }
+    fun saveSeasonCollection(collection: SeasonCollection) {
+        collectionCache[collection.stem] = collection
+        collection.seasons.forEach { w -> seriesToCollectionStem[w.series.id] = collection.stem }
+        val encoded = RelatedWorks.encodeCollection(collection)
+        collectionPrefs.edit().putString("col:${collection.stem}", encoded).apply()
+    }
+    fun favoriteLabel(id: String): String {
+        val col = seasonCollection(id)
+        val prefix = if (col != null && col.seasons.size >= 2) "合集 ${col.playableCount} 季 · " else ""
+        return favoriteUpdate(id)?.let {
+            if (it.added > 0) "${prefix}新增 ${it.added} 集 · 更新至 ${it.total} 集" else "${prefix}更新至 ${it.total} 集"
+        } ?: if (prefix.isNotEmpty()) "${prefix}自动追更中" else "尚未检查更新"
+    }
     fun toggle(series: Series): Boolean {
         val remote = accountFavorites
         if (remote != null) {

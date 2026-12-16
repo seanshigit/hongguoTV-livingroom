@@ -106,6 +106,12 @@ class MainActivity: Activity() {
     private val sleepTimer=SleepTimer { android.os.SystemClock.elapsedRealtime() }
     private var sleepStopped=false
     private var playerView: PlayerView?=null
+    private lateinit var danmaku: TvDanmaku
+    private var currentRelated: List<RelatedWork> = emptyList()
+    private var currentCollection: SeasonCollection? = null
+    private var seasonStripContainer: LinearLayout? = null
+    private var relatedTask: java.util.concurrent.Future<*>? = null
+    private var relatedScope: RequestScope? = null
     private lateinit var favoriteMonitor: FavoriteMonitor
     private val favoriteBadges=mutableMapOf<String,TextView>()
     private var favoriteStatus: TextView?=null
@@ -240,6 +246,7 @@ class MainActivity: Activity() {
         connectivity=getSystemService(ConnectivityManager::class.java)
         runCatching { connectivity.registerDefaultNetworkCallback(networkCallback); networkRegistered=true }
         favoriteMonitor=FavoriteMonitor(library,repository) { refreshFavoriteLabels() }
+        danmaku=TvDanmaku(this,repository.http,{ player },{ val d=detail; val ep=d?.episodes?.getOrNull(episodeIndex); if(d!=null && ep!=null) d.series.id to ep else null })
         mediaSession=TvMediaSession(this,{ if(foreground && screen=="player") requestPlayback(true) },{ if(foreground && screen=="player") requestPlayback(false) },{ position -> if(foreground && screen=="player") seekTo(position) },{ direction -> skipEpisode(direction) },{ if(foreground && screen=="player") returnToDetail() })
         message(base(),"正在读取本机记录…")
         loadLibrary()
@@ -841,6 +848,12 @@ class MainActivity: Activity() {
             library.autoNext=!library.autoNext
             autoNextButton.text="自动连播  ·  ${if(library.autoNext) "开启" else "关闭"}"
         }
+        lateinit var danmakuSetting: TextView
+        danmakuSetting=setting(playback,"弹幕设置  ·  ${if(danmaku.enabled) "已开启" else "已关闭"}") {
+            danmaku.showSettings(danmakuSetting) {
+                danmakuSetting.text="弹幕设置  ·  ${if(danmaku.enabled) "已开启" else "已关闭"}"
+            }
+        }
         lateinit var playbackCacheButton: TextView
         playbackCacheButton=setting(device,playbackCacheLabel()) { showPlaybackCachePicker(playbackCacheButton) }
         lateinit var accountSetting: TextView
@@ -900,12 +913,98 @@ class MainActivity: Activity() {
             }
         })
     }
+    private fun cancelRelatedLoad() {
+        relatedScope?.cancel(); relatedScope=null
+        relatedTask?.cancel(true); relatedTask=null
+    }
+    private fun loadSeasonCollection(series: Series, episodeCount: Int) {
+        cancelRelatedLoad()
+        val ticket=generation
+        val owned=RequestScope()
+        relatedScope=owned
+        relatedTask=io.submit {
+            val rows=runCatching { owned.run { repository.related(series.id) } }.getOrNull() ?: return@submit
+            val col=RelatedWorks.seasonCollection(series,rows,episodeCount)
+            main.post {
+                if(ticket!=generation || detail?.series?.id!=series.id) return@post
+                currentRelated=rows
+                if(col!=null) {
+                    currentCollection=col
+                    library.saveSeasonCollection(col)
+                    if(library.favorite(series.id)) {
+                        val total=col.seasons.filterNot { it.upcoming }.sumOf { s ->
+                            if(s.series.id==series.id) episodeCount else s.episodeCount.coerceAtLeast(0)
+                        }.coerceAtLeast(episodeCount)
+                        library.observeFavorite(series.id,total,System.currentTimeMillis(),acknowledge=true)
+                    }
+                    seasonStripContainer?.let { renderSeasonStrip(it,series,col) }
+                }
+            }
+        }
+    }
+    private fun nextSeasonFor(series: Series): RelatedWork? {
+        RelatedWorks.nextSeason(series,currentRelated)?.let { return it }
+        val col=currentCollection ?: library.seasonCollection(series.id) ?: return null
+        val idx=col.seasons.indexOfFirst { it.series.id==series.id }
+        if(idx<0) return null
+        return col.seasons.drop(idx+1).firstOrNull { !it.upcoming }
+    }
+    private fun showSeasonPicker(collection: SeasonCollection,anchor: View,inPlayer: Boolean=false) {
+        val currentId=detail?.series?.id
+        val labels=collection.seasons.map { w ->
+            val mark=if(w.series.id==currentId) "（当前）" else ""
+            val state=if(w.upcoming) "待上线" else if(w.episodeCount>0) "全 ${w.episodeCount} 集" else "已上线"
+            "${w.season.ifBlank { w.series.title }} · ${w.series.title} · $state$mark"
+        }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("系列合集 · ${collection.title}（共 ${collection.seasons.size} 季）")
+            .setItems(labels) { popup,which ->
+                popup.dismiss()
+                val chosen=collection.seasons[which]
+                if(chosen.series.id==currentId) return@setItems
+                if(chosen.upcoming) {
+                    Toast.makeText(this,"《${chosen.series.title}》尚未上线，上线后合集会自动更新",Toast.LENGTH_SHORT).show()
+                } else {
+                    openDetail(chosen.series,resume=inPlayer,autoplay=true)
+                }
+            }.setNegativeButton("关闭",null).show()
+    }
+    private fun renderSeasonStrip(container: LinearLayout,current: Series,collection: SeasonCollection) {
+        container.removeAllViews()
+        container.visibility=View.VISIBLE
+        val header=row().apply { setPadding(0,dp(4),0,dp(6)) }
+        header.addView(text("系列合集  ·  ${collection.title}（共 ${collection.seasons.size} 季，已上线 ${collection.playableCount} 季）",15f).apply { setTypeface(null,Typeface.BOLD) },lp(0,-2).apply { weight=1f })
+        lateinit var allBtn: TextView
+        allBtn=addButton(header,"全部季 ›") { showSeasonPicker(collection,allBtn,inPlayer=false) }
+        container.addView(header)
+        val scroll=HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled=false; clipToPadding=false }
+        val strip=row()
+        collection.seasons.forEach { work ->
+            val isCurrent=work.series.id==current.id
+            val seasonText=work.season.ifBlank { work.series.title.take(10) }
+            val label=if(work.upcoming) "$seasonText · 待上线" else if(work.episodeCount>0) "$seasonText（${work.episodeCount}集）" else seasonText
+            val pill=addButton(strip,label,selected=isCurrent) {
+                if(isCurrent) return@addButton
+                if(work.upcoming) {
+                    Toast.makeText(this,"《${work.series.title}》尚未上线，上线后合集会自动更新",Toast.LENGTH_SHORT).show()
+                } else {
+                    openDetail(work.series)
+                }
+            }
+            if(work.upcoming) pill.alpha=0.55f
+        }
+        scroll.addView(strip)
+        container.addView(scroll,lp(-1,-2).apply { bottomMargin=dp(8) })
+    }
     private fun openDetail(series: Series,resume: Boolean=false,autoplay: Boolean=true) {
+        cancelRelatedLoad()
+        currentRelated=emptyList()
+        currentCollection=library.seasonCollection(series.id)
         pendingDetail=series; detailAutoplay=autoplay
         invalidatePage(); releaseCatalogViews(); screen="detail"; directPlayback=resume; detail=null; synopsisExpanded=false
         val body=base(series.title); message(body,"正在加载剧集…")
         work({ repository.detail(series) }, { result ->
             detail=result; library.observeFavorite(series.id,result.episodes.size,System.currentTimeMillis(),acknowledge=true)
+            loadSeasonCollection(result.series,result.episodes.size)
             val progress=library.progress(series.id)
             val target=ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true,progress?.episodeIndex)
             episodeIndex=target.index; group=episodeIndex/20
@@ -946,6 +1045,13 @@ class MainActivity: Activity() {
             synopsisButton.post { synopsisButton.requestRectangleOnScreen(android.graphics.Rect(0,0,synopsisButton.width,synopsisButton.height),false) }
         }
         content.addView(hero)
+        val stripBox=column().apply { visibility=View.GONE }
+        seasonStripContainer=stripBox
+        content.addView(stripBox)
+        (currentCollection ?: library.seasonCollection(data.series.id))?.let { col ->
+            currentCollection=col
+            renderSeasonStrip(stripBox,data.series,col)
+        }
         val groupRow=row(); groupRow.setPadding(0,dp(3),0,dp(5))
         val maxGroup=data.episodes.lastIndex/20; group=group.coerceIn(0,maxGroup)
         val previous=addButton(groupRow,"‹ 上一组") { if(group>0) { group--; showDetail(true) } }.apply { isEnabled=group>0; isFocusable=group>0; alpha=if(group>0) 1f else .4f }
@@ -1002,6 +1108,7 @@ class MainActivity: Activity() {
                 setKeepContentOnPlayerReset(true); setShutterBackgroundColor(Color.BLACK); setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
             }
             playerView=view; root.addView(view,FrameLayout.LayoutParams(-1,-1))
+            danmaku.attach(root)
             hud=column().apply { setPadding(dp(widthDp()*.05f),dp(20),dp(widthDp()*.05f),(resources.displayMetrics.heightPixels*.05f).toInt()); background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,intArrayOf(Color.TRANSPARENT,Color.argb(240,11,15,21))) }
             playbackTitle=text("",23f).apply { maxLines=1; ellipsize=TextUtils.TruncateAt.END; setTypeface(null,Typeface.BOLD) }; hud.addView(playbackTitle)
             playbackText=text("",15f,muted).apply { setPadding(0,dp(10),0,dp(9)) }; hud.addView(playbackText)
@@ -1011,6 +1118,7 @@ class MainActivity: Activity() {
             root.addView(ScrollView(this).apply { isVerticalScrollBarEnabled=false; addView(hud) },FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
         }
         playbackTitle.text="${data.series.title}  ·  第 ${episodeIndex+1} 集"
+        danmaku.foreground(true)
         playbackText.text="正在获取播放地址…"; progressBar.progress=0; progressBar.visibility=View.VISIBLE; hidePlaybackOverlay()
         controls.removeAllViews(); controls.visibility=View.GONE; transportPlay=null; sleepButton=null
         syncMediaSession()
@@ -1066,6 +1174,15 @@ class MainActivity: Activity() {
                         saveProgress(true)
                         if(sleepTimer.episodeEnded()) stopForSleep()
                         else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext && episodeIndex<data.episodes.lastIndex) playEpisode(episodeIndex+1)
+                        else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext) {
+                            val next=nextSeasonFor(data.series)
+                            if(next!=null) {
+                                Toast.makeText(this@MainActivity,"自动连播下一季：${next.series.title}",Toast.LENGTH_SHORT).show()
+                                openDetail(next.series,resume=true,autoplay=true)
+                            } else {
+                                requestedAutoplay=false; p.pause(); playbackText.text="本集已结束"; showPanel()
+                            }
+                        }
                         else { requestedAutoplay=false; p.pause(); playbackText.text="本集已结束"; showPanel() }
                     }
                 }
@@ -1311,16 +1428,27 @@ class MainActivity: Activity() {
         val options=row().apply { setPadding(0,dp(8),0,0) }; controls.addView(options)
         lateinit var episodes: TextView
         episodes=addButton(options,"选集") { showEpisodePanel(episodes) }
+        (currentCollection ?: detail?.series?.id?.let { library.seasonCollection(it) })?.let { col ->
+            lateinit var seasonsBtn: TextView
+            seasonsBtn=addButton(options,"换季 (${col.playableCount}季)") { showSeasonPicker(col,seasonsBtn,inPlayer=true) }
+        }
+        lateinit var danmakuBtn: TextView
+        danmakuBtn=addButton(options,"弹幕 ${if(danmaku.enabled) "开" else "关"}") {
+            val on=danmaku.toggleEnabled()
+            danmakuBtn.text="弹幕 ${if(on) "开" else "关"}"
+            showHud()
+        }
         lateinit var more: TextView
         more=addButton(options,"播放设置") {
-            tvTools.choose("播放设置",listOf("倍速 ${PlaybackSpeed.label(library.playbackSpeed)}","清晰度 ${library.maxQuality}P","画面 ${library.frameMode.label}","定时 ${sleepTimer.label()}","从头播放"),more,{ choice ->
+            tvTools.choose("播放设置",listOf("倍速 ${PlaybackSpeed.label(library.playbackSpeed)}","清晰度 ${library.maxQuality}P","画面 ${library.frameMode.label}","定时 ${sleepTimer.label()}","弹幕设置 (${if(danmaku.enabled) "开" else "关"})","从头播放"),more,{ choice ->
                 main.post {
                     if(screen=="player" && more.isAttachedToWindow) when(choice) {
                         0 -> showSpeedPicker(more)
                         1 -> showQualityPicker(more,true)
                         2 -> showFramePicker(more,true)
                         3 -> showSleepPicker(more)
-                        4 -> { seekTo(0); hidePanel() }
+                        4 -> danmaku.showSettings(more) { danmakuBtn.text="弹幕 ${if(danmaku.enabled) "开" else "关"}" }
+                        5 -> { seekTo(0); hidePanel() }
                     }
                 }
             })
@@ -1389,6 +1517,7 @@ class MainActivity: Activity() {
         library.save(WatchProgress(data.series,data.episodes[episodeIndex],episodeIndex,p.currentPosition.coerceAtLeast(0),p.duration.coerceAtLeast(0),completed || p.playbackState==Player.STATE_ENDED,System.currentTimeMillis()))
     }
     private fun releasePlayer() {
+        if(::danmaku.isInitialized) danmaku.foreground(false)
         cancelRecovery(); cancelPrefetch(); cancelCachePrefetch(); mediaSession.deactivate(); tvTools.close()
         preloadManager?.release(); preloadManager=null
         val wasForeground=foreground; foreground=false
@@ -1473,13 +1602,14 @@ class MainActivity: Activity() {
                 val waiting=deferredWork; deferredWork=null; waiting?.apply?.invoke()
             }
             if(screen=="catalog") favoriteMonitor.check()
-            if(screen=="player") syncMediaSession()
+            if(screen=="player") { syncMediaSession(); if(::danmaku.isInitialized) danmaku.foreground(true) }
         } else libraryLoadError?.let(::showLibraryError)
     }
     override fun onPause() {
         updater.pause()
         foreground=false; main.removeCallbacks(tick); cancelRecovery(); cancelPrefetch(); cancelCachePrefetch(); mediaSession.deactivate()
         sleepTimer.cancel(); favoriteMonitor.stop(); detailAutoplay=false; requestedAutoplay=false; pausedForLifecycle=true
+        if(::danmaku.isInitialized) danmaku.foreground(false)
         player?.pause(); saveProgress(); library.flush(); account.requestSync(); super.onPause()
     }
     override fun onStop() {
@@ -1493,8 +1623,9 @@ class MainActivity: Activity() {
         if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) cancelPrefetch()
     }
     override fun onDestroy() {
-        generation++; cancelWork()
+        generation++; cancelWork(); cancelRelatedLoad()
         if(networkRegistered) connectivity.unregisterNetworkCallback(networkCallback)
+        if(::danmaku.isInitialized) danmaku.destroy()
         favoriteMonitor.destroy(); tvTools.destroy(); updater.destroy(); saveProgress(); releasePlayer(); account.close(); library.close()
         artwork.close(); releaseCatalogViews(); mediaSession.release(); main.removeCallbacksAndMessages(null)
         io.shutdownNow(); prefetchWorker.shutdownNow(); cachePrefetchWorker.shutdownNow(); networkCleanup.shutdown()

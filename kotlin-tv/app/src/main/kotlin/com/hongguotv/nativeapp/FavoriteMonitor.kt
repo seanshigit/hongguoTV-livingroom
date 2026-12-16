@@ -53,11 +53,30 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
             lastChangedId = null
             job = worker.submit {
                 if (ticket != epoch) return@submit
-                val result = runCatching { owned.run { repository.detail(item).episodes.size } }
+                val result = runCatching {
+                    owned.run {
+                        val currentCount = repository.detail(item).episodes.size
+                        val related = runCatching { repository.related(item.id, force = true) }.getOrDefault(emptyList())
+                        val collection = com.hongguotv.core.RelatedWorks.seasonCollection(item, related, currentCount)
+                        val totalTracked = if (collection != null) {
+                            // Track total episodes across all playable seasons in the collection so both
+                            // new episodes in any season and newly launched seasons trigger an update badge.
+                            val sum = collection.seasons.filterNot { it.upcoming }.sumOf { season ->
+                                if (season.series.id == item.id) currentCount
+                                else season.episodeCount.takeIf { it > 0 } ?: 0
+                            }
+                            maxOf(currentCount, sum)
+                        } else {
+                            currentCount
+                        }
+                        Pair(totalTracked, collection)
+                    }
+                }
                 main.post {
                     if (ticket != epoch) return@post
                     job = null
-                    result.onSuccess { count ->
+                    result.onSuccess { (count, collection) ->
+                        collection?.let { library.saveSeasonCollection(it) }
                         library.observeFavorite(item.id, count, started)
                         lastChangedId = item.id
                         consecutiveFailures = 0

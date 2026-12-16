@@ -310,6 +310,11 @@ internal class PlaybackV5Signer(
         return sign(base, values, compressed, now)
     }
 
+    fun signJsonPost(base: String, values: Map<String, String>, body: ByteArray, now: Long = clock()): Signer.Request {
+        require(body.isNotEmpty() && body.size <= 1_048_576) { "Invalid JSON request body" }
+        return sign(base, values, body, now)
+    }
+
     private fun sign(base: String, values: Map<String, String>, body: ByteArray?, now: Long): Signer.Request {
         val uri = runCatching { URI(base) }.getOrNull()
         require(uri != null && uri.scheme == "https" && !uri.host.isNullOrBlank() &&
