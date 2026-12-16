@@ -9,11 +9,11 @@
 [![Latest Release](https://img.shields.io/github/v/release/seanshigit/hongguoTV-livingroom?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=e53935&style=flat-square)](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest)
 [![Android 8.0+](https://img.shields.io/badge/Android%20TV-8.0%2B%20(API%2026)-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest)
 [![Kotlin + Media3](https://img.shields.io/badge/Stack-Kotlin%20%2B%20Media3-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](kotlin-tv/README.md)
-[![国内高速更新源](https://img.shields.io/badge/%E5%9B%BD%E5%86%85%E9%AB%98%E9%80%9F%E9%95%9C%E5%83%8F-pluscq.com-FF6F00?style=flat-square)](https://pluscq.com/hongguotv-update/update.json)
+[![自动更新](https://img.shields.io/badge/%E5%BA%94%E7%94%A8%E5%86%85%E8%87%AA%E5%8A%A8%E6%9B%B4%E6%96%B0-%E5%9B%BD%E5%86%85%E9%AB%98%E9%80%9F%E5%8A%A0%E9%80%9F-FF6F00?style=flat-square)](kotlin-tv/AUTO_UPDATES.md)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0--only-blue?style=flat-square)](kotlin-tv/LICENSE)
 [![Stars](https://img.shields.io/github/stars/seanshigit/hongguoTV-livingroom?style=flat-square&color=f59e0b)](https://github.com/seanshigit/hongguoTV-livingroom/stargazers)
 
-**[⬇️ 国内高速直链下载（火山引擎节点）](https://pluscq.com/hongguotv-update/releases/tv-v0.14.29-local/hongguotv-0.14.29-local-android8.apk)** · **[📦 GitHub Releases 全部版本](https://github.com/seanshigit/hongguoTV-livingroom/releases)** · **[📱 独立 iPhone 原生版](ios-native/README.md)** · **[🔄 自动更新说明](kotlin-tv/AUTO_UPDATES.md)**
+**[⬇️ 下载最新 APK（Releases）](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest)** · **[📦 全部历史版本](https://github.com/seanshigit/hongguoTV-livingroom/releases)** · **[📱 独立 iPhone 原生版](ios-native/README.md)** · **[🔄 自动更新说明](kotlin-tv/AUTO_UPDATES.md)**
 
 </div>
 
@@ -26,7 +26,7 @@
 | 核心特性 | 详细说明 |
 | :--- | :--- |
 | ⚡ **极速跟进 · 高可用播放** | 紧跟上游接口变化，第一时间适配官网详情拦截回退完整目录、搜索 HTTP 403/444 恢复、V5 签名取流、ByteVC2 兼容编码协商与 MP4 分段解密，短剧与漫剧即点即播。 |
-| 🚀 **国内高速三路自动更新** | 内置 **GitHub Releases + 国内火山引擎高速节点（`pluscq.com`）+ KVM 备用源** 三路自动切换。前台静默检测、SHA-256 与同签名校验，电视端一键覆盖升级，无损保留收藏与进度。 |
+| 🚀 **国内高速多源自动更新** | 内置 **GitHub Releases + 国内高速加速节点 + 备用镜像源** 三路自动切换。前台静默检测、SHA-256 与同签名校验，电视端一键覆盖升级，无损保留收藏与进度。 |
 | 📚 **多季系列自动合集 & 追更** | 找到第 1 季即可自动聚合该系列第 1 季～最新季（含待上线季），严格过滤无关「同 IP」翻拍；支持详情页一键切季、播放栏快速换季、播完自动连播下一季；收藏后自动追踪新季上线与各季新增集数。 |
 | 💬 **原生实时滚动弹幕** | 默认开启红果时间轴弹幕，采用防重叠多轨道排程与 5 秒内重复弹幕合并（`×N`）；播放控制栏一键开关，支持自定义显示区域、字号、不透明度、滚动速度与弹幕密度。 |
 | 📺 **零服务端 · 客厅全原生** | 无需部署电脑/NAS/Docker 服务，安装 APK 联网即看。纯 Kotlin 原生 View + Media3 官方下一集预加载，完美适配电视遥控器方向键、确定键与返回键，兼容 Android 8.0 及以上设备。 |
@@ -51,11 +51,9 @@
 > 当前源码版本：**`0.14.29-local`**（`versionCode 44`），默认包名 `com.hongguotv.nativeapp`，最低支持 **Android 8.0（API 26）**。
 
 ### 方式一：电视 / 盒子直接安装（推荐）
-1. 下载最新安装包 APK：
-   - **国内高速下载**：[hongguotv-0.14.29-local-android8.apk（火山引擎国内节点）](https://pluscq.com/hongguotv-update/releases/tv-v0.14.29-local/hongguotv-0.14.29-local-android8.apk)
-   - **GitHub 官方下载**：[Releases 最新版本页面](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest)
+1. 前往 [GitHub Releases 最新版本页面](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest) 下载最新 `hongguotv-*-android8.apk`。
 2. 通过 U 盘、电视文件管理器或局域网推送工具安装到电视/盒子/投影仪。
-3. 首次安装后，后续新版会自动在后台检测下载（也可在 **「设置 → 版本与更新」** 手动检查），确认覆盖安装即可保留全部收藏与观看记录。
+3. 首次安装后，后续新版会自动通过内置高速通道在后台检测下载（也可在 **「设置 → 版本与更新」** 手动检查），确认覆盖安装即可保留全部收藏与观看记录。
 
 ### 方式二：通过 ADB 一键推送安装
 ```sh
@@ -64,7 +62,7 @@ adb install -r hongguotv-0.14.29-local-android8.apk
 ```
 
 ### 双渠道说明（原版 vs 独立修复版）
-- **原版通道（推荐，默认）**：包名 `com.hongguotv.nativeapp`，从 [GitHub 最新清单](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest/download/update.json) 及 [国内镜像清单](https://pluscq.com/hongguotv-update/update.json) 自动更新。
+- **原版通道（推荐，默认）**：包名 `com.hongguotv.nativeapp`，优先从 [GitHub 最新清单](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest/download/update.json) 检查更新，内置国内高速备用通道自动兜底。
 - **独立修复版通道**：使用 `-Phongguotv.sideBySide=true` 构建，包名 `com.hongguotv.nativeapp.playbackfix`，可与原版共存，使用 [独立更新清单](https://raw.githubusercontent.com/seanshigit/hongguoTV-livingroom/updates/playbackfix.json)。跨包名迁移可通过 **「设置 → 手机备份与恢复」** 一键导出导入，详见 [迁移步骤](kotlin-tv/MIGRATION_TO_PLAYBACKFIX.md) 与 [自动更新文档](kotlin-tv/AUTO_UPDATES.md)。
 
 ---
