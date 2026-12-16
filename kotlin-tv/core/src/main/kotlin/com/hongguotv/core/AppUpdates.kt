@@ -13,28 +13,34 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /** Package-bound channels. Update metadata cannot choose a repository or mirror. */
-enum class AppUpdateChannel(val packageName: String, val repository: String, val manifestUrl: String, val mirror: String?) {
+enum class AppUpdateChannel(val packageName: String, val repository: String, val manifestUrl: String, val mirrors: List<String>) {
     LEGACY(
         "com.hongguotv.nativeapp", "seanminjie-del/hongguoTV-livingroom",
         "https://github.com/seanminjie-del/hongguoTV-livingroom/releases/latest/download/update.json",
-        "https://kvm.fullcoin.com/hongguotv-update",
+        listOf(
+            "https://pluscq.com/hongguotv-update",
+            "https://kvm.fullcoin.com/hongguotv-update",
+        ),
     ),
     PLAYBACKFIX(
         "com.hongguotv.nativeapp.playbackfix", "seanshigit/hongguoTV-livingroom",
-        "https://raw.githubusercontent.com/seanshigit/hongguoTV-livingroom/updates/playbackfix.json", null,
+        "https://raw.githubusercontent.com/seanshigit/hongguoTV-livingroom/updates/playbackfix.json",
+        emptyList(),
     );
 
+    val mirror: String? get() = mirrors.firstOrNull()
     val releases get() = "https://github.com/$repository/releases"
     // Preserve the legacy identifier; migrating the repair build clears only its old check throttle.
     val preferenceId get() = if (this == LEGACY) repository else "$repository:$packageName"
-    val manifestUrls get() = listOfNotNull(manifestUrl, mirror?.let { "$it/update.json" })
+    val manifestUrls get() = listOf(manifestUrl) + mirrors.map { "$it/update.json" }
 
     internal fun permits(url: HttpUrl): Boolean {
         if (url.scheme != "https" || url.port != 443 || url.username.isNotEmpty() || url.password.isNotEmpty()) return false
         return when (url.host) {
             "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com" -> true
             "raw.githubusercontent.com" -> this == PLAYBACKFIX && url.toString() == manifestUrl
-            "kvm.fullcoin.com" -> mirror != null && url.encodedPath.startsWith("/hongguotv-update/")
+            "pluscq.com" -> "https://pluscq.com/hongguotv-update" in mirrors && url.encodedPath.startsWith("/hongguotv-update/")
+            "kvm.fullcoin.com" -> "https://kvm.fullcoin.com/hongguotv-update" in mirrors && url.encodedPath.startsWith("/hongguotv-update/")
             else -> false
         }
     }
@@ -60,6 +66,7 @@ data class AppUpdate(val versionCode: Long, val versionName: String, val minSdk:
     companion object {
         const val REPOSITORY = "seanminjie-del/hongguoTV-livingroom"
         const val RELEASES = "https://github.com/$REPOSITORY/releases"
+        const val CN_MIRROR = "https://pluscq.com/hongguotv-update"
         const val MIRROR = "https://kvm.fullcoin.com/hongguotv-update"
         const val MAX_APK_BYTES = 80L * 1024 * 1024
         fun parse(json: String, channel: AppUpdateChannel = AppUpdateChannel.LEGACY): AppUpdate {
@@ -143,7 +150,7 @@ class AppUpdateRepository(private val channel: AppUpdateChannel = AppUpdateChann
     fun download(update: AppUpdate, file: File, progress: (Int) -> Unit) {
         if (update.channel != channel) throw IOException("更新渠道不匹配")
         if (UpdateFiles.verify(file, update)) return
-        sources(listOfNotNull(update.downloadUrl, channel.mirror?.let { "$it/releases/${update.tag}/${update.fileName}" })) { url ->
+        sources(listOf(update.downloadUrl) + channel.mirrors.map { "$it/releases/${update.tag}/${update.fileName}" }) { url ->
             http.newCall(request(url)).execute().use { response ->
                 if (!response.isSuccessful) throw IOException("安装包下载失败，请稍后重试")
                 val body = response.body ?: throw IOException("安装包为空")

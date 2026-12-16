@@ -43,7 +43,7 @@ class AppUpdatesTest {
         assertEquals(AppUpdateChannel.PLAYBACKFIX, repair)
         assertEquals(AppUpdate.REPOSITORY, legacy.preferenceId)
         assertNotEquals(legacy.preferenceId, repair.preferenceId)
-        assertEquals(listOf("${AppUpdate.RELEASES}/latest/download/update.json", "${AppUpdate.MIRROR}/update.json"), legacy.manifestUrls)
+        assertEquals(listOf("${AppUpdate.RELEASES}/latest/download/update.json", "${AppUpdate.CN_MIRROR}/update.json", "${AppUpdate.MIRROR}/update.json"), legacy.manifestUrls)
         assertEquals(listOf("https://raw.githubusercontent.com/seanshigit/hongguoTV-livingroom/updates/playbackfix.json"), repair.manifestUrls)
         for (name in listOf("other.app", "com.hongguotv.nativeapp.playbackfix.other", ""))
             assertThrows(IllegalArgumentException::class.java) { AppUpdateChannel.forPackageName(name) }
@@ -105,12 +105,14 @@ class AppUpdatesTest {
         assertTrue(repair.permits(repair.manifestUrl.toHttpUrl()))
         assertTrue(repair.permits(update(repair).downloadUrl.toHttpUrl()))
         assertTrue(repair.permits("https://release-assets.githubusercontent.com/asset?token=signed".toHttpUrl()))
+        assertTrue(AppUpdateChannel.LEGACY.permits("${AppUpdate.CN_MIRROR}/update.json".toHttpUrl()))
+        assertFalse(AppUpdateChannel.LEGACY.permits("https://pluscq.com/other/file".toHttpUrl()))
         assertTrue(AppUpdateChannel.LEGACY.permits("${AppUpdate.MIRROR}/update.json".toHttpUrl()))
         assertFalse(AppUpdateChannel.LEGACY.permits(repair.manifestUrl.toHttpUrl()))
         for (url in listOf("http://github.com/file", "https://example.com/file",
             "https://github.com:444/file", "https://name:password@github.com/file",
             "https://raw.githubusercontent.com/other/repository/main/update.json",
-            "${repair.manifestUrl}?alternate=1", "${AppUpdate.MIRROR}/update.json")) {
+            "${repair.manifestUrl}?alternate=1", "${AppUpdate.CN_MIRROR}/update.json", "${AppUpdate.MIRROR}/update.json")) {
             assertFalse(url, repair.permits(url.toHttpUrl()))
         }
         for (field in listOf("https://example.com/other.apk", "../../other.apk", "hongguotv-1-android8.apk?url=x")) {
@@ -119,10 +121,25 @@ class AppUpdatesTest {
             assertThrows(IllegalArgumentException::class.java) { AppUpdate.parse(manifest.toString(), repair) }
         }
     }
+    @Test fun checksDomesticVolcMirrorBeforeKvmWhenGithubIsUnavailable() {
+        val tried = mutableListOf<String>()
+        repository { request ->
+            tried += request.url.host
+            when (request.url.host) {
+                "github.com" -> throw IOException("unreachable")
+                "pluscq.com" -> {
+                    assertEquals("/hongguotv-update/update.json", request.url.encodedPath)
+                    response(request, 200, json().toString().toByteArray())
+                }
+                else -> throw AssertionError("unexpected update host: ${request.url.host}")
+            }
+        }.use { assertEquals(10001L, it.latest().versionCode) }
+        assertEquals(listOf("github.com", "pluscq.com"), tried)
+    }
     @Test fun checksKvmWhenGithubIsUnavailable() {
         repository { request ->
             when (request.url.host) {
-                "github.com" -> throw IOException("unreachable")
+                "github.com", "pluscq.com" -> throw IOException("unreachable")
                 "kvm.fullcoin.com" -> {
                     assertEquals("/hongguotv-update/update.json", request.url.encodedPath)
                     response(request, 200, json().toString().toByteArray())
@@ -134,7 +151,7 @@ class AppUpdatesTest {
     @Test fun downloadsFromKvmWhenGithubIsUnavailable() = withFile { file ->
         repository { request ->
             when (request.url.host) {
-                "github.com" -> throw IOException("unreachable")
+                "github.com", "pluscq.com" -> throw IOException("unreachable")
                 "kvm.fullcoin.com" -> {
                     assertEquals("/hongguotv-update/releases/kotlin-v0.9.0-build.1/hongguotv-kotlin-0.9.0-build.1-android8.apk", request.url.encodedPath)
                     response(request, 200, bytes)
@@ -149,7 +166,7 @@ class AppUpdatesTest {
         var reachedMirror = false
         repository { request ->
             when (request.url.host) {
-                "github.com" -> throw IOException("unreachable")
+                "github.com", "pluscq.com" -> throw IOException("unreachable")
                 "kvm.fullcoin.com" -> { reachedMirror = true; response(request, 200, ByteArray(bytes.size)) }
                 else -> throw AssertionError("unexpected update host")
             }
