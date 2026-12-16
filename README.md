@@ -120,10 +120,9 @@ adb install -r hongguotv-0.14.29-local-android8.apk
 
 ---
 
-## 📜 来源与开源许可
+## 📜 开源许可与声明
 
-- 本项目基于 [N3urda/hongguoTV](https://github.com/N3urda/hongguoTV) 持续维护与增强，保留原生工程与旧 React Native / Node 源码；新取址适配参考 [jackotom/hongguo-drama](https://github.com/jackotom/hongguo-drama)，签名与媒体处理算法同源于 [woshishiq1/drpys](https://github.com/woshishiq1/drpys)。
-- 原生应用及派生实现采用 **GPL-3.0-only** 许可证，详见 [kotlin-tv/LICENSE](kotlin-tv/LICENSE) 与 [NOTICE](kotlin-tv/NOTICE.md)；其他原始目录按各自已有许可证。
+- 本项目原生应用采用 **GPL-3.0-only** 许可证，详见 [LICENSE](kotlin-tv/LICENSE)。
 - 本项目为开源学习与自用客户端，与红果官方无关联。
 
 <details>
