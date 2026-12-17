@@ -38,6 +38,28 @@ data class SeasonCollection(
 }
 
 /**
+ * Computes monotonic multi-season episode totals so opening a single season's Detail page
+ * or hitting a transient `related()` failure never collapses a collection's tracked total
+ * down to Season 1's episode count.
+ */
+fun trackedCollectionEpisodes(
+    seriesId: String,
+    singleSeasonCount: Int,
+    collection: SeasonCollection?,
+    existingTrackedTotal: Int = 0,
+): Int {
+    val safeSingle = singleSeasonCount.coerceAtLeast(1)
+    if (collection != null) {
+        val sum = collection.seasons.filterNot { it.upcoming }.sumOf { season ->
+            if (season.series.id == seriesId) safeSingle
+            else season.episodeCount.coerceAtLeast(0)
+        }
+        return maxOf(safeSingle, sum)
+    }
+    return maxOf(safeSingle, existingTrackedTotal)
+}
+
+/**
  * Reading plan's related-work cell, verified with public season metadata. Only short-drama / comic
  * video types are actionable; novels/audio are intentionally excluded.
  */

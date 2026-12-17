@@ -15,30 +15,37 @@ class LatestWriteQueue<K, V>(
     private val worker = Executors.newSingleThreadScheduledExecutor { task -> Thread(task, name) }
     private val pending = linkedMapOf<K, V>()
     private var scheduled: ScheduledFuture<*>? = null
+    private var scheduleTicket = 0L
     private var closed = false
     private var retries = 0
 
     @Synchronized fun submit(values: Map<K, V>) {
-        check(!closed) { "Persistence queue is closed" }
+        if (closed) return
         pending.putAll(values)
+        retries = 0
         if (scheduled == null) schedule(delayMillis)
     }
     @Synchronized fun flush() {
         if (closed || pending.isEmpty()) return
-        scheduled?.cancel(false)
         schedule(0)
     }
-    private fun schedule(delay: Long) { scheduled = worker.schedule({ drain() }, delay, TimeUnit.MILLISECONDS) }
-    private fun drain() {
+    private fun schedule(delay: Long) {
+        scheduled?.cancel(false)
+        val ticket = ++scheduleTicket
+        scheduled = worker.schedule({ drain(ticket) }, delay, TimeUnit.MILLISECONDS)
+    }
+    private fun drain(ticket: Long = 0L) {
         val batch = synchronized(this) {
-            scheduled = null
+            if (ticket == 0L || scheduleTicket == ticket) scheduled = null
             pending.toMap().also { pending.clear() }
         }
         if (batch.isEmpty()) return
         val success = runCatching { write(batch) }.getOrDefault(false)
         synchronized(this) {
-            if (success) retries = 0
-            else {
+            if (success) {
+                retries = 0
+                if (!closed && pending.isNotEmpty() && scheduled == null) schedule(delayMillis)
+            } else {
                 // A newer queued checkpoint must win over this failed, older snapshot.
                 batch.forEach { (key, value) -> if (!pending.containsKey(key)) pending[key] = value }
                 retries++

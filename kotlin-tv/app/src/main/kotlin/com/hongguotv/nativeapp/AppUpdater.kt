@@ -76,13 +76,16 @@ class AppUpdater(private val activity: Activity, private val idle: () -> Boolean
         main.postDelayed(poll, 8000)
         if (permissionRequested) {
             permissionRequested = false
+            val liveAnchor = anchor?.takeIf { it.isAttachedToWindow } ?: activity.currentFocus
+            anchor = liveAnchor
             if (activity.packageManager.canRequestPackageInstalls()) install()
-            else { status = "安装权限未开启，可在这里再次安装"; show(anchor) }
+            else { status = "安装权限未开启，可在这里再次安装"; show(liveAnchor) }
         }
     }
     fun pause() {
         active = false; main.removeCallbacks(poll); interrupt()
-        dialog?.dismiss()
+        val open = dialog; dialog = null; statusView = null
+        open?.dismiss()
     }
     fun interrupt() {
         generation++; task?.cancel(true); task = null; repository.cancel(); busy = false
@@ -125,7 +128,10 @@ class AppUpdater(private val activity: Activity, private val idle: () -> Boolean
         dialog = next
         next.setOnDismissListener {
             if (dialog === next) { dialog = null; statusView = null }
-            if (from?.isAttachedToWindow == true) from.requestFocus()
+            if (active) {
+                val target = from?.takeIf { it.isAttachedToWindow } ?: activity.currentFocus
+                target?.requestFocus()
+            }
         }
         next.show()
         next.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { when { ready -> install(); available != null -> download(true); else -> check(true) } }
@@ -136,11 +142,11 @@ class AppUpdater(private val activity: Activity, private val idle: () -> Boolean
         renderActions()
         next.getButton(AlertDialog.BUTTON_POSITIVE).post { if (dialog === next) next.getButton(AlertDialog.BUTTON_POSITIVE).requestFocus() }
     }
-    private fun <T> work(action: () -> T, done: (T) -> Unit) {
+    private fun <T> work(action: (Int) -> T, done: (T) -> Unit) {
         busy = true; renderActions(); val ticket = ++generation
         task = worker.submit {
             try {
-                val result = action()
+                val result = action(ticket)
                 main.post { if (active && generation == ticket) { busy = false; done(result); renderActions() } }
             } catch (e: Exception) {
                 main.post { if (active && generation == ticket) {
@@ -169,8 +175,7 @@ class AppUpdater(private val activity: Activity, private val idle: () -> Boolean
         val update = available ?: return
         if (busy || !active || !idle()) return
         updateStatus("正在下载 ${update.versionName}…")
-        val ticket = generation + 1
-        work({
+        work({ ticket ->
             repository.download(update, apk) { percent -> main.post { if (generation == ticket && active) updateStatus("正在下载 ${update.versionName} · $percent%") } }
             validateApk(update)
         }) {

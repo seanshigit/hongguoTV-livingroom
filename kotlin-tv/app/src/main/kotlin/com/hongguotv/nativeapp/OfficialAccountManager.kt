@@ -270,6 +270,7 @@ class OfficialAccountManager(
             var stage = "登录状态核验"
             var historyFailure: Throwable? = null
             var favoritesFailure: Throwable? = null
+            var deferredHistoryCount = 0
             try {
                 scope.run {
                     QrLoginClient().verify(account)
@@ -305,6 +306,7 @@ class OfficialAccountManager(
                             stage = "本机记录保存"
                             committed = persistBlocking(expected)
                         }
+                        deferredHistoryCount = deferred.size
                     } catch (error: Exception) {
                         RequestScope.ensureActive()
                         if (error is CloudClockException || error is CloudIdentityException) throw error
@@ -350,14 +352,18 @@ class OfficialAccountManager(
                 val detail = CloudSyncDiagnostics.describe(error)
                 synchronized(lock) { if (!closed && generation == expected) message = "$stage 未完成（$detail），进度已保留" }
             } finally {
-                val again = synchronized(lock) {
-                    if (closed || generation != expected) false else {
+                val (again, scheduleBackoff) = synchronized(lock) {
+                    if (closed || generation != expected) (false to false) else {
                         syncing = false; syncScope = null
+                        val hasPending = !(history?.pending().isNullOrEmpty() && favorites?.pending().isNullOrEmpty())
                         if (ok) {
                             message = when {
                                 historyFailure == null && favoritesFailure == null ->
-                                    if (history?.pending().isNullOrEmpty() && favorites?.pending().isNullOrEmpty()) "已同步收藏与观看记录"
-                                    else "部分进度等待确认剧集资料"
+                                    when {
+                                        deferredHistoryCount > 0 -> "部分进度等待确认剧集资料"
+                                        hasPending && syncAgain -> "正在继续同步最新变更"
+                                        else -> "已同步收藏与观看记录"
+                                    }
                                 historyFailure == null && favoritesFailure != null ->
                                     "观看记录已同步 · 收藏同步未完成（${CloudSyncDiagnostics.describe(favoritesFailure!!)}）"
                                 historyFailure != null && favoritesFailure == null ->
@@ -366,11 +372,27 @@ class OfficialAccountManager(
                                     "同步未完成（${CloudSyncDiagnostics.describe(historyFailure!!)}），记录已保留"
                             }
                         }
-                        val next = ok && syncAgain; syncAgain = false; next
+                        val hadSyncAgain = syncAgain
+                        syncAgain = false
+                        val immediate = ok && hadSyncAgain
+                        val backoff = !immediate && !closing && session != null &&
+                            (hadSyncAgain || (!ok && hasPending) || (historyFailure != null || favoritesFailure != null) && hasPending)
+                        immediate to backoff
                     }
                 }
                 notifyChanged()
-                if (again) main.post { requestSync() }
+                if (again) {
+                    main.post { requestSync() }
+                } else if (scheduleBackoff) {
+                    main.post {
+                        synchronized(lock) {
+                            if (!closed && !closing && session != null && !syncing && !delayedPending) {
+                                delayedPending = true
+                                main.postDelayed(delayedSync, 30_000)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -443,11 +465,20 @@ class OfficialAccountManager(
 
     fun logout(done: (Boolean) -> Unit) {
         cancelQr()
+        main.removeCallbacks(delayedSync)
         synchronized(lock) {
-            val account = session ?: return
-            val state = history ?: return
-            val favState = favorites ?: return
-            closing = true; generation++; syncScope?.cancel(); syncScope = null; syncing = false
+            if (closed || closing) {
+                main.post { done(false) }
+                return
+            }
+            val account = session
+            val state = history
+            val favState = favorites
+            if (account == null || state == null || favState == null) {
+                main.post { done(true) }
+                return
+            }
+            closing = true; delayedPending = false; generation++; syncScope?.cancel(); syncScope = null; syncing = false; syncAgain = false
             message = "正在退出账号"
             val accountKey = key(account.userId)
             val historyJson = state.encode()
@@ -462,8 +493,17 @@ class OfficialAccountManager(
                     synchronized(lock) {
                         if (closed) return@post
                         closing = false
-                        if (ok) { session = null; history = null; favorites = null; historyRevision++; favoritesRevision++; message = "未登录" }
-                        else message = "退出未完成，请重试"
+                        if (ok) {
+                            session = null; history = null; favorites = null
+                            historyRevision++; favoritesRevision++; message = "未登录"
+                        } else {
+                            message = "退出未完成，请重试"
+                            val hasPending = !(history?.pending().isNullOrEmpty() && favorites?.pending().isNullOrEmpty())
+                            if (session != null && !syncing && hasPending && !delayedPending) {
+                                delayedPending = true
+                                main.postDelayed(delayedSync, 30_000)
+                            }
+                        }
                     }
                     if (ok) { library.useGuestHistory(); library.useGuestFavorites(); historyChanged() }
                     changed(); done(ok)

@@ -48,7 +48,7 @@ class EpisodePanel(
         jump=button("跳转集数") { locate(focused,jump) { target -> focused=target; group=target/20; render() } }
         val seasonBtn=if(seasonCount>=2 && switchSeason!=null) {
             lateinit var btn: TextView
-            btn=button("换季 (${seasonCount}季)") { dismiss(); switchSeason.invoke(btn) }
+            btn=button("换季 (${seasonCount}季)") { switchSeason.invoke(btn) }
             btn
         } else null
         val topButtons=listOfNotNull(close,jump,seasonBtn)

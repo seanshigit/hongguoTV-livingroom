@@ -135,8 +135,12 @@ class Library(context: Context) {
         accountFavoriteEvents = null
         accountFavoriteUpdates.clear()
     }
-    private fun put(key: String, value: Any?) { writes.submit(mapOf(key to { value })) }
+    private fun put(key: String, value: Any?) {
+        if (closed) return
+        writes.submit(mapOf(key to { value }))
+    }
     private fun persist(vararg keys: String) {
+        if (closed) return
         val state = state()
         val batch = linkedMapOf<String, () -> Any?>()
         keys.forEach { key ->
@@ -208,6 +212,7 @@ class Library(context: Context) {
     fun removeHistory(id: String) { historyState().removeHistory(id); accountEvents?.remove(id) ?: persist("progress", "watched") }
     fun clearHistory() { historyState().clearHistory(); accountEvents?.clear() ?: persist("progress", "watched") }
     fun observeFavorite(id: String, count: Int, now: Long, acknowledge: Boolean = false) {
+        if (closed) return
         if (accountFavorites != null) {
             if (!favorite(id)) return
             val previous = accountFavoriteUpdates[id]
@@ -223,6 +228,7 @@ class Library(context: Context) {
         return homes[type].takeIf { age in 0..7 * 24 * 60 * 60 * 1000L }
     }
     fun cacheHome(type: ContentType, items: List<Series>, hasMore: Boolean, loadedPages: Int=1) {
+        if (closed) return
         state()
         if (items.isEmpty()) return
         val now = System.currentTimeMillis()
@@ -257,6 +263,7 @@ class Library(context: Context) {
         }
     fun snapshot() = state().snapshot()
     fun restore(incoming: BackupData, restoreSettings: Boolean) {
+        if (closed) return
         val merged = LibraryBackup.merge(snapshot(), incoming, restoreSettings)
         index = LibraryIndex(merged, state().updates())
         persist("favorites", "later", "progress", "watched", "hidden", "searches", "favoriteUpdates")

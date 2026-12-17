@@ -9,26 +9,51 @@ class SearchCatalog(
     private val clock: ()->Long=System::currentTimeMillis,
     private val supplement: ((String,Int,ContentType)->CatalogPage)? = null,
 ) {
-    private class Session(var touched: Long,var supplementMore: Boolean) {
-        val pages=mutableListOf<CatalogPage>()
-        val pending=mutableListOf<Series>()
-        val seen=mutableSetOf<String>()
-        var sourcePage=1
-        var supplementPage=1
-        var more=true
-        var notice=""
+    private class Session(
+        var touched: Long,
+        var supplementMore: Boolean,
+        val pages: MutableList<CatalogPage> = mutableListOf(),
+        val pending: MutableList<Series> = mutableListOf(),
+        val seen: MutableSet<String> = mutableSetOf(),
+        var sourcePage: Int = 1,
+        var supplementPage: Int = 1,
+        var more: Boolean = true,
+        var notice: String = "",
+    ) {
+        fun copyState(now: Long) = Session(
+            touched = now,
+            supplementMore = supplementMore,
+            pages = pages.toMutableList(),
+            pending = pending.toMutableList(),
+            seen = seen.toMutableSet(),
+            sourcePage = sourcePage,
+            supplementPage = supplementPage,
+            more = more,
+            notice = notice,
+        )
     }
     private val sessions=linkedMapOf<Pair<ContentType,String>,Session>()
 
     @Synchronized fun page(keyword: String,page: Int,type: ContentType): CatalogPage {
         require(keyword.isNotBlank() && keyword.length<=80 && page in 1..MAX_CATALOG_PAGES)
         val key=type to keyword
-        sessions.entries.removeAll { clock()-it.value.touched>300_000 }
-        val session=sessions[key] ?: if(page==1) Session(clock(),supplement!=null).also { sessions[key]=it } else throw SearchSessionExpiredException()
-        session.touched=clock()
-        while(sessions.size>6) sessions.remove(sessions.keys.first())
-        if(page<=session.pages.size) return session.pages[page-1].copy(foundCount=session.seen.size)
-        require(page==session.pages.size+1)
+        val now=clock()
+        sessions.entries.removeAll { now-it.value.touched>300_000 }
+        val existing=sessions[key]
+        if(existing==null && page!=1) throw SearchSessionExpiredException()
+        if(existing!=null) {
+            if(page<=existing.pages.size) {
+                existing.touched=now
+                return existing.pages[page-1].copy(foundCount=existing.seen.size)
+            }
+            if(page!=existing.pages.size+1) {
+                sessions.remove(key)
+                throw SearchSessionExpiredException()
+            }
+        }
+        // Work on an isolated snapshot so mid-flight cancellation or transient network failure
+        // never leaves a half-advanced cursor or phantom 0-page session in [sessions].
+        val session=existing?.copyState(now) ?: Session(now,supplement!=null)
         var notice=session.notice
         // Bounded work keeps an upstream loop or empty advertising page from hanging the TV.
         for(attempt in 1..3) {
@@ -110,7 +135,14 @@ class SearchCatalog(
         val items=session.pending.take(24)
         session.pending.subList(0,items.size).clear()
         if(items.isEmpty() && (session.more || session.supplementMore)) notice="接口本批未返回新剧，下一页继续查找"
-        return CatalogPage(items,session.pending.isNotEmpty() || session.more || session.supplementMore,notice=notice,foundCount=session.seen.size).also { session.pages+=it }
+        return CatalogPage(items,session.pending.isNotEmpty() || session.more || session.supplementMore,notice=notice,foundCount=session.seen.size).also {
+            session.pages+=it
+            sessions[key]=session
+            while(sessions.size>6) {
+                val evict=sessions.keys.firstOrNull { k -> k!=key } ?: break
+                sessions.remove(evict)
+            }
+        }
     }
 
     companion object {

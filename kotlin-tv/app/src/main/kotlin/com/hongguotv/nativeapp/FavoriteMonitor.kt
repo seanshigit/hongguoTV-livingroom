@@ -57,27 +57,32 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
                     owned.run {
                         val currentCount = repository.detail(item, force = true).episodes.size
                         val related = runCatching { repository.related(item.id, force = true) }.getOrDefault(emptyList())
-                        val collection = com.hongguotv.core.RelatedWorks.seasonCollection(item, related, currentCount)
-                        val totalTracked = if (collection != null) {
-                            // Track total episodes across all playable seasons in the collection so both
-                            // new episodes in any season and newly launched seasons trigger an update badge.
-                            val sum = collection.seasons.filterNot { it.upcoming }.sumOf { season ->
-                                if (season.series.id == item.id) currentCount
-                                else season.episodeCount.takeIf { it > 0 } ?: 0
-                            }
-                            maxOf(currentCount, sum)
-                        } else {
-                            currentCount
-                        }
-                        Pair(totalTracked, collection)
+                        val freshCollection = com.hongguotv.core.RelatedWorks.seasonCollection(item, related, currentCount)
+                        Pair(currentCount, freshCollection)
                     }
                 }
                 main.post {
                     if (ticket != epoch) return@post
                     job = null
-                    result.onSuccess { (count, collection) ->
-                        collection?.let { library.saveSeasonCollection(it) }
-                        library.observeFavorite(item.id, count, started)
+                    result.onSuccess { (currentCount, freshCollection) ->
+                        val previousCollection = library.seasonCollection(item.id)
+                        val effectiveCollection = freshCollection ?: previousCollection
+                        val existingTotal = library.favoriteUpdate(item.id)?.total ?: 0
+                        val totalTracked = com.hongguotv.core.trackedCollectionEpisodes(
+                            seriesId = item.id,
+                            singleSeasonCount = currentCount,
+                            collection = effectiveCollection,
+                            existingTrackedTotal = existingTotal,
+                        )
+                        // First-time discovery of an existing multi-season collection upgrades a cold
+                        // single-season favorite baseline without firing a bogus "新增 N 集" badge.
+                        val upgradingSingleBaseline =
+                            freshCollection != null &&
+                                freshCollection.seasons.size >= 2 &&
+                                previousCollection == null &&
+                                existingTotal in 1 until totalTracked
+                        freshCollection?.let { library.saveSeasonCollection(it) }
+                        library.observeFavorite(item.id, totalTracked, started, acknowledge = upgradingSingleBaseline)
                         lastChangedId = item.id
                         consecutiveFailures = 0
                     }.onFailure { failures++; consecutiveFailures++ }

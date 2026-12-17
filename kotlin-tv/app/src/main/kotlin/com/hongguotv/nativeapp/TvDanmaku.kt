@@ -141,6 +141,12 @@ class TvDanmaku(
         updateOverlayRows(incremental = false)
     }
 
+    fun dismissSettings() {
+        val open = dialog
+        dialog = null
+        open?.dismiss()
+    }
+
     fun foreground(value: Boolean) {
         active = value
         main.removeCallbacks(tick)
@@ -148,6 +154,7 @@ class TvDanmaku(
             stage?.syncPlaybackState(discontinuity = true)
             main.post(tick)
         } else {
+            dismissSettings()
             reset()
             stage?.clearAll()
         }
@@ -166,8 +173,7 @@ class TvDanmaku(
     }
 
     fun destroy() {
-        dialog?.dismiss()
-        dialog = null
+        dismissSettings()
         foreground(false)
         stage?.clearAll()
         worker.shutdownNow()
@@ -291,7 +297,14 @@ class TvDanmaku(
                         reset()
                     }
                 }
-                stage?.rebuildStyleAndRespawn()
+                if (which == 7) {
+                    if (active) {
+                        main.removeCallbacks(tick)
+                        main.post(tick)
+                    }
+                } else {
+                    stage?.rebuildStyleAndRespawn()
+                }
                 onChanged()
                 popup.dismiss()
                 if (which != 7) {
@@ -321,6 +334,7 @@ class TvDanmaku(
         var slotHeight = 0
         var textBaseline = 0f
         var padX = 0f
+        var flightClockMs = 0.0
         var animatingOnRenderThread = false
         var armGeneration = 0
 
@@ -682,6 +696,7 @@ class TvDanmaku(
             slot.slotHeight = h
             slot.padX = padPx.toFloat()
             slot.textBaseline = textTopOffset
+            slot.flightClockMs = nowMs
             slot.alpha = slotAlpha
             slot.animatingOnRenderThread = false
             slot.layout(0, top, w, top + h)
@@ -803,8 +818,10 @@ class TvDanmaku(
                 lastFrameNanos = 0L
                 return
             }
+            var frameStepMs = 0.0
             if (lastFrameNanos != 0L) {
                 val dtMs = ((frameTimeNanos - lastFrameNanos).coerceIn(0L, 80_000_000L) / 1_000_000.0) * playbackSpeed
+                frameStepMs = dtMs
                 val correction = targetDriftMs * PLL_GAIN
                 renderClockMs += dtMs + correction
                 targetDriftMs -= correction
@@ -826,10 +843,11 @@ class TvDanmaku(
                 while (i >= 0) {
                     val slot = activeSlots[i]
                     val b = slot.bullet
-                    if (b == null || now >= b.endMs) {
+                    slot.flightClockMs += frameStepMs
+                    if (b == null || slot.flightClockMs >= b.endMs) {
                         recycleSlot(slot)
                     } else if (!slot.animatingOnRenderThread) {
-                        slot.translationX = b.xAt(now, width) - padPx
+                        slot.translationX = b.xAt(slot.flightClockMs, width) - padPx
                     }
                     i--
                 }

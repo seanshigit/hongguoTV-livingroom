@@ -59,7 +59,12 @@ class CloudHistoryState(private val owner: String) {
     fun watched(): Set<String> = watchedIds.toSet()
     fun setWatched(id: String, value: Boolean) {
         require(ID.matches(id))
-        if (value) watchedIds.add(id) else watchedIds.remove(id)
+        if (value) {
+            hidden.remove(id)
+            watchedIds.add(id)
+        } else {
+            watchedIds.remove(id)
+        }
     }
     fun acknowledge(sequence: Long) { queued.entries.removeAll { it.value.sequence == sequence } }
     fun remove(id: String) {

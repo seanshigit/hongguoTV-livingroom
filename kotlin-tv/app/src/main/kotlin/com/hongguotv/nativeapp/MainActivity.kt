@@ -173,6 +173,7 @@ class MainActivity: Activity() {
     private var foundCount=0
     private var lastSearchPage=1
     private data class CatalogState(val page: Int,val items: List<Series>,val hasMore: Boolean,val ranking: ComicRanking?,val loadedPages: Int=1,val notice: String="",val foundCount: Int=items.size)
+    private var committedSearchState: CatalogState?=null
     private var ranking: ComicRanking?=null
     private var rankRefresh: View?=null
     private var rankSubtitle: TextView?=null
@@ -201,6 +202,8 @@ class MainActivity: Activity() {
     private var transportPlay: TextView?=null
     private var sleepButton: TextView?=null
     private var speedDialog: AlertDialog?=null
+    private var activeModal: AlertDialog?=null
+    private var switchingSeason=false
     private var pendingSeek: Long?=null
     private var playError=false
     private var lastSaved=0L
@@ -218,8 +221,24 @@ class MainActivity: Activity() {
             main.postDelayed(this,1000)
         }
     }
-    private val hideHud=Runnable { if(screen=="player" && !panel && player?.isPlaying==true && !playError) hidePlaybackOverlay() }
+    private val hideHud=Runnable { if(screen=="player" && !panel && !switchingSeason && player?.isPlaying==true && !playError) hidePlaybackOverlay() }
     private val seekRunnable=Runnable { pendingSeek?.let { player?.seekTo(it) }; pendingSeek=null }
+    private fun cancelPendingSeek() { main.removeCallbacks(seekRunnable); pendingSeek=null }
+    private fun dismissModals() {
+        val modal=activeModal; activeModal=null; modal?.dismiss()
+        val speed=speedDialog; speedDialog=null; speed?.dismiss()
+        if(::danmaku.isInitialized) danmaku.dismissSettings()
+    }
+    private fun showTrackedModal(dialog: AlertDialog, anchor: View?=null, onDismiss: ()->Unit={}) {
+        activeModal?.let { old -> activeModal=null; old.dismiss() }
+        activeModal=dialog
+        dialog.setOnDismissListener {
+            if(activeModal===dialog) activeModal=null
+            onDismiss()
+            if(foreground && anchor?.isAttachedToWindow==true) anchor.requestFocus()
+        }
+        dialog.show()
+    }
     private fun dp(value: Number)=(value.toFloat()*resources.displayMetrics.density).toInt()
     private fun widthDp()=resources.displayMetrics.widthPixels/resources.displayMetrics.density
     private fun lp(w: Int=LinearLayout.LayoutParams.MATCH_PARENT,h: Int=LinearLayout.LayoutParams.WRAP_CONTENT)=LinearLayout.LayoutParams(w,h)
@@ -341,7 +360,7 @@ class MainActivity: Activity() {
             } catch(e: Exception) {
                 main.post {
                     if(!isDestroyed && generation==ticket) {
-                        if(foreground) failed(e) else deferredWork=DeferredUi({ failed(e) })
+                        if(foreground) failed(e) else { deferredWork?.discard?.invoke(); deferredWork=DeferredUi({ failed(e) }) }
                     }
                 }
             }
@@ -355,7 +374,12 @@ class MainActivity: Activity() {
     }
     private fun switchTab(next: Int) {
         leaveCollection()
-        tabState[tab]=CatalogState(page,catalog,hasMore,ranking,loadedPages,catalogNotice,foundCount); tabFocus[tab]=catalogFocus
+        val currentToSave=if(tab==1 && catalog.isEmpty()) {
+            committedSearchState ?: CatalogState(1,emptyList(),false,null)
+        } else {
+            CatalogState(page,catalog,hasMore,ranking,loadedPages,catalogNotice,foundCount)
+        }
+        tabState[tab]=currentToSave; tabFocus[tab]=catalogFocus
         tab=next; val saved=tabState[next]; page=saved?.page ?: 1; catalog=saved?.items ?: emptyList(); hasMore=saved?.hasMore ?: false; ranking=saved?.ranking; catalogFocus=tabFocus[next].orEmpty()
         loadedPages=saved?.loadedPages ?: 1; catalogNotice=saved?.notice.orEmpty(); foundCount=saved?.foundCount ?: 0
         showCatalog(load=(next<=2 && catalog.isEmpty() && (next!=1 || query.isNotBlank())))
@@ -366,6 +390,7 @@ class MainActivity: Activity() {
         (searchInput as? EditText)?.let { query=it.text.toString().trim() }
         library.contentType=type
         searchCatalog=newSearchCatalog()
+        committedSearchState=null
         for(index in 0..1) { tabState.remove(index); tabFocus.remove(index) }
         releaseCatalogViews()
         page=1; catalog=emptyList(); hasMore=false; ranking=null; catalogFocus=""; homePosition=null
@@ -532,7 +557,10 @@ class MainActivity: Activity() {
                 } else {
                     catalog=result.items; hasMore=result.hasMore; ranking=result.ranking
                     loadedPages=result.loadedPages; catalogNotice=result.notice; foundCount=result.foundCount
-                    if(requestTab==1) lastSearchPage=requestPage
+                    if(requestTab==1) {
+                        lastSearchPage=requestPage
+                        committedSearchState=CatalogState(requestPage,catalog,hasMore,ranking,loadedPages,catalogNotice,foundCount)
+                    }
                     val keepNav=nav.any { it.hasFocus() }; val keepType=typeButtons.values.any { it.hasFocus() }
                     rankSubtitle?.text=ranking?.updatedText?.ifBlank { "来源：红果漫剧热播榜" } ?: "来源：红果漫剧热播榜"
                     body.removeAllViews(); catalogGrid(body,keepNav || focusNav,keepType || focusType)
@@ -886,8 +914,10 @@ class MainActivity: Activity() {
         }
         lateinit var updates: TextView
         updates=setting(device,"版本与更新  ·  ${BuildConfig.VERSION_NAME}") { updater.show(updates) }
-        val license=setting(device,"开源许可") {
-            AlertDialog.Builder(this).setTitle("开源许可").setMessage("本原生版以 GPL-3.0 发布。\n内容协议与加密处理移植自 drpys（22261ad）。\nAndroidX Media3 / OkHttp：Apache-2.0\nKotlin：Apache-2.0\nBouncy Castle：MIT\n完整源码和许可证见 GitHub：N3urda/hongguoTV-updates。").setPositiveButton("关闭",null).show()
+        lateinit var license: TextView
+        license=setting(device,"开源许可") {
+            val d=AlertDialog.Builder(this).setTitle("开源许可").setMessage("本原生版以 GPL-3.0 发布。\n内容协议与加密处理移植自 drpys（22261ad）。\nAndroidX Media3 / OkHttp：Apache-2.0\nKotlin：Apache-2.0\nBouncy Castle：MIT\n完整源码和许可证见 GitHub：N3urda/hongguoTV-updates。").setPositiveButton("关闭",null).create()
+            showTrackedModal(d,license)
         }
         val left=listOf(qualityButton,defaultSpeed,frame,autoNextButton,danmakuSetting); val right=listOf(playbackCacheButton,accountSetting,backup,hidden,updates,license)
         listOf(left,right).forEach { items -> items.forEachIndexed { index,view ->
@@ -905,7 +935,7 @@ class MainActivity: Activity() {
         (searchInput as? EditText)?.let { (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(it.windowToken,0) }
         if(library.contentType!=type) { library.contentType=type; for(index in 0..1) { tabState.remove(index); tabFocus.remove(index) } }
         library.rememberSearch(clean,type); query=clean; tab=1; page=1; catalog=emptyList(); catalogFocus=""
-        searchCatalog=newSearchCatalog(); tabState.remove(1); tabFocus.remove(1); showCatalog(true)
+        searchCatalog=newSearchCatalog(); committedSearchState=null; tabState.remove(1); tabFocus.remove(1); showCatalog(true)
     }
     private fun showSearchHistory(anchor: View) {
         val history=library.searches()
@@ -947,6 +977,12 @@ class MainActivity: Activity() {
             }
         }
     }
+    private fun trackedEpisodesFor(seriesId: String, singleSeasonCount: Int, explicitCollection: SeasonCollection?=null): Int {
+        val col=explicitCollection
+            ?: currentCollection?.takeIf { c -> c.seasons.any { it.series.id==seriesId } }
+            ?: library.seasonCollection(seriesId)
+        return trackedCollectionEpisodes(seriesId,singleSeasonCount,col,library.favoriteUpdate(seriesId)?.total ?: 0)
+    }
     private fun switchSeasonInPlayer(nextSeries: Series) {
         if(screen!="player" || player==null || playerView==null || playError) {
             openDetail(nextSeries,resume=true,autoplay=true)
@@ -955,16 +991,18 @@ class MainActivity: Activity() {
         // Save current season's progress first and disarm playbackReady so playEpisode's
         // internal checkpoint does not write the old season's position onto the new season.
         saveProgress()
+        cancelPendingSeek()
         playbackReady=false
         val warm=nextSeasonDetail?.takeIf { it.series.id==nextSeries.id }
         cancelRelatedLoad()
         pendingDetail=nextSeries; detailAutoplay=true
         fun applyAndPlay(result: Detail) {
+            switchingSeason=false
             detail=result
             nextSeasonDetail=null
             currentRelated=emptyList()
             currentCollection=library.seasonCollection(result.series.id)
-            library.observeFavorite(result.series.id,result.episodes.size,System.currentTimeMillis(),acknowledge=true)
+            library.observeFavorite(result.series.id,trackedEpisodesFor(result.series.id,result.episodes.size,currentCollection),System.currentTimeMillis(),acknowledge=true)
             val progress=library.progress(result.series.id)
             val target=ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true,progress?.episodeIndex)
             episodeIndex=target.index; group=episodeIndex/20
@@ -975,12 +1013,16 @@ class MainActivity: Activity() {
             applyAndPlay(warm)
             return
         }
+        switchingSeason=true
+        cancelRecovery(); cancelPrefetch(); cancelCachePrefetch(); dismissModals()
+        episodePanel?.dismiss(); episodePanel=null; tvTools.close()
         player?.pause()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         panel=false; controls.removeAllViews(); controls.visibility=View.GONE
         playbackTitle.text=nextSeries.title
         playbackText.text="正在切换至 ${nextSeries.title}…"
         progressBar.progress=0; progressBar.visibility=View.VISIBLE; hud.visibility=View.VISIBLE
-        work({ repository.detail(nextSeries) }, { result -> applyAndPlay(result) }, { _ -> openDetail(nextSeries,resume=true,autoplay=true) })
+        work({ repository.detail(nextSeries) }, { result -> applyAndPlay(result) }, { _ -> switchingSeason=false; openDetail(nextSeries,resume=true,autoplay=true) })
     }
     private fun loadSeasonCollection(series: Series, episodeCount: Int) {
         cancelRelatedLoad()
@@ -996,9 +1038,7 @@ class MainActivity: Activity() {
                     currentCollection=col
                     library.saveSeasonCollection(col)
                     if(library.favorite(series.id)) {
-                        val total=col.seasons.filterNot { it.upcoming }.sumOf { s ->
-                            if(s.series.id==series.id) episodeCount else s.episodeCount.coerceAtLeast(0)
-                        }.coerceAtLeast(episodeCount)
+                        val total=trackedEpisodesFor(series.id,episodeCount,col)
                         library.observeFavorite(series.id,total,System.currentTimeMillis(),acknowledge=true)
                     }
                     seasonStripContainer?.takeIf { it.isAttachedToWindow && screen=="detail" }?.let { renderSeasonStrip(it,series,col) }
@@ -1014,17 +1054,19 @@ class MainActivity: Activity() {
         if(idx<0) return null
         return col.seasons.drop(idx+1).firstOrNull { !it.upcoming }
     }
-    private fun showSeasonPicker(collection: SeasonCollection,anchor: View,inPlayer: Boolean=false) {
+    private fun showSeasonPicker(collection: SeasonCollection,anchor: View,inPlayer: Boolean=false,onCancelled: ()->Unit={}) {
         val currentId=detail?.series?.id
         val labels=collection.seasons.map { w ->
             val mark=if(w.series.id==currentId) "（当前）" else ""
             val state=if(w.upcoming) "待上线" else if(w.episodeCount>0) "全 ${w.episodeCount} 集" else "已上线"
             "${w.season.ifBlank { w.series.title }} · ${w.series.title} · $state$mark"
         }.toTypedArray()
-        AlertDialog.Builder(this).setTitle("系列合集 · ${collection.title}（共 ${collection.seasons.size} 季）")
+        var switched=false
+        val d=AlertDialog.Builder(this).setTitle("系列合集 · ${collection.title}（共 ${collection.seasons.size} 季）")
             .setItems(labels) { popup,which ->
-                popup.dismiss()
                 val chosen=collection.seasons[which]
+                if(chosen.series.id!=currentId && !chosen.upcoming) switched=true
+                popup.dismiss()
                 if(chosen.series.id==currentId) return@setItems
                 if(chosen.upcoming) {
                     Toast.makeText(this,"《${chosen.series.title}》尚未上线，上线后合集会自动更新",Toast.LENGTH_SHORT).show()
@@ -1033,7 +1075,10 @@ class MainActivity: Activity() {
                 } else {
                     openDetail(chosen.series,resume=false,autoplay=true)
                 }
-            }.setNegativeButton("关闭",null).show()
+            }.setNegativeButton("关闭",null).create()
+        showTrackedModal(d,anchor) {
+            if(!switched) onCancelled()
+        }
     }
     private fun renderSeasonStrip(container: LinearLayout,current: Series,collection: SeasonCollection) {
         container.removeAllViews()
@@ -1063,6 +1108,11 @@ class MainActivity: Activity() {
         container.addView(scroll,lp(-1,-2).apply { bottomMargin=dp(8) })
     }
     private fun openDetail(series: Series,resume: Boolean=false,autoplay: Boolean=true) {
+        switchingSeason=false
+        if(player!=null || playerView!=null || screen=="player") {
+            saveProgress()
+            releasePlayer()
+        }
         cancelRelatedLoad()
         nextSeasonDetail=null
         currentRelated=emptyList()
@@ -1071,7 +1121,7 @@ class MainActivity: Activity() {
         invalidatePage(); releaseCatalogViews(); screen="detail"; directPlayback=resume; detail=null; synopsisExpanded=false
         val body=base(series.title); message(body,"正在加载剧集…")
         work({ repository.detail(series) }, { result ->
-            detail=result; library.observeFavorite(series.id,result.episodes.size,System.currentTimeMillis(),acknowledge=true)
+            detail=result; library.observeFavorite(series.id,trackedEpisodesFor(series.id,result.episodes.size,currentCollection),System.currentTimeMillis(),acknowledge=true)
             val progress=library.progress(series.id)
             val target=ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true,progress?.episodeIndex)
             episodeIndex=target.index; group=episodeIndex/20
@@ -1102,7 +1152,7 @@ class MainActivity: Activity() {
         favorite=addButton(actions,if(library.favorite(data.series.id)) "已收藏" else "收藏") {
             favoriteMonitor.stop()
             val saved=library.toggle(data.series)
-            if(saved) library.observeFavorite(data.series.id,data.episodes.size,System.currentTimeMillis(),acknowledge=true)
+            if(saved) library.observeFavorite(data.series.id,trackedEpisodesFor(data.series.id,data.episodes.size),System.currentTimeMillis(),acknowledge=true)
             favorite.text=if(saved) "已收藏" else "收藏"
         }
         lateinit var synopsisButton: TextView
@@ -1152,13 +1202,14 @@ class MainActivity: Activity() {
         val claimedHttp=if(prefetched!=null) prefetchHttp.also { prefetchHttp=null } else null
         saveProgress(); library.flush(); invalidatePage(); favoriteMonitor.stop(); releaseCatalogViews()
         if(reuse) {
-            cancelRecovery(); cancelPrefetch(keepMediaSource=prefetchedSource!=null); tvTools.close()
-            episodePanel?.dismiss(); episodePanel=null; speedDialog?.dismiss(); speedDialog=null
+            cancelRecovery(); cancelPrefetch(keepMediaSource=prefetchedSource!=null); tvTools.close(); dismissModals()
+            episodePanel?.dismiss(); episodePanel=null
             playerListener?.let { player?.removeListener(it) }; playerListener=null
             player?.stop(); player?.clearMediaItems()
             video?.close(); video=null; closeTransport(playbackHttp); playbackHttp=null
-            main.removeCallbacks(hideHud); main.removeCallbacks(seekRunnable); pendingSeek=null
+            main.removeCallbacks(hideHud); cancelPendingSeek()
         } else releasePlayer()
+        switchingSeason=false
         artwork.cancelPage(clearMemory=true)
         playbackHttp=claimedHttp; video=prefetched
         var firstReady=true; var firstFrame=true
@@ -1169,7 +1220,8 @@ class MainActivity: Activity() {
         panel=false; playError=false; playbackReady=false; quality=""; pausedForLifecycle=!autoplay
         player?.playWhenReady=requestedAutoplay
         prefetchAttempts=0; prefetchAttemptAt=0
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if(autoplay) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if(!reuse) {
             root.removeAllViews(); root.setBackgroundColor(Color.BLACK)
             val view=PlayerView(this).apply {
@@ -1188,7 +1240,8 @@ class MainActivity: Activity() {
         }
         playbackTitle.text="${data.series.title}  ·  第 ${episodeIndex+1} 集"
         danmaku.foreground(true)
-        playbackText.text="正在获取播放地址…"; progressBar.progress=0; progressBar.visibility=View.VISIBLE; hidePlaybackOverlay()
+        playbackText.text="正在获取播放地址…"; progressBar.progress=0; progressBar.visibility=View.VISIBLE
+        if(autoplay) hidePlaybackOverlay() else showHud()
         controls.removeAllViews(); controls.visibility=View.GONE; transportPlay=null; sleepButton=null
         syncMediaSession()
         val requestedId=data.episodes[episodeIndex]; val maxQuality=library.maxQuality; val ticket=generation
@@ -1235,7 +1288,12 @@ class MainActivity: Activity() {
                         }
                         playbackReady=true
                         if(firstReady) p.currentMediaItem?.let { preloadManager?.remove(it) }
-                        if(firstReady) { firstReady=false; readySince=android.os.SystemClock.elapsedRealtime(); android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=${prefetched!=null} reused=$reuse elapsedMs=${readySince-playbackStarted}") }
+                        if(firstReady) {
+                            firstReady=false
+                            readySince=android.os.SystemClock.elapsedRealtime()
+                            android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=${prefetched!=null} reused=$reuse elapsedMs=${readySince-playbackStarted}")
+                            if(!p.playWhenReady) showHud()
+                        }
                         if(hud.visibility==View.VISIBLE) updatePlaybackText()
                     }
                     syncMediaSession()
@@ -1395,7 +1453,8 @@ class MainActivity: Activity() {
     }
     private fun playerFailure(problem: Throwable) {
         retryPosition=currentPosition().coerceAtLeast(0); retryAutoplay=requestedAutoplay && !sleepStopped
-        saveProgress(); cancelRecovery(); cancelPrefetch(); cancelCachePrefetch()
+        saveProgress(); cancelPendingSeek(); cancelRecovery(); cancelPrefetch(); cancelCachePrefetch()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         playError=true; player?.pause(); progressBar.visibility=View.GONE; hud.visibility=View.VISIBLE; controls.removeAllViews(); controls.visibility=View.VISIBLE; panel=true
         val decoding=problem is PlaybackException && problem.errorCode in 3000..4999
         val retryable=if(problem is PlaybackException) problem.errorCode in 2000..2999 || problem.errorCode==PlaybackException.ERROR_CODE_TIMEOUT else problem is java.io.IOException && !(problem is ProviderPlaybackException && problem.sourceCode==110001)
@@ -1435,23 +1494,25 @@ class MainActivity: Activity() {
         progressBar.progress=if(duration>0) (position*1000/duration).toInt().coerceIn(0,1000) else 0
     }
     private fun requestPlayback(play: Boolean) {
+        if(switchingSeason) return
         requestedAutoplay=play; pausedForLifecycle=!play
         if(play) sleepStopped=false
         if(!play) { player?.pause(); retryAutoplay=false; saveProgress() }
         else if(playError) { playEpisode(episodeIndex,retryPosition,true); return }
         else if(episodePanel==null) { if(player?.playbackState==Player.STATE_ENDED) player?.seekTo(0); player?.play() }
-        if(!play) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if(!play || episodePanel!=null) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         showHud(); updatePlaybackText(); syncMediaSession(); if(panel && episodePanel==null) showPanel()
     }
     private fun togglePlayback()=requestPlayback(!(if(playbackReady) player?.playWhenReady ?: requestedAutoplay else requestedAutoplay))
     private fun seekTo(position: Long) {
+        if(switchingSeason) return
         val p=player ?: return; if(!playbackReady || p.duration<=0) return
-        main.removeCallbacks(seekRunnable); pendingSeek=null
+        cancelPendingSeek()
         p.seekTo(position.coerceIn(0,(p.duration-500).coerceAtLeast(0))); danmaku.notifyPlayerStateChanged(discontinuity=true); updatePlaybackText(); syncMediaSession(); showHud()
     }
     private fun skipEpisode(direction: Int) {
-        if(!foreground || screen!="player") return
+        if(!foreground || screen!="player" || switchingSeason) return
         val count=detail?.episodes?.size ?: return
         val target=episodeIndex+direction
         if(target in 0 until count) playEpisode(target)
@@ -1471,7 +1532,7 @@ class MainActivity: Activity() {
     }
     private fun stopForSleep() {
         sleepStopped=true; requestedAutoplay=false; retryAutoplay=false; pausedForLifecycle=true
-        cancelRecovery(); player?.pause(); saveProgress()
+        saveProgress(); cancelPendingSeek(); cancelRecovery(); player?.pause()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         playbackText.text="定时停止已生效 · 观看位置已保存 · 按播放可继续"
         showHud(); if(!playError && episodePanel==null) showPanel(); syncMediaSession()
@@ -1496,6 +1557,7 @@ class MainActivity: Activity() {
         })
     }
     private fun seek(direction: Int,repeat: Int) {
+        if(switchingSeason) return
         val p=player ?: return; if(!playbackReady) return
         val duration=p.duration; if(duration<=0) return
         val step=if(repeat>4) 30000 else 10000
@@ -1503,7 +1565,7 @@ class MainActivity: Activity() {
         main.removeCallbacks(seekRunnable); main.postDelayed(seekRunnable,160); updatePlaybackText(); showHud()
     }
     private fun showPanel() {
-        if(playError) return
+        if(playError || switchingSeason) return
         panel=true; showHud(); controls.visibility=View.VISIBLE; controls.removeAllViews()
         val transport=row(); controls.addView(transport)
         val play=addButton(transport,if(player?.playWhenReady==true) "暂停" else "播放") { togglePlayback() }.also { transportPlay=it }
@@ -1567,17 +1629,31 @@ class MainActivity: Activity() {
                 if(anchor.tag!="playback-settings") anchor.text=(if(inPlayer) "清晰度 " else "默认清晰度  ·  ")+"${target}P"
                 if(inPlayer && changed) playEpisode(episodeIndex,currentPosition(),player?.playWhenReady ?: requestedAutoplay)
             }.setNegativeButton("取消",null).create()
-        dialog.setOnDismissListener { if(anchor.isAttachedToWindow) anchor.requestFocus() }
-        dialog.show()
+        showTrackedModal(dialog,anchor) {
+            if(inPlayer) showHud()
+        }
     }
     private fun showEpisodePanel(anchor: View) {
+        if(switchingSeason || playError) return
         val data=detail ?: return
         if(episodePanel!=null) return
         val ticket=generation
         val overlayWasVisible=hud.visibility==View.VISIBLE
         requestedAutoplay=player?.playWhenReady ?: requestedAutoplay
-        player?.pause(); saveProgress()
+        saveProgress(); cancelPendingSeek()
+        player?.pause()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         var resumeOnClose=true
+        fun restoreAfterModal() {
+            if(foreground && generation==ticket && screen=="player" && !switchingSeason && !playError) {
+                if(requestedAutoplay && !sleepStopped && !pausedForLifecycle) {
+                    player?.play()
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                if(anchor.isAttachedToWindow) anchor.requestFocus()
+                if(overlayWasVisible || sleepStopped || !requestedAutoplay) showHud() else hidePlaybackOverlay()
+            }
+        }
         val col=currentCollection ?: library.seasonCollection(data.series.id)
         val next=EpisodePanel(this,data.episodes.size,episodeIndex,
             { current,view,located -> tvTools.episodePicker(data.episodes.size,current,view,located) },
@@ -1587,14 +1663,18 @@ class MainActivity: Activity() {
             },
             {
                 episodePanel=null
-                if(resumeOnClose && foreground && generation==ticket && screen=="player") {
-                    if(requestedAutoplay && !sleepStopped && !pausedForLifecycle) player?.play()
-                    if(anchor.isAttachedToWindow) anchor.requestFocus()
-                    if(overlayWasVisible) showHud() else hidePlaybackOverlay()
-                }
+                if(resumeOnClose) restoreAfterModal()
             },
             seasonCount=col?.playableCount ?: 0,
-            switchSeason=col?.let { collection -> { _ -> showSeasonPicker(collection,anchor,inPlayer=true) } },
+            switchSeason=col?.let { collection ->
+                { _ ->
+                    // Suppress resumeOnClose BEFORE dismissing EpisodePanel so Season 1 never
+                    // spuriously unpauses behind the SeasonPicker dialog!
+                    resumeOnClose=false
+                    episodePanel?.dismiss()
+                    showSeasonPicker(collection,anchor,inPlayer=true) { restoreAfterModal() }
+                }
+            },
         )
         episodePanel=next; next.show()
     }
@@ -1602,16 +1682,17 @@ class MainActivity: Activity() {
     private fun formatTime(millis: Long): String { val seconds=(millis.coerceAtLeast(0)/1000); return "%02d:%02d".format(seconds/60,seconds%60) }
     private fun saveProgress(completed: Boolean=false) {
         val p=player ?: return; val data=detail ?: return; if(!playbackReady || episodeIndex !in data.episodes.indices) return
-        library.save(WatchProgress(data.series,data.episodes[episodeIndex],episodeIndex,p.currentPosition.coerceAtLeast(0),p.duration.coerceAtLeast(0),completed || p.playbackState==Player.STATE_ENDED,System.currentTimeMillis()))
+        val pos=(pendingSeek ?: p.currentPosition).coerceAtLeast(0)
+        library.save(WatchProgress(data.series,data.episodes[episodeIndex],episodeIndex,pos,p.duration.coerceAtLeast(0),completed || p.playbackState==Player.STATE_ENDED,System.currentTimeMillis()))
     }
     private fun releasePlayer() {
+        switchingSeason=false
         if(::danmaku.isInitialized) danmaku.foreground(false)
-        cancelRecovery(); cancelPrefetch(); cancelCachePrefetch(); mediaSession.deactivate(); tvTools.close()
+        cancelRecovery(); cancelPrefetch(); cancelCachePrefetch(); mediaSession.deactivate(); tvTools.close(); dismissModals()
         preloadManager?.release(); preloadManager=null
         val wasForeground=foreground; foreground=false
         val oldPanel=episodePanel; episodePanel=null; oldPanel?.dismiss(); foreground=wasForeground
-        speedDialog?.dismiss(); speedDialog=null
-        main.removeCallbacks(hideHud); main.removeCallbacks(seekRunnable); pendingSeek=null
+        main.removeCallbacks(hideHud); cancelPendingSeek()
         playerListener?.let { player?.removeListener(it) }; playerListener=null
         video?.close(); video=null; playerView?.player=null; playerView=null; player?.release(); player=null; playbackReady=false; transportPlay=null; sleepButton=null
         closeTransport(playbackHttp); playbackHttp=null
@@ -1624,7 +1705,7 @@ class MainActivity: Activity() {
     private fun goBack() {
         if(!library.isLoaded) { finish(); return }
         when(screen) {
-            "player" -> if(hud.visibility==View.VISIBLE && !playError) hidePlaybackOverlay() else returnToDetail()
+            "player" -> if(switchingSeason) { pendingDetail=null; switchingSeason=false; returnToDetail() } else if(hud.visibility==View.VISIBLE && !playError) hidePlaybackOverlay() else returnToDetail()
             "detail" -> showCatalog()
             else -> if(collection!=null) { leaveCollection(); showCatalog() } else if(nav.any { it.hasFocus() }) { if(tab!=0) { switchTab(0); nav[0].requestFocus() } else finish() } else nav.getOrNull(tab)?.requestFocus()
         }
@@ -1675,7 +1756,6 @@ class MainActivity: Activity() {
     }
     override fun onResume() {
         super.onResume(); foreground=true; main.removeCallbacks(tick); main.post(tick)
-        updater.resume()
         if(library.isLoaded && accountReady) {
             applyPlaybackCacheLimit()
             if(initialCatalogPending) showCatalog(load=true)
@@ -1690,19 +1770,35 @@ class MainActivity: Activity() {
                 val waiting=deferredWork; deferredWork=null; waiting?.apply?.invoke()
             }
             if(screen=="catalog") favoriteMonitor.check()
-            if(screen=="player") { syncMediaSession(); if(::danmaku.isInitialized) danmaku.foreground(true) }
+            if(screen=="player") {
+                if(!requestedAutoplay) showHud()
+                syncMediaSession()
+                if(::danmaku.isInitialized) danmaku.foreground(true)
+            }
         } else libraryLoadError?.let(::showLibraryError)
+        // Resume updater AFTER view restoration so any permission-return dialog binds to the live view tree.
+        updater.resume()
     }
     override fun onPause() {
         updater.pause()
-        foreground=false; main.removeCallbacks(tick); cancelRecovery(); cancelPrefetch(); cancelCachePrefetch(); mediaSession.deactivate()
+        foreground=false; main.removeCallbacks(tick); saveProgress(); cancelPendingSeek(); cancelRecovery(); cancelPrefetch(); cancelCachePrefetch(); mediaSession.deactivate()
         sleepTimer.cancel(); favoriteMonitor.stop(); detailAutoplay=false; requestedAutoplay=false; pausedForLifecycle=true
         if(::danmaku.isInitialized) danmaku.foreground(false)
-        player?.pause(); saveProgress(); library.flush(); account.requestSync(); super.onPause()
+        player?.pause()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        library.flush(); account.requestSync(); super.onPause()
     }
     override fun onStop() {
-        restoreStoppedPage=true; generation++; cancelWork(); tvTools.close()
-        if(screen=="player") { startPosition=currentPosition(); saveProgress(); releasePlayer() }
+        restoreStoppedPage=true; generation++; cancelWork(); tvTools.close(); dismissModals()
+        if(screen=="player") {
+            if(switchingSeason && pendingDetail!=null) {
+                // Preserve pending cross-season target across stop/resume instead of reverting to old season.
+                releasePlayer()
+                screen="detail"; detail=null; directPlayback=true
+            } else {
+                startPosition=currentPosition(); saveProgress(); releasePlayer()
+            }
+        }
         artwork.cancelPage(clearMemory=true); library.flush(); super.onStop()
     }
     override fun onTrimMemory(level: Int) {
@@ -1711,7 +1807,7 @@ class MainActivity: Activity() {
         if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) cancelPrefetch()
     }
     override fun onDestroy() {
-        generation++; cancelWork(); cancelRelatedLoad()
+        generation++; cancelWork(); cancelRelatedLoad(); dismissModals()
         if(networkRegistered) connectivity.unregisterNetworkCallback(networkCallback)
         if(::danmaku.isInitialized) danmaku.destroy()
         favoriteMonitor.destroy(); tvTools.destroy(); updater.destroy(); saveProgress(); releasePlayer(); account.close(); library.close()
