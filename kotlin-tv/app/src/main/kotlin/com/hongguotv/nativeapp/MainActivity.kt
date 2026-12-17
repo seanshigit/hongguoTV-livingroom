@@ -1415,7 +1415,7 @@ class MainActivity: Activity() {
     }
     private fun hidePlaybackOverlay() {
         main.removeCallbacks(hideHud)
-        panel=false; controls.visibility=View.GONE; controls.clearFocus(); hud.visibility=View.GONE
+        panel=false; controls.visibility=View.GONE; controls.clearFocus(); hud.visibility=View.INVISIBLE
     }
     private fun showHud() {
         if(screen!="player") return

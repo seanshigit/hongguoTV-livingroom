@@ -30,12 +30,11 @@ import okhttp3.OkHttpClient
 import org.json.JSONObject
 
 /**
- * High-framerate Android TV danmaku engine powered by pooled GPU hardware layers + RenderThread C++ translationX:
- * - Zero CPU Bitmap allocations and zero glTexImage2D uploads.
- * - Each bullet slot renders its stroked+filled glyphs ONCE into a GPU LAYER_TYPE_HARDWARE FBO upon spawn,
- *   then glides across the screen via native RenderThread ViewPropertyAnimator (0 onDraw calls during flight).
- * - Automatically falls back to Choreographer RenderNode.setTranslationX if system animator_duration_scale is 0.
- * - Direct child.layout(...) inside DanmakuStageView avoids any requestLayout() bubbling up to PlayerView/root.
+ * Uninterrupted RenderThread Android TV danmaku engine:
+ * - In-flight bullets are NEVER cancelled/respawned by minor A/V clock drift (drift only adjusts future spawns).
+ * - User pause stops bullets in 0ms, while transient <450ms network micro-buffering is debounced so bullets never stutter mid-screen.
+ * - Permanently mounted off-screen BulletSlotViews use native RenderNode DisplayLists (zero per-bullet FBO allocation/destruction churn,
+ *   zero postOnAnimation 1-frame freeze, zero CPU Bitmaps, and zero requestLayout() propagation).
  */
 class TvDanmaku(
     private val activity: Activity,
@@ -50,8 +49,11 @@ class TvDanmaku(
         const val DEFAULT_STROKE_DP = 2
         const val MAX_LANES = 8
         const val POOL_SIZE = 36
-        const val SNAP_DRIFT_MS = 220.0
-        const val PLL_GAIN = 0.06
+        const val PARKED_X = 100_000f
+        const val SEEK_RESET_THRESHOLD_MS = 1500.0
+        const val DRIFT_SNAP_FUTURE_ONLY_MS = 250.0
+        const val PLL_GAIN = 0.05
+        const val BUFFER_PAUSE_DEBOUNCE_MS = 450L
         val LINEAR = LinearInterpolator()
     }
 
@@ -88,7 +90,7 @@ class TvDanmaku(
         return next
     }
 
-    /** Instant notification from MainActivity Player.Listener (0ms play/pause/speed/seek response). */
+    /** Instant notification from MainActivity Player.Listener. */
     fun notifyPlayerStateChanged(discontinuity: Boolean = false) {
         if (!active) return
         stage?.syncPlaybackState(discontinuity = discontinuity)
@@ -306,7 +308,10 @@ class TvDanmaku(
         d.show()
     }
 
-    /** Ultra-lightweight leaf View drawn ONCE into a GPU LAYER_TYPE_HARDWARE FBO per flight. */
+    /**
+     * Permanently VISIBLE leaf View parked off-screen when idle.
+     * Uses Android HWUI's native RenderNode DisplayList + GPU glyph atlas directly (no FBO allocation churn).
+     */
     private inner class BulletSlotView(
         private val fill: Paint,
         private val outline: Paint,
@@ -323,7 +328,8 @@ class TvDanmaku(
             isFocusable = false
             isClickable = false
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-            visibility = INVISIBLE
+            visibility = VISIBLE
+            translationX = PARKED_X
         }
 
         override fun hasOverlappingRendering(): Boolean = false
@@ -344,6 +350,18 @@ class TvDanmaku(
         private var renderClockMs = 0.0
         private var targetDriftMs = 0.0
         private var lastFrameNanos = 0L
+        private var bufferPausePending = false
+
+        private val bufferPauseRunnable = Runnable {
+            bufferPausePending = false
+            val p = player()
+            val actuallyReady = active && enabled && p != null && p.playWhenReady && p.playbackState == Player.STATE_READY
+            if (!actuallyReady && playing) {
+                playing = false
+                pauseActiveSlots()
+                stopLoop()
+            }
+        }
 
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG).apply {
             typeface = Typeface.DEFAULT_BOLD
@@ -355,9 +373,9 @@ class TvDanmaku(
             strokeCap = Paint.Cap.ROUND
             color = Color.argb(235, 0, 0, 0)
         }
-        private val layerPaint = Paint()
         private val widthCache = HashMap<String, Float>(256)
         private var cachedStyleSig = ""
+        private var slotAlpha = DEFAULT_OPACITY / 100f
 
         private val idleSlots = ArrayDeque<BulletSlotView>(POOL_SIZE)
         private val activeSlots = ArrayList<BulletSlotView>(POOL_SIZE)
@@ -388,29 +406,40 @@ class TvDanmaku(
         override fun shouldDelayChildPressedState(): Boolean = false
 
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-            // Slots are positioned explicitly via slot.layout(...) upon spawn so child updates
-            // never trigger parent/root relayout passes.
+            // Slots are positioned explicitly via slot.layout(...) upon spawn; zero parent relayout passes.
         }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
             if (w > 0 && h > 0 && (w != oldw || h != oldh)) {
-                recycleAllActive()
-                updateSchedule(incremental = false)
-                respawnVisibleAtCurrentClock()
+                val hadSize = oldw > 0 && oldh > 0
+                updateSchedule(incremental = hadSize)
+                if (!hadSize) {
+                    recycleAllActive()
+                    respawnVisibleAtCurrentClock()
+                }
+            }
+        }
+
+        private fun cancelBufferPause() {
+            if (bufferPausePending) {
+                bufferPausePending = false
+                main.removeCallbacks(bufferPauseRunnable)
             }
         }
 
         fun onEnabledChanged(on: Boolean) {
+            cancelBufferPause()
             if (!on) {
                 stopLoop()
                 recycleAllActive()
             } else {
-                syncPlaybackState(discontinuity = true)
+                syncPlaybackState(discontinuity = true, forceRespawn = true)
             }
         }
 
         fun clearAll() {
+            cancelBufferPause()
             stopLoop()
             recycleAllActive()
             items = emptyList()
@@ -422,21 +451,22 @@ class TvDanmaku(
         }
 
         fun rebuildStyleAndRespawn() {
+            cancelBufferPause()
             stopLoop()
             recycleAllActive()
             widthCache.clear()
             updateSchedule(incremental = false)
-            syncPlaybackState(discontinuity = true)
+            syncPlaybackState(discontinuity = true, forceRespawn = true)
         }
 
         fun setItems(values: List<DanmakuItem>, incremental: Boolean) {
             items = values
             updateSchedule(incremental = incremental)
             if (!clockInitialized) {
-                syncPlaybackState(discontinuity = true)
+                syncPlaybackState(discontinuity = true, forceRespawn = true)
             } else {
-                // Re-align nextSpawnIndex without disturbing already-active slots.
-                nextSpawnIndex = DanmakuLayout.firstStartingAfter(scheduled, renderClockMs.toLong() - 60L)
+                // Only align future spawn pointer — NEVER touch already-flying slots!
+                nextSpawnIndex = DanmakuLayout.firstStartingAfter(scheduled, renderClockMs.toLong() - 40L)
                 if (playing && !loopPosted && scheduled.isNotEmpty() && isAttachedToWindow) {
                     startLoop()
                 }
@@ -452,6 +482,7 @@ class TvDanmaku(
             strokePx = dp(DEFAULT_STROKE_DP).coerceAtLeast(1)
             padPx = strokePx + 2
             val alphaPercent = prefs.getInt("alpha", DEFAULT_OPACITY).coerceIn(20, 100)
+            slotAlpha = alphaPercent / 100f
             val sig = "$textSizePx:$strokePx"
             if (sig != cachedStyleSig) {
                 cachedStyleSig = sig
@@ -462,7 +493,6 @@ class TvDanmaku(
             outline.textSize = fill.textSize
             outline.alpha = 240
             outline.strokeWidth = strokePx * 1.35f
-            layerPaint.alpha = alphaPercent * 255 / 100
 
             val metrics = fill.fontMetricsInt
             val textHeightPx = (metrics.bottom - metrics.top + strokePx * 2).coerceAtLeast(1)
@@ -495,57 +525,52 @@ class TvDanmaku(
             )
         }
 
-        fun syncPlaybackState(discontinuity: Boolean) {
+        fun syncPlaybackState(discontinuity: Boolean, forceRespawn: Boolean = false) {
             val p = player()
-            val shouldRun = active && enabled && p != null && p.isPlaying && p.playbackState == Player.STATE_READY
-            val newSpeed = (p?.playbackParameters?.speed ?: 1f).toDouble().coerceIn(0.25, 4.0)
+            if (!enabled || !active || p == null) {
+                cancelBufferPause()
+                playing = false
+                stopLoop()
+                if (!enabled || !active) recycleAllActive() else pauseActiveSlots()
+                return
+            }
+
+            val newSpeed = p.playbackParameters.speed.toDouble().coerceIn(0.25, 4.0)
             val speedChanged = abs(newSpeed - playbackSpeed) > 0.01
             playbackSpeed = newSpeed
 
-            var snapped = false
-            if (p != null) {
-                val pos = p.currentPosition.coerceAtLeast(0L).toDouble()
-                if (!clockInitialized || discontinuity || abs(pos - renderClockMs) > SNAP_DRIFT_MS) {
-                    renderClockMs = pos
-                    targetDriftMs = 0.0
-                    clockInitialized = true
-                    snapped = true
-                } else {
-                    targetDriftMs = pos - renderClockMs
-                }
-            }
-
-            if (!enabled || !active) {
-                playing = false
-                stopLoop()
+            val pos = p.currentPosition.coerceAtLeast(0L).toDouble()
+            val firstInit = !clockInitialized
+            val bigSeek = discontinuity && abs(pos - renderClockMs) > SEEK_RESET_THRESHOLD_MS
+            if (firstInit || forceRespawn || bigSeek) {
+                cancelBufferPause()
+                renderClockMs = pos
+                targetDriftMs = 0.0
+                clockInitialized = true
                 recycleAllActive()
-                return
-            }
-
-            if (snapped) {
-                recycleAllActive()
-                playing = shouldRun
+                val readyNow = p.playWhenReady && p.playbackState == Player.STATE_READY
+                playing = readyNow
                 respawnVisibleAtCurrentClock()
-                if (shouldRun && scheduled.isNotEmpty() && isAttachedToWindow) startLoop() else stopLoop()
+                if (readyNow && scheduled.isNotEmpty() && isAttachedToWindow) startLoop() else stopLoop()
                 return
             }
 
-            if (shouldRun != playing) {
-                playing = shouldRun
-                if (shouldRun) {
-                    resumeActiveSlots()
-                    if (scheduled.isNotEmpty() && isAttachedToWindow) startLoop()
-                } else {
-                    pauseActiveSlots()
-                    stopLoop()
-                }
-            } else if (shouldRun && speedChanged) {
-                resumeActiveSlots()
+            // Minor discontinuity or normal clock drift: NEVER interrupt already-flying bullets!
+            val drift = pos - renderClockMs
+            if (abs(drift) > DRIFT_SNAP_FUTURE_ONLY_MS) {
+                renderClockMs = pos
+                targetDriftMs = 0.0
+                nextSpawnIndex = DanmakuLayout.firstStartingAfter(scheduled, pos.toLong())
+            } else {
+                targetDriftMs = drift
             }
+
+            applyRunState(p, speedChanged)
         }
 
         fun onPeriodicPlayerSample(p: Player?) {
-            if (p == null) {
+            if (p == null || !enabled || !active) {
+                cancelBufferPause()
                 if (playing) {
                     playing = false
                     pauseActiveSlots()
@@ -553,36 +578,77 @@ class TvDanmaku(
                 }
                 return
             }
-            val shouldRun = active && enabled && p.isPlaying && p.playbackState == Player.STATE_READY
             val newSpeed = p.playbackParameters.speed.toDouble().coerceIn(0.25, 4.0)
             val speedChanged = abs(newSpeed - playbackSpeed) > 0.01
             playbackSpeed = newSpeed
             val pos = p.currentPosition.coerceAtLeast(0L).toDouble()
 
-            if (!clockInitialized || abs(pos - renderClockMs) > SNAP_DRIFT_MS) {
+            if (!clockInitialized) {
                 renderClockMs = pos
                 targetDriftMs = 0.0
                 clockInitialized = true
-                recycleAllActive()
-                playing = shouldRun
-                if (enabled && active) respawnVisibleAtCurrentClock()
-                if (shouldRun && scheduled.isNotEmpty() && isAttachedToWindow) startLoop() else stopLoop()
+                val readyNow = p.playWhenReady && p.playbackState == Player.STATE_READY
+                playing = readyNow
+                respawnVisibleAtCurrentClock()
+                if (readyNow && scheduled.isNotEmpty() && isAttachedToWindow) startLoop() else stopLoop()
                 return
             }
 
-            targetDriftMs = pos - renderClockMs
-            if (shouldRun != playing) {
-                playing = shouldRun
-                if (shouldRun) {
-                    resumeActiveSlots()
-                    if (scheduled.isNotEmpty() && isAttachedToWindow) startLoop()
-                } else {
+            val drift = pos - renderClockMs
+            if (abs(drift) > SEEK_RESET_THRESHOLD_MS) {
+                // Unexpected >1.5s jump (external media session seek): reset cleanly.
+                cancelBufferPause()
+                renderClockMs = pos
+                targetDriftMs = 0.0
+                recycleAllActive()
+                val readyNow = p.playWhenReady && p.playbackState == Player.STATE_READY
+                playing = readyNow
+                respawnVisibleAtCurrentClock()
+                if (readyNow && scheduled.isNotEmpty() && isAttachedToWindow) startLoop() else stopLoop()
+                return
+            } else if (abs(drift) > DRIFT_SNAP_FUTURE_ONLY_MS) {
+                // Moderate A/V settle drift (250ms..1500ms): adjust clock for FUTURE bullets only;
+                // keep all currently flying bullets gliding smoothly without any freeze!
+                renderClockMs = pos
+                targetDriftMs = 0.0
+                nextSpawnIndex = DanmakuLayout.firstStartingAfter(scheduled, pos.toLong())
+            } else {
+                targetDriftMs = drift
+            }
+
+            applyRunState(p, speedChanged)
+        }
+
+        private fun applyRunState(p: Player, speedChanged: Boolean) {
+            val userWantsPlay = p.playWhenReady && p.playbackState != Player.STATE_ENDED && p.playbackState != Player.STATE_IDLE
+            val isReady = userWantsPlay && p.playbackState == Player.STATE_READY
+
+            if (!userWantsPlay) {
+                // Explicit user pause or episode ended -> freeze immediately in 0ms.
+                cancelBufferPause()
+                if (playing) {
+                    playing = false
                     pauseActiveSlots()
                     stopLoop()
                 }
-            } else if (shouldRun) {
-                if (speedChanged) resumeActiveSlots()
-                if (!loopPosted && scheduled.isNotEmpty() && isAttachedToWindow) startLoop()
+                return
+            }
+
+            if (isReady) {
+                cancelBufferPause()
+                if (!playing) {
+                    playing = true
+                    resumeActiveSlots()
+                    if (scheduled.isNotEmpty() && isAttachedToWindow) startLoop()
+                } else {
+                    if (speedChanged) resumeActiveSlots()
+                    if (!loopPosted && scheduled.isNotEmpty() && isAttachedToWindow) startLoop()
+                }
+            } else if (playing && !bufferPausePending) {
+                // Transient STATE_BUFFERING while playWhenReady == true: debounce 450ms so brief
+                // network jitter never slams the brakes on bullets halfway across the screen.
+                bufferPausePending = true
+                main.postDelayed(bufferPauseRunnable, BUFFER_PAUSE_DEBOUNCE_MS)
             }
         }
 
@@ -616,32 +682,24 @@ class TvDanmaku(
             slot.slotHeight = h
             slot.padX = padPx.toFloat()
             slot.textBaseline = textTopOffset
+            slot.alpha = slotAlpha
             slot.animatingOnRenderThread = false
             slot.layout(0, top, w, top + h)
             val initialX = b.xAt(nowMs, width) - padPx
             slot.translationX = initialX
-            slot.visibility = VISIBLE
-            slot.setLayerType(LAYER_TYPE_HARDWARE, layerPaint)
             slot.invalidate()
 
             activeSlots += slot
             activeKeys += b.key
 
             if (playing && ValueAnimator.areAnimatorsEnabled()) {
-                // Wait 1 VSync so the GPU LAYER_TYPE_HARDWARE FBO is already recorded & backed,
-                // guaranteeing ViewPropertyAnimatorRT runs translationX in C++ on RenderThread.
-                slot.postOnAnimation {
-                    if (slot.armGeneration == ticket && slot.bullet === b && playing && active && enabled) {
-                        launchRenderThreadFlight(slot, ticket, syncToClock = true)
-                    }
-                }
+                launchRenderThreadFlight(slot, ticket)
             }
         }
 
-        private fun launchRenderThreadFlight(slot: BulletSlotView, ticket: Int, syncToClock: Boolean = false) {
-            val b = slot.bullet ?: return
+        private fun launchRenderThreadFlight(slot: BulletSlotView, ticket: Int) {
             val endX = -(slot.slotWidth + padPx).toFloat()
-            val curX = if (syncToClock) (b.xAt(renderClockMs, width) - padPx).also { slot.translationX = it } else slot.translationX
+            val curX = slot.translationX
             val totalDist = (width + slot.slotWidth).toFloat().coerceAtLeast(1f)
             val remDist = (curX - endX).coerceAtLeast(0f)
             val remMs = ((remDist / totalDist) * travelMs / playbackSpeed).toLong()
@@ -650,6 +708,7 @@ class TvDanmaku(
                 return
             }
             slot.animatingOnRenderThread = true
+            slot.animate().setListener(null)
             slot.animate().cancel()
             slot.animate()
                 .translationX(endX)
@@ -681,7 +740,7 @@ class TvDanmaku(
             val useRt = ValueAnimator.areAnimatorsEnabled()
             val snapshot = activeSlots.toList()
             for (slot in snapshot) {
-                val b = slot.bullet ?: continue
+                if (slot.bullet == null) continue
                 slot.armGeneration++
                 val ticket = slot.armGeneration
                 val frozenX = slot.translationX
@@ -702,8 +761,7 @@ class TvDanmaku(
             slot.animate().cancel()
             slot.bullet?.let { activeKeys.remove(it.key) }
             slot.bullet = null
-            slot.visibility = INVISIBLE
-            slot.setLayerType(LAYER_TYPE_NONE, null)
+            slot.translationX = PARKED_X
             if (activeSlots.remove(slot)) {
                 idleSlots.addLast(slot)
             }
@@ -719,8 +777,7 @@ class TvDanmaku(
                 slot.animate().setListener(null)
                 slot.animate().cancel()
                 slot.bullet = null
-                slot.visibility = INVISIBLE
-                slot.setLayerType(LAYER_TYPE_NONE, null)
+                slot.translationX = PARKED_X
                 idleSlots.addLast(slot)
             }
         }
@@ -755,7 +812,6 @@ class TvDanmaku(
             lastFrameNanos = frameTimeNanos
 
             val now = renderClockMs
-            // Spawn any newly due bullets (most frames spawn 0 bullets = ~5ns integer check!).
             while (nextSpawnIndex < scheduled.size) {
                 val candidate = scheduled[nextSpawnIndex]
                 if (candidate.startMs > now) break
@@ -765,7 +821,6 @@ class TvDanmaku(
                 }
             }
 
-            // Fallback path ONLY when the TV box has system animations disabled (animator_duration_scale == 0).
             if (!ValueAnimator.areAnimatorsEnabled() && activeSlots.isNotEmpty()) {
                 var i = activeSlots.lastIndex
                 while (i >= 0) {
@@ -785,10 +840,11 @@ class TvDanmaku(
 
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
-            syncPlaybackState(discontinuity = true)
+            syncPlaybackState(discontinuity = true, forceRespawn = true)
         }
 
         override fun onDetachedFromWindow() {
+            cancelBufferPause()
             stopLoop()
             recycleAllActive()
             super.onDetachedFromWindow()
