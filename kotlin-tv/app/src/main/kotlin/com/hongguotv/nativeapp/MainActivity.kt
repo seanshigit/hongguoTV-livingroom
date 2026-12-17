@@ -44,9 +44,15 @@ class MainActivity: Activity() {
             if(generation==ticket && screen=="catalog" && tab==1) searchStatus?.text="正在查找“$keyword” · 已检索官网片库 $count 部"
         } }
     },supplement={ keyword,page,type -> repository.searchSupplement(keyword,page,type) })
-    private val networkCleanup=Executors.newSingleThreadExecutor()
-    private val prefetchWorker=Executors.newSingleThreadExecutor()
-    private val cachePrefetchWorker=Executors.newSingleThreadExecutor()
+    private fun bgExecutor(name: String)=Executors.newSingleThreadExecutor { r ->
+        Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+            r.run()
+        },name)
+    }
+    private val networkCleanup=bgExecutor("hongguotv-net-cleanup")
+    private val prefetchWorker=bgExecutor("hongguotv-prefetch")
+    private val cachePrefetchWorker=bgExecutor("hongguotv-cache-ahead")
     private var prefetchHttp: okhttp3.OkHttpClient?=null
     private var cachePrefetchHttp: okhttp3.OkHttpClient?=null
     private var playbackHttp: okhttp3.OkHttpClient?=null
