@@ -112,6 +112,10 @@ class MainActivity: Activity() {
     private var seasonStripContainer: LinearLayout? = null
     private var relatedTask: java.util.concurrent.Future<*>? = null
     private var relatedScope: RequestScope? = null
+    private var nextSeasonDetail: Detail? = null
+    private var nextSeasonWarmTask: java.util.concurrent.Future<*>? = null
+    private var nextSeasonWarmScope: RequestScope? = null
+    private var nextSeasonWarmId = ""
     private lateinit var favoriteMonitor: FavoriteMonitor
     private val favoriteBadges=mutableMapOf<String,TextView>()
     private var favoriteStatus: TextView?=null
@@ -916,6 +920,61 @@ class MainActivity: Activity() {
     private fun cancelRelatedLoad() {
         relatedScope?.cancel(); relatedScope=null
         relatedTask?.cancel(true); relatedTask=null
+        nextSeasonWarmScope?.cancel(); nextSeasonWarmScope=null
+        nextSeasonWarmTask?.cancel(true); nextSeasonWarmTask=null
+        nextSeasonWarmId=""
+    }
+    private fun prewarmNextSeasonDetail(forSeriesId: String, nextSeries: Series) {
+        if(nextSeasonDetail?.series?.id==nextSeries.id || nextSeasonWarmId==nextSeries.id) return
+        nextSeasonWarmScope?.cancel()
+        nextSeasonWarmTask?.cancel(true)
+        val owned=RequestScope()
+        nextSeasonWarmScope=owned
+        nextSeasonWarmId=nextSeries.id
+        nextSeasonWarmTask=io.submit {
+            val det=runCatching { owned.run { repository.detail(nextSeries) } }.getOrNull()
+            main.post {
+                if(nextSeasonWarmId==nextSeries.id) nextSeasonWarmId=""
+                if(det!=null && detail?.series?.id==forSeriesId) {
+                    nextSeasonDetail=det
+                }
+            }
+        }
+    }
+    private fun switchSeasonInPlayer(nextSeries: Series) {
+        if(screen!="player" || player==null || playerView==null || playError) {
+            openDetail(nextSeries,resume=true,autoplay=true)
+            return
+        }
+        // Save current season's progress first and disarm playbackReady so playEpisode's
+        // internal checkpoint does not write the old season's position onto the new season.
+        saveProgress()
+        playbackReady=false
+        val warm=nextSeasonDetail?.takeIf { it.series.id==nextSeries.id }
+        cancelRelatedLoad()
+        pendingDetail=nextSeries; detailAutoplay=true
+        fun applyAndPlay(result: Detail) {
+            detail=result
+            nextSeasonDetail=null
+            currentRelated=emptyList()
+            currentCollection=library.seasonCollection(result.series.id)
+            library.observeFavorite(result.series.id,result.episodes.size,System.currentTimeMillis(),acknowledge=true)
+            val progress=library.progress(result.series.id)
+            val target=ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true,progress?.episodeIndex)
+            episodeIndex=target.index; group=episodeIndex/20
+            playEpisode(target.index,target.position,autoplay=true)
+            loadSeasonCollection(result.series,result.episodes.size)
+        }
+        if(warm!=null) {
+            applyAndPlay(warm)
+            return
+        }
+        player?.pause()
+        panel=false; controls.removeAllViews(); controls.visibility=View.GONE
+        playbackTitle.text=nextSeries.title
+        playbackText.text="正在切换至 ${nextSeries.title}…"
+        progressBar.progress=0; progressBar.visibility=View.VISIBLE; hud.visibility=View.VISIBLE
+        work({ repository.detail(nextSeries) }, { result -> applyAndPlay(result) }, { _ -> openDetail(nextSeries,resume=true,autoplay=true) })
     }
     private fun loadSeasonCollection(series: Series, episodeCount: Int) {
         cancelRelatedLoad()
@@ -938,6 +997,7 @@ class MainActivity: Activity() {
                     }
                     seasonStripContainer?.takeIf { it.isAttachedToWindow && screen=="detail" }?.let { renderSeasonStrip(it,series,col) }
                 }
+                nextSeasonFor(series)?.let { prewarmNextSeasonDetail(series.id,it.series) }
             }
         }
     }
@@ -962,8 +1022,10 @@ class MainActivity: Activity() {
                 if(chosen.series.id==currentId) return@setItems
                 if(chosen.upcoming) {
                     Toast.makeText(this,"《${chosen.series.title}》尚未上线，上线后合集会自动更新",Toast.LENGTH_SHORT).show()
+                } else if(inPlayer) {
+                    switchSeasonInPlayer(chosen.series)
                 } else {
-                    openDetail(chosen.series,resume=inPlayer,autoplay=true)
+                    openDetail(chosen.series,resume=false,autoplay=true)
                 }
             }.setNegativeButton("关闭",null).show()
     }
@@ -996,6 +1058,7 @@ class MainActivity: Activity() {
     }
     private fun openDetail(series: Series,resume: Boolean=false,autoplay: Boolean=true) {
         cancelRelatedLoad()
+        nextSeasonDetail=null
         currentRelated=emptyList()
         currentCollection=library.seasonCollection(series.id)
         pendingDetail=series; detailAutoplay=autoplay
@@ -1079,7 +1142,7 @@ class MainActivity: Activity() {
         library.setWatched(data.series.id,false)
         val selectedIndex=index.coerceIn(0,data.episodes.lastIndex)
         val prefetched=if(position==0L && !recovering) preparedNext.take("${data.episodes[selectedIndex]}:${library.maxQuality}") else null
-        val prefetchedSource=if(reuse && prefetched!=null) prefetchMediaItem?.let { preloadManager?.getMediaSource(it) } else null
+        val prefetchedSource=if(reuse && prefetched!=null && prefetchMediaItem?.mediaId==data.episodes[selectedIndex]) prefetchMediaItem?.let { preloadManager?.getMediaSource(it) } else null
         val claimedHttp=if(prefetched!=null) prefetchHttp.also { prefetchHttp=null } else null
         saveProgress(); library.flush(); invalidatePage(); favoriteMonitor.stop(); releaseCatalogViews()
         if(reuse) {
@@ -1179,7 +1242,7 @@ class MainActivity: Activity() {
                             val next=nextSeasonFor(data.series)
                             if(next!=null) {
                                 Toast.makeText(this@MainActivity,"自动连播下一季：${next.series.title}",Toast.LENGTH_SHORT).show()
-                                openDetail(next.series,resume=true,autoplay=true)
+                                switchSeasonInPlayer(next.series)
                             } else {
                                 requestedAutoplay=false; p.pause(); playbackText.text="本集已结束"; showPanel()
                             }
@@ -1265,9 +1328,23 @@ class MainActivity: Activity() {
     private fun maybePrefetch() {
         maybeCacheAhead()
         val p=player ?: return; val data=detail ?: return
-        if(!foreground || !p.isPlaying || !library.autoNext || playError || sleepStopped || episodeIndex>=data.episodes.lastIndex) return
+        if(!foreground || !p.isPlaying || !library.autoNext || playError || sleepStopped) return
+        val id: String = if(episodeIndex<data.episodes.lastIndex) {
+            data.episodes[episodeIndex+1]
+        } else if(episodeIndex==data.episodes.lastIndex) {
+            val nextWork=nextSeasonFor(data.series) ?: return
+            val nextDet=nextSeasonDetail?.takeIf { it.series.id==nextWork.series.id }
+            if(nextDet==null) {
+                prewarmNextSeasonDetail(data.series.id,nextWork.series)
+                return
+            }
+            val nextProgress=library.progress(nextDet.series.id)
+            val nextTarget=ResumePlayback.target(nextDet.episodes,nextProgress?.episodeId,nextProgress?.position ?: 0,nextProgress?.completed==true,nextProgress?.episodeIndex)
+            if(nextTarget.position!=0L || nextTarget.index !in nextDet.episodes.indices) return
+            nextDet.episodes[nextTarget.index]
+        } else return
         if(!PrefetchPolicy.nearEnd(p.currentPosition,p.duration,p.playbackParameters.speed)) return
-        val id=data.episodes[episodeIndex+1]; val quality=library.maxQuality; val key="$id:$quality"
+        val quality=library.maxQuality; val key="$id:$quality"
         if(preparedNext.isFresh(key) || prefetchJob?.isDone==false) return
         val now=android.os.SystemClock.elapsedRealtime()
         if(readySince==0L || now-readySince<3000 || p.bufferedPosition-p.currentPosition<5000) return

@@ -521,7 +521,7 @@ class ContentRepository(
         val minExpected = selected.listedEpisodeCount()
         if (!force) {
             synchronized(detailCache) {
-                detailCache[id]?.takeIf { clock() - it.first in 0..300_000L }?.second
+                detailCache[id]?.takeIf { clock() - it.first in 0..1_800_000L }?.second
             }?.let { cached ->
                 if (cached.episodes.size >= minExpected) {
                     return if (cached.series.title.isBlank() && selected.title.isNotBlank()) {
