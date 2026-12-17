@@ -1170,6 +1170,7 @@ class MainActivity: Activity() {
                         if(hud.visibility==View.VISIBLE) updatePlaybackText()
                     }
                     syncMediaSession()
+                    danmaku.notifyPlayerStateChanged()
                     if(state==Player.STATE_ENDED) {
                         saveProgress(true)
                         if(sleepTimer.episodeEnded()) stopForSleep()
@@ -1192,9 +1193,9 @@ class MainActivity: Activity() {
                         android.util.Log.i("HongguoTV","Playback first frame episode=${episodeIndex+1} preloaded=${prefetched!=null} media3Source=${prefetchedSource!=null} reused=$reuse elapsedMs=${android.os.SystemClock.elapsedRealtime()-playbackStarted}")
                     }
                 }
-                override fun onIsPlayingChanged(playing: Boolean) { if(active()) { if(hud.visibility==View.VISIBLE) showHud(); syncMediaSession() } }
-                override fun onPlaybackParametersChanged(parameters: PlaybackParameters) { if(active()) syncMediaSession() }
-                override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo,newPosition: Player.PositionInfo,reason: Int) { if(active()) syncMediaSession() }
+                override fun onIsPlayingChanged(playing: Boolean) { if(active()) { if(hud.visibility==View.VISIBLE) showHud(); syncMediaSession(); danmaku.notifyPlayerStateChanged() } }
+                override fun onPlaybackParametersChanged(parameters: PlaybackParameters) { if(active()) { syncMediaSession(); danmaku.notifyPlayerStateChanged() } }
+                override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo,newPosition: Player.PositionInfo,reason: Int) { if(active()) { syncMediaSession(); danmaku.notifyPlayerStateChanged(discontinuity=true) } }
                 override fun onPlayerError(error: PlaybackException) { if(active()) playerFailure(error) }
             }
             playerListener=listener; p.addListener(listener)
@@ -1364,7 +1365,7 @@ class MainActivity: Activity() {
     private fun seekTo(position: Long) {
         val p=player ?: return; if(!playbackReady || p.duration<=0) return
         main.removeCallbacks(seekRunnable); pendingSeek=null
-        p.seekTo(position.coerceIn(0,(p.duration-500).coerceAtLeast(0))); updatePlaybackText(); syncMediaSession(); showHud()
+        p.seekTo(position.coerceIn(0,(p.duration-500).coerceAtLeast(0))); danmaku.notifyPlayerStateChanged(discontinuity=true); updatePlaybackText(); syncMediaSession(); showHud()
     }
     private fun skipEpisode(direction: Int) {
         if(!foreground || screen!="player") return
@@ -1416,7 +1417,7 @@ class MainActivity: Activity() {
         val duration=p.duration; if(duration<=0) return
         val step=if(repeat>4) 30000 else 10000
         pendingSeek=((pendingSeek ?: p.currentPosition)+direction*step).coerceIn(0,(duration-500).coerceAtLeast(0))
-        main.removeCallbacks(seekRunnable); main.postDelayed(seekRunnable,250); updatePlaybackText(); showHud()
+        main.removeCallbacks(seekRunnable); main.postDelayed(seekRunnable,160); updatePlaybackText(); showHud()
     }
     private fun showPanel() {
         if(playError) return
@@ -1494,6 +1495,7 @@ class MainActivity: Activity() {
         requestedAutoplay=player?.playWhenReady ?: requestedAutoplay
         player?.pause(); saveProgress()
         var resumeOnClose=true
+        val col=currentCollection ?: library.seasonCollection(data.series.id)
         val next=EpisodePanel(this,data.episodes.size,episodeIndex,
             { current,view,located -> tvTools.episodePicker(data.episodes.size,current,view,located) },
             { selected ->
@@ -1507,7 +1509,10 @@ class MainActivity: Activity() {
                     if(anchor.isAttachedToWindow) anchor.requestFocus()
                     if(overlayWasVisible) showHud() else hidePlaybackOverlay()
                 }
-            })
+            },
+            seasonCount=col?.playableCount ?: 0,
+            switchSeason=col?.let { collection -> { _ -> showSeasonPicker(collection,anchor,inPlayer=true) } },
+        )
         episodePanel=next; next.show()
     }
     private fun hidePanel() { if(playError) return; panel=false; controls.visibility=View.GONE; controls.clearFocus(); showHud() }

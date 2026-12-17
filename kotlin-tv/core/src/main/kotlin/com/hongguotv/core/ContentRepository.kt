@@ -54,6 +54,8 @@ class ContentRepository(
     private val searchCursors=linkedMapOf<Triple<ContentType,String,Int>,SearchCursor>()
     private var searchSigner: Pair<PlaybackDeviceSession.Profile, Signer>? = null
     @Volatile private var websiteSearchBlockedUntil = 0L
+    @Volatile private var websiteDetailBlockedUntil = 0L
+    private val detailCache = linkedMapOf<String, Pair<Long, Detail>>()
     private val searchHttp by lazy { http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build() }
     private val websiteSearches=linkedMapOf<Pair<ContentType,String>,Long>()
     private data class CatalogSearch(val touched: Long, val candidates: List<Series>, val keywordAvailable: Boolean)
@@ -446,7 +448,7 @@ class ContentRepository(
     private fun Series.listedEpisodeCount(): Int =
         Regex("""全\s*(\d+)\s*集""").find(badge)?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
-    fun detail(series: Series): Detail = detail(series.id, series)
+    fun detail(series: Series, force: Boolean = false): Detail = detail(series.id, series, force)
 
     fun related(id: String, force: Boolean = false): List<RelatedWork> {
         require(id.matches(Regex("[0-9]{1,30}")))
@@ -503,25 +505,60 @@ class ContentRepository(
         throw failure ?: IOException("相关作品暂不可用")
     }
 
-    fun detail(id: String): Detail = detail(id, Series(id, ""))
+    fun detail(id: String): Detail = detail(id, Series(id, ""), force = false)
 
-    private fun detail(id: String, selected: Series): Detail {
+    private fun cacheDetail(id: String, result: Detail): Detail {
+        synchronized(detailCache) {
+            detailCache.remove(id)
+            while (detailCache.size >= 24) detailCache.remove(detailCache.keys.first())
+            detailCache[id] = clock() to result
+        }
+        return result
+    }
+
+    private fun detail(id: String, selected: Series, force: Boolean = false): Detail {
         require(id.matches(Regex("[0-9]{1,30}")))
+        val minExpected = selected.listedEpisodeCount()
+        if (!force) {
+            synchronized(detailCache) {
+                detailCache[id]?.takeIf { clock() - it.first in 0..300_000L }?.second
+            }?.let { cached ->
+                if (cached.episodes.size >= minExpected) {
+                    return if (cached.series.title.isBlank() && selected.title.isNotBlank()) {
+                        cached.copy(series = selected.copy(id = id))
+                    } else cached
+                }
+            }
+        }
+        if (clock() < websiteDetailBlockedUntil) {
+            try {
+                return cacheDetail(id, Detail(selected.copy(id = id), directoryEpisodes(id, minExpected)))
+            } catch (directoryFailure: Exception) {
+                RequestScope.ensureActive()
+                try { return cacheDetail(id, appDetail(id)) } catch (fallbackFailure: Exception) {
+                    RequestScope.ensureActive()
+                    throw IOException("官网和备用详情接口均暂不可用，请稍后重试", directoryFailure).also {
+                        it.addSuppressed(fallbackFailure)
+                    }
+                }
+            }
+        }
         try {
             val o=router("$site/detail?series_id=$id").optJSONObject("detail_page")?.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
             if(o.str("series_id").let { it.isNotEmpty() && it!=id }) throw IOException("剧集信息不匹配")
             val expectedCount=maxOf(o.optInt("episode_cnt"),o.optJSONObject("series_episode_info")?.optInt("episode_cnt") ?: 0)
             val webIds=o.optJSONArray("vid_list")?.let { raw -> (0 until raw.length()).map { raw.optString(it) } }.orEmpty()
             val episodes=webIds.takeIf { validEpisodeIds(it,expectedCount) } ?: directoryEpisodes(id,expectedCount)
-            return Detail(card(o).copy(id=id),episodes)
+            return cacheDetail(id, Detail(card(o).copy(id=id),episodes))
         } catch(websiteFailure: Exception) {
             RequestScope.ensureActive()
             if (websiteFailure.isBlockedWebsitePage()) {
+                websiteDetailBlockedUntil = clock() + 600_000L
                 try {
-                    return Detail(selected.copy(id=id), directoryEpisodes(id, selected.listedEpisodeCount()))
+                    return cacheDetail(id, Detail(selected.copy(id=id), directoryEpisodes(id, minExpected)))
                 } catch(directoryFailure: Exception) {
                     RequestScope.ensureActive()
-                    try { return appDetail(id) } catch(fallbackFailure: Exception) {
+                    try { return cacheDetail(id, appDetail(id)) } catch(fallbackFailure: Exception) {
                         RequestScope.ensureActive()
                         throw IOException("官网和备用详情接口均暂不可用，请稍后重试", directoryFailure).also {
                             it.addSuppressed(websiteFailure)
@@ -530,10 +567,10 @@ class ContentRepository(
                     }
                 }
             }
-            try { return appDetail(id) } catch(fallbackFailure: Exception) {
+            try { return cacheDetail(id, appDetail(id)) } catch(fallbackFailure: Exception) {
                 RequestScope.ensureActive()
                 try {
-                    return Detail(selected.copy(id=id), directoryEpisodes(id, selected.listedEpisodeCount()))
+                    return cacheDetail(id, Detail(selected.copy(id=id), directoryEpisodes(id, minExpected)))
                 } catch(directoryFailure: Exception) {
                     RequestScope.ensureActive()
                     throw IOException("官网和备用详情接口均暂不可用，请稍后重试", fallbackFailure).also {

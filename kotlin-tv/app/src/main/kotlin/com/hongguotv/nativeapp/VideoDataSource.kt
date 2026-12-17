@@ -24,7 +24,12 @@ class VideoDataSource(private val video: RemoteVideo): BaseDataSource(true) {
     override fun read(target: ByteArray,targetOffset: Int,length: Int): Int {
         if(length==0) return 0
         if(remaining==0L) return C.RESULT_END_OF_INPUT
-        if(offset>=buffer.size) { buffer=video.read(position,minOf(512*1024L,remaining).toInt()); offset=0 }
+        if(offset>=buffer.size) {
+            // Align the initial read at offset 0 with RemoteVideo.prepare()'s 256 KB in-memory prefix
+            // so ExoPlayer parses moov and decodes the first frame in 0ms without blocking on a second Range request.
+            val chunk=if(position==0L && remaining>256*1024L) 256*1024L else 512*1024L
+            buffer=video.read(position,minOf(chunk,remaining).toInt()); offset=0
+        }
         if(buffer.isEmpty()) throw java.io.EOFException("视频分段意外结束")
         val count=minOf(length,buffer.size-offset,remaining.toInt())
         buffer.copyInto(target,targetOffset,offset,offset+count); offset+=count; position+=count; remaining-=count; bytesTransferred(count); return count

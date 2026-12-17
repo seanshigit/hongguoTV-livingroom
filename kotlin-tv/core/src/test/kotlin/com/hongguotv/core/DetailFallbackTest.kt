@@ -139,6 +139,37 @@ class DetailFallbackTest {
         assertEquals(listOf("201","202"),detail.episodes)
     }
 
+    @Test fun blockedWebsiteCircuitBreakerSkipsWebsiteForSubsequentSeriesAndCachesDetails() {
+        val requests = mutableListOf<String>()
+        val repo = repository { request ->
+            requests += "${request.url.host}${request.url.encodedPath}"
+            when (request.url.host) {
+                "hongguoduanju.com" -> "<html><body>blocked</body></html>"
+                "api5-normal-sinfonlinea.fqnovel.com" -> {
+                    val bookId = request.url.queryParameter("book_id")
+                    """{"code":0,"data":{"book_id":"$bookId","item_data_list":[{"item_id":"${bookId}01"},{"item_id":"${bookId}02"}]}}"""
+                }
+                else -> error("Unexpected host: ${request.url.host}")
+            }
+        }
+        val first = repo.detail(Series("42", "第一季", badge = "全2集"))
+        assertEquals(listOf("4201", "4202"), first.episodes)
+        // Re-opening the same series uses the warm cache (0 extra requests).
+        val cached = repo.detail(Series("42", "第一季", badge = "全2集"))
+        assertEquals(first, cached)
+        // Opening a second series within the cooldown window skips the blocked website completely!
+        val second = repo.detail(Series("43", "第二季", badge = "全2集"))
+        assertEquals(listOf("4301", "4302"), second.episodes)
+        assertEquals(
+            listOf(
+                "hongguoduanju.com/detail",
+                "api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/directory/all_items/v/",
+                "api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/directory/all_items/v/",
+            ),
+            requests,
+        )
+    }
+
     @Test fun cancelledWebsiteRequestNeverStartsFallback() {
         val scope=RequestScope(); var requests=0
         val repo=repository { requests++; scope.cancel(); throw IOException("cancelled") }

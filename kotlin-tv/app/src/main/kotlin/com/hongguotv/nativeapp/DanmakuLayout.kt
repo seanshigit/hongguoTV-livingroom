@@ -6,6 +6,7 @@ import kotlin.math.ceil
 internal data class DanmakuItem(val id: String, val text: String, val timeMs: Long)
 
 internal data class ScheduledDanmaku(
+    val key: String,
     val text: String,
     val startMs: Long,
     val lane: Int,
@@ -13,8 +14,8 @@ internal data class ScheduledDanmaku(
     val count: Int,
     val widthPx: Float,
 ) {
-    fun xAt(timeMs: Long, viewportWidthPx: Int): Float =
-        viewportWidthPx - (viewportWidthPx + widthPx) * (timeMs - startMs).toFloat() / (endMs - startMs)
+    fun xAt(timeMs: Double, viewportWidthPx: Int): Float =
+        (viewportWidthPx - (viewportWidthPx + widthPx) * (timeMs - startMs) / (endMs - startMs)).toFloat()
 }
 
 internal data class DanmakuRegion(val topPx: Int, val heightPx: Int) {
@@ -54,6 +55,11 @@ internal object DanmakuLayout {
     const val MIN_GAP_MS = 400L
     const val MAX_DELAY_MS = 3000L
 
+    /**
+     * Schedules [items] across [lanes]. Any previously scheduled items in [pinned] (already on screen
+     * or entering within the next 800ms) retain their exact [ScheduledDanmaku.lane] and [ScheduledDanmaku.startMs]
+     * so newly loaded 30s windows never cause visible mid-flight lane jumps.
+     */
     fun assign(
         items: List<DanmakuItem>,
         lanes: Int,
@@ -64,36 +70,55 @@ internal object DanmakuLayout {
         allowOverlap: Boolean = false,
         maxDelayMs: Long = MAX_DELAY_MS,
         density: DanmakuDensity = DanmakuDensity.STANDARD,
+        pinned: List<ScheduledDanmaku> = emptyList(),
         measureText: (String) -> Float,
     ): List<ScheduledDanmaku> {
         if (items.isEmpty() || lanes <= 0 || travelMs <= 0 || viewportWidthPx <= 0) return emptyList()
         val unique = items.distinctBy { it.id.ifBlank { "${it.timeMs}:${it.text}" } }
             .sortedWith(compareBy<DanmakuItem> { it.timeMs }.thenBy { it.id })
-        val prepared = mutableListOf<Triple<String, Long, Int>>()
-        val latest = mutableMapOf<String, Int>()
+        data class Prepared(val key: String, val text: String, val timeMs: Long, var count: Int)
+        val prepared = ArrayList<Prepared>(unique.size)
+        val latest = HashMap<String, Int>()
         for (item in unique) {
             val text = item.text.trim()
             if (text.isEmpty()) continue
+            val itemKey = item.id.ifBlank { "${item.timeMs}:$text" }
             val index = if (merge) latest[text] else null
             val previous = index?.let { prepared[it] }
-            if (previous != null && item.timeMs - previous.second <= 5000L) {
-                prepared[index] = previous.copy(third = previous.third + 1)
+            if (previous != null && item.timeMs - previous.timeMs <= 5000L) {
+                previous.count += 1
             } else {
                 latest[text] = prepared.size
-                prepared += Triple(text, item.timeMs, 1)
+                prepared += Prepared(itemKey, text, item.timeMs, 1)
             }
         }
 
+        val pinnedByKey = if (pinned.isEmpty()) emptyMap() else pinned.associateBy { it.key }
         val lastOnLane = arrayOfNulls<ScheduledDanmaku>(lanes)
         val clearanceMs = LongArray(lanes)
         val output = ArrayList<ScheduledDanmaku>(prepared.size)
+
+        // Seed lane occupancy with pinned items first so new bullets respect in-flight bullets.
+        for (locked in pinned) {
+            if (locked.lane !in 0 until lanes) continue
+            val clearance = ceil(travelMs * (locked.widthPx.toDouble() + gapPx) / (viewportWidthPx + locked.widthPx))
+                .toLong().coerceAtLeast(MIN_GAP_MS)
+            val prev = lastOnLane[locked.lane]
+            if (prev == null || locked.startMs >= prev.startMs) {
+                lastOnLane[locked.lane] = locked
+                clearanceMs[locked.lane] = clearance
+            }
+            output += locked
+        }
+
         var overflowCount = 0
         var nextStart = Long.MIN_VALUE
-        for ((text, at, count) in prepared) {
-            val earliestStart = maxOf(at, nextStart)
-            val latestStart = at + maxDelayMs.coerceAtLeast(0)
+        for (entry in prepared) {
+            if (entry.key in pinnedByKey) continue
+            val earliestStart = maxOf(entry.timeMs, nextStart)
+            val latestStart = entry.timeMs + maxDelayMs.coerceAtLeast(0)
             if (earliestStart > latestStart) continue
-            val display = if (count > 1) "$text ×$count" else text
+            val display = if (entry.count > 1) "${entry.text} ×${entry.count}" else entry.text
             val widthPx = measureText(display)
             val clearance = ceil(travelMs * (widthPx.toDouble() + gapPx) / (viewportWidthPx + widthPx))
                 .toLong().coerceAtLeast(MIN_GAP_MS)
@@ -113,7 +138,7 @@ internal object DanmakuLayout {
                 bestLane = overflowCount++ % lanes
                 bestStart = latestStart
             }
-            val item = ScheduledDanmaku(display, bestStart, bestLane, bestStart + travelMs, count, widthPx)
+            val item = ScheduledDanmaku(entry.key, display, bestStart, bestLane, bestStart + travelMs, entry.count, widthPx)
             lastOnLane[bestLane] = item
             clearanceMs[bestLane] = clearance
             output += item

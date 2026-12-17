@@ -55,7 +55,7 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
                 if (ticket != epoch) return@submit
                 val result = runCatching {
                     owned.run {
-                        val currentCount = repository.detail(item).episodes.size
+                        val currentCount = repository.detail(item, force = true).episodes.size
                         val related = runCatching { repository.related(item.id, force = true) }.getOrDefault(emptyList())
                         val collection = com.hongguotv.core.RelatedWorks.seasonCollection(item, related, currentCount)
                         val totalTracked = if (collection != null) {

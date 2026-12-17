@@ -14,7 +14,8 @@ import android.widget.*
 class EpisodePanel(
     private val activity: Activity,private val count: Int,private val current: Int,
     private val locate: (Int,View,(Int)->Unit)->Unit,
-    private val select: (Int)->Unit,private val closed: ()->Unit
+    private val select: (Int)->Unit,private val closed: ()->Unit,
+    private val seasonCount: Int = 0,private val switchSeason: ((View)->Unit)? = null,
 ) {
     private val dialog=Dialog(activity)
     private var group=current/20
@@ -45,7 +46,13 @@ class EpisodePanel(
         val close=button("关闭") { dismiss() }
         lateinit var jump: TextView
         jump=button("跳转集数") { locate(focused,jump) { target -> focused=target; group=target/20; render() } }
-        listOf(close,jump).forEach { actions.addView(it,LinearLayout.LayoutParams(0,-2,1f).apply { setMargins(dp(3),dp(3),dp(3),dp(3)) }) }
+        val seasonBtn=if(seasonCount>=2 && switchSeason!=null) {
+            lateinit var btn: TextView
+            btn=button("换季 (${seasonCount}季)") { dismiss(); switchSeason.invoke(btn) }
+            btn
+        } else null
+        val topButtons=listOfNotNull(close,jump,seasonBtn)
+        topButtons.forEach { actions.addView(it,LinearLayout.LayoutParams(0,-2,1f).apply { setMargins(dp(3),dp(3),dp(3),dp(3)) }) }
         content.addView(actions)
         val paging=LinearLayout(activity)
         val previous=button("‹ 上一组") { group--; focused=group*20; render() }.apply { isEnabled=group>0; isFocusable=isEnabled; alpha=if(isEnabled) 1f else .4f }
@@ -72,11 +79,14 @@ class EpisodePanel(
             cell.nextFocusUpId=if(i>=5) cells[i-5].id else if(i<3 && previous.isFocusable) previous.id else if(next.isFocusable) next.id else jump.id
             cell.nextFocusDownId=cells[if(i+5<cells.size) i+5 else if(i/5<cells.lastIndex/5) cells.lastIndex else i].id
         }
-        previous.nextFocusUpId=close.id; next.nextFocusUpId=jump.id
+        previous.nextFocusUpId=close.id; next.nextFocusUpId=seasonBtn?.id ?: jump.id
         previous.nextFocusDownId=cells.first().id; next.nextFocusDownId=cells[minOf(4,cells.lastIndex)].id
-        close.nextFocusDownId=if(previous.isFocusable) previous.id else cells.first().id
-        jump.nextFocusDownId=if(next.isFocusable) next.id else cells[minOf(4,cells.lastIndex)].id
-        close.nextFocusLeftId=close.id; close.nextFocusRightId=jump.id; jump.nextFocusLeftId=close.id; jump.nextFocusRightId=jump.id
+        topButtons.forEachIndexed { idx,btn ->
+            btn.nextFocusLeftId=topButtons.getOrNull(idx-1)?.id ?: btn.id
+            btn.nextFocusRightId=topButtons.getOrNull(idx+1)?.id ?: btn.id
+            btn.nextFocusDownId=if(idx==0) (if(previous.isFocusable) previous.id else cells.first().id)
+                else (if(next.isFocusable) next.id else cells[minOf(4,cells.lastIndex)].id)
+        }
         dialog.setContentView(content)
         cells[(focused-group*20).coerceIn(0,cells.lastIndex)].requestFocus()
     }
