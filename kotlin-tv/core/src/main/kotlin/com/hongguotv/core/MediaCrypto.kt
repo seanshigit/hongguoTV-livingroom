@@ -2,9 +2,26 @@
 package com.hongguotv.core
 
 import java.io.IOException
-import java.math.BigInteger
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 object MediaCrypto {
+    private val ctrCipher = ThreadLocal.withInitial { Cipher.getInstance("AES/CTR/NoPadding") }
+
+    internal fun addCounter128(baseIv: ByteArray, addend: Long, outIv: ByteArray) {
+        outIv.fill(0)
+        val copyLen = minOf(16, baseIv.size)
+        baseIv.copyInto(outIv, destinationOffset = 16 - copyLen, startIndex = baseIv.size - copyLen, endIndex = baseIv.size)
+        var carry = addend
+        var idx = 15
+        while (idx >= 0 && carry != 0L) {
+            val sum = (outIv[idx].toLong() and 0xFFL) + (carry and 0xFFL)
+            outIv[idx] = (sum and 0xFFL).toByte()
+            carry = (carry ushr 8) + (sum ushr 8)
+            idx--
+        }
+    }
     data class Sample(val start: Long, val end: Long, val iv: ByteArray, val encryptedOffset: Long = 0)
     data class Prepared(val header: ByteArray, val samples: List<Sample>)
     fun deriveKey(value: String): ByteArray {
@@ -139,14 +156,36 @@ object MediaCrypto {
         val samples=prepared.samples
         var low=0; var high=samples.size
         while(low<high) { val middle=(low+high) ushr 1; if(samples[middle].end<=start) low=middle+1 else high=middle }
+        if(low>=samples.size || samples[low].start>=end) return result
+
+        var maxSpan=0
+        for(i in low until samples.size) {
+            val sample=samples[i]; if(sample.start>=end) break
+            val begin=maxOf(start,sample.start); val stop=minOf(end,sample.end)
+            if(stop>begin) {
+                val span=(stop-begin).toInt()+16
+                if(span>maxSpan) maxSpan=span
+            }
+        }
+        if(maxSpan==0) return result
+
+        val cipher=ctrCipher.get()
+        val secretKey=SecretKeySpec(key,"AES")
+        val ivBuf=ByteArray(16)
+        val inBuf=ByteArray(maxSpan)
+        val outBuf=ByteArray(maxSpan)
         for(i in low until samples.size) {
             val sample=samples[i]; if(sample.start>=end) break
             val begin=maxOf(start,sample.start); val stop=minOf(end,sample.end); if(begin>=stop) continue
             val relative=begin-sample.start+sample.encryptedOffset; val skip=(relative%16).toInt()
-            val counter=(BigInteger(1,sample.iv)+BigInteger.valueOf(relative/16)).and(BigInteger.ONE.shiftLeft(128)-BigInteger.ONE).toByteArray()
-            val iv=ByteArray(16); counter.copyInto(iv,maxOf(0,16-counter.size),maxOf(0,counter.size-16),counter.size)
-            val decrypted=aes("CTR",key,iv,ByteArray(skip)+result.copyOfRange((begin-start).toInt(),(stop-start).toInt()))
-            decrypted.copyInto(result,(begin-start).toInt(),skip)
+            addCounter128(sample.iv,relative/16,ivBuf)
+            val offset=(begin-start).toInt()
+            val len=(stop-begin).toInt()
+            for(z in 0 until skip) inBuf[z]=0
+            result.copyInto(inBuf,skip,offset,offset+len)
+            cipher.init(Cipher.DECRYPT_MODE,secretKey,IvParameterSpec(ivBuf))
+            cipher.doFinal(inBuf,0,skip+len,outBuf,0)
+            outBuf.copyInto(result,offset,skip,skip+len)
         }
         return result
     }

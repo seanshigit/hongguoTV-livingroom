@@ -1365,39 +1365,24 @@ class MainActivity: Activity() {
         if(cachePrefetchJob?.isDone==false) return
         val data=detail ?: return; if(episodeIndex !in data.episodes.indices || remote.total<=0L) return
         val key=playbackCacheKey(data.episodes[episodeIndex],library.maxQuality)
-        if(cacheCompleteKey==key || p.currentPosition<2_500L) return
-        val total=remote.total
-        val scope=RequestScope(); val info=remote.info
-        val http=okhttp3.OkHttpClient.Builder().connectTimeout(8,java.util.concurrent.TimeUnit.SECONDS).readTimeout(15,java.util.concurrent.TimeUnit.SECONDS).callTimeout(25,java.util.concurrent.TimeUnit.SECONDS).build()
-        cachePrefetchScope=scope; cachePrefetchHttp=http; cachePrefetchKey=key
+        if(cacheCompleteKey==key) return
+        // Wait until ExoPlayer's own 15-30s playback buffer is healthy so background warming never
+        // races with active decoding/buffering or creates duplicate downloads of initial segments.
+        val pos=p.currentPosition; val dur=p.duration
+        val bufferAhead=p.bufferedPosition-pos
+        val nearFileEnd=dur>0L && p.bufferedPosition>=dur-1_500L
+        if(pos<8_000L || (bufferAhead<14_000L && !nearFileEnd)) return
+        val scope=RequestScope()
+        val http=cachePrefetchHttp ?: okhttp3.OkHttpClient.Builder().connectTimeout(8,java.util.concurrent.TimeUnit.SECONDS).readTimeout(15,java.util.concurrent.TimeUnit.SECONDS).callTimeout(25,java.util.concurrent.TimeUnit.SECONDS).build().also { cachePrefetchHttp=it }
+        cachePrefetchScope=scope; cachePrefetchKey=key
         cachePrefetchJob=cachePrefetchWorker.submit {
-            var warm: RemoteVideo?=null
             try {
-                val start=remote.cachedPrefixEnd()
-                if(start>=total) {
-                    cacheCompleteKey=key
-                    return@submit
-                }
-                val end=minOf(total,start+8L*1024*1024)
-                if(end<=start) return@submit
-                warm=RemoteVideo(http,info,playbackCache,key)
-                scope.run {
-                    warm!!.prepare()
-                    var offset=start
-                    while(offset<end) {
-                        RequestScope.ensureActive()
-                        val length=minOf(512*1024L,end-offset).toInt()
-                        warm!!.read(offset,length)
-                        offset+=length
-                    }
-                }
-                if(end>=total) cacheCompleteKey=key
-                android.util.Log.i("HongguoTV","Playback cache prefetched ${start}-${end} for episode=${episodeIndex+1}")
+                val finished=scope.run { remote.warmAhead(http,maxBytes=4L*1024*1024,paceMs=45L) }
+                if(finished) cacheCompleteKey=key
             } catch(error: Exception) {
                 if(!error.message.orEmpty().contains("取消",ignoreCase=true)) android.util.Log.w("HongguoTV","Playback cache prefetch skipped",error)
             } finally {
-                warm?.close(); closeTransport(http)
-                main.post { if(cachePrefetchScope===scope) { cachePrefetchScope=null; cachePrefetchJob=null; cachePrefetchHttp=null; cachePrefetchKey="" } }
+                main.post { if(cachePrefetchScope===scope) { cachePrefetchScope=null; cachePrefetchJob=null; cachePrefetchKey="" } }
             }
         }
     }

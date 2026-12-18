@@ -33,6 +33,62 @@ class RemoteVideo(private val http: OkHttpClient, initialInfo: StreamInfo, priva
         return hash.digest().hex()
     }
     fun cachedPrefixEnd(): Long = resolvedCacheKey?.let { cache?.contiguousEnd(it) } ?: 0L
+    /**
+     * Gently warms [maxBytes] ahead into [cache] using an external [warmHttp] transport while reusing
+     * this stream's already-parsed MP4 sample table (zero duplicate moov download or sample-table allocation).
+     */
+    fun warmAhead(warmHttp: OkHttpClient, maxBytes: Long = 4L * 1024 * 1024, paceMs: Long = 40L): Boolean {
+        if (closed) return false
+        val targetCache = cache ?: return false
+        val snap = synchronized(this) {
+            val prep = preparedState ?: return false
+            val rKey = resolvedCacheKey ?: return false
+            val cand = currentCandidate()
+            val tot = total
+            if (tot <= 0L) return false
+            Quad(prep, rKey, cand, tot)
+        }
+        val start = targetCache.contiguousEnd(snap.resolvedKey)
+        if (start >= snap.total) return true
+        val end = minOf(snap.total, start + maxBytes)
+        var offset = start
+        while (offset < end) {
+            if (closed) return false
+            RequestScope.ensureActive()
+            val already = targetCache.contiguousEnd(snap.resolvedKey)
+            if (already > offset) {
+                offset = already
+                if (offset >= end) break
+            }
+            val len = minOf(512 * 1024L, end - offset).toInt()
+            val req = Request.Builder()
+                .url(snap.candidate.url)
+                .header("User-Agent", VendorConstants.VIDEO_UA)
+                .header("Referer", "https://novel.snssdk.com/")
+                .header("Range", "bytes=$offset-${offset + len - 1}")
+                .header("Accept-Encoding", "identity")
+                .build()
+            val raw = RequestScope.execute(warmHttp.newCall(req)) { response ->
+                if (response.code != 206) throw HttpStatusException(response.code, response.header("Retry-After"), "预缓存分段异常（HTTP ${response.code}）")
+                val body = response.body ?: throw IOException("预缓存分段为空")
+                body.source().readByteArray(len.toLong())
+            }
+            if (raw.size != len) throw IOException("预缓存分段长度不匹配")
+            val decrypted = MediaCrypto.decrypt(raw, offset, snap.candidate.key, snap.prepared)
+            targetCache.write(snap.resolvedKey, offset, decrypted)
+            offset += len
+            if (paceMs > 0L && offset < end && !closed) {
+                Thread.sleep(paceMs)
+            }
+        }
+        return targetCache.contiguousEnd(snap.resolvedKey) >= snap.total
+    }
+    private data class Quad(
+        val prepared: MediaCrypto.Prepared,
+        val resolvedKey: String,
+        val candidate: StreamCandidate,
+        val total: Long,
+    )
     private fun publishCandidate() {
         val candidate=currentCandidate()
         info=StreamInfo(candidate.url,candidate.key,candidate.quality,candidates.drop(candidateIndex+1))

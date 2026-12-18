@@ -7,12 +7,20 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.PorterDuff
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.view.Choreographer
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -24,18 +32,21 @@ import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 import okhttp3.OkHttpClient
 
 /**
- * Zero-stutter Android TV danmaku engine:
- * 1. Network HTTP + JSON parsing runs on [netWorker]; all text measurement (`Paint.measureText`), sorting/lane layout
- *    (`DanmakuLayout.assign`), and ahead-of-time stroked-CJK `Bitmap` pre-rasterization + `Bitmap.prepareToDraw()` GPU
- *    texture upload run on [prepWorker] (`THREAD_PRIORITY_BACKGROUND`) — 0ms HarfBuzz / SkStroke stalls on UI or RenderThread.
- * 2. Eliminates Skia GPU Glyph Atlas thrashing (`8x` subpixel + stroke CJK strikes in `LAYER_TYPE_NONE`) by drawing
- *    pooled single-owner pre-uploaded `BitmapSlab` quads recycled after a 1-frame sync barrier.
- * 3. Eliminates per-bullet main-thread `ViewPropertyAnimator` (`ValueAnimator`) instances, `ANIMATOR_DURATION_SCALE`
- *    distortion, and `clipChildren` `PFLAG2_VIEW_QUICK_REJECTED` parent DisplayList rebuilds via a single monotonic
- *    nanosecond-VSYNC velocity loop (`currentX -= pxPerMediaMs * dtMediaMs`).
+ * Dedicated Real-Time SurfaceView Danmaku Engine (`THREAD_PRIORITY_DISPLAY`):
+ * 1. Bypasses `Looper.getMainLooper()` and `ViewRootImpl` traversals completely during playback:
+ *    a dedicated real-time `HandlerThread("hongguotv-danmaku-render", THREAD_PRIORITY_DISPLAY)` owns its
+ *    own hardware-VSYNC `Choreographer` and draws directly to a translucent `MediaOverlay` `SurfaceView`
+ *    via `SurfaceHolder.lockHardwareCanvas()` (`HardwareRenderer`), so UI-thread messages or ExoPlayer
+ *    listener callbacks can NEVER delay a danmaku VSYNC frame.
+ * 2. Display VSYNC period quantization snaps normal consecutive VSYNC deltas to the exact panel refresh
+ *    interval (50Hz / 59.94Hz / 60Hz / 120Hz), eliminating `DispSync` timestamp phase micro-judder.
+ * 3. `DanmakuLayout.assign`, `Paint.measureText`, stroked-CJK `Bitmap` pre-rasterization, and
+ *    `Bitmap.prepareToDraw()` GPU texture upload all run ahead-of-time on `prepWorker`; when no bullets
+ *    are on screen, the surface clears once and idles at 0% GPU / 0 BufferQueue swaps.
  */
 class TvDanmaku(
     private val activity: Activity,
@@ -54,11 +65,11 @@ class TvDanmaku(
         const val MAX_READY_SLABS = 48
         const val PREWARM_AHEAD_MS = 12_000L
         const val SLAB_WIDTH_STEP = 128
-        const val PARKED_X = 100_000f
         const val SEEK_RESET_THRESHOLD_MS = 1800.0
         const val DRIFT_SNAP_FUTURE_ONLY_MS = 250.0
         const val PLL_GAIN = 0.045
         const val BUFFER_PAUSE_DEBOUNCE_MS = 450L
+        const val DEFAULT_VSYNC_NANOS = 16_666_667L
     }
 
     private data class StyleConfig(
@@ -76,9 +87,23 @@ class TvDanmaku(
         val lanes: Int,
         val travelMs: Int,
         val gapPx: Int,
-        val slotAlpha: Float,
+        val alphaInt: Int,
         val merge: Boolean,
         val density: DanmakuDensity,
+    )
+
+    private data class PlayerSample(
+        val ticket: Int,
+        val hasPlayer: Boolean,
+        val enabled: Boolean,
+        val active: Boolean,
+        val positionMs: Long,
+        val speed: Double,
+        val playWhenReady: Boolean,
+        val playbackState: Int,
+        val isPlaying: Boolean,
+        val discontinuity: Boolean,
+        val forceRespawn: Boolean,
     )
 
     private class BitmapSlab(
@@ -92,7 +117,25 @@ class TvDanmaku(
         val slab: BitmapSlab,
     )
 
+    private class ActiveBullet {
+        var bullet: ScheduledDanmaku? = null
+        var slab: BitmapSlab? = null
+        var drawW = 0
+        var drawH = 0
+        var topY = 0f
+        var padX = 0f
+        var textBaseline = 0f
+        var currentX = 0.0
+        var endX = 0.0
+        var pxPerMediaMs = 0.0
+    }
+
     private val main = Handler(Looper.getMainLooper())
+    private val renderThread = HandlerThread("hongguotv-danmaku-render", Process.THREAD_PRIORITY_DISPLAY).apply {
+        start()
+    }
+    private val renderHandler = Handler(renderThread.looper)
+
     private val netWorker = Executors.newSingleThreadExecutor { r ->
         Thread({
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
@@ -106,7 +149,7 @@ class TvDanmaku(
         }, "hongguotv-danmaku-prep")
     }
 
-    // Thread-confined to prepWorker: never accessed on UI thread.
+    // Thread-confined to prepWorker: never accessed on UI thread or renderThread.
     private val workerFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.DEFAULT_BOLD
         color = Color.WHITE
@@ -125,24 +168,39 @@ class TvDanmaku(
     private val freeSlabs = ConcurrentLinkedDeque<BitmapSlab>()
     @Volatile private var freeSlabCount = 0
 
+    // Protects SurfaceHolder lifecycle between MainThread surfaceDestroyed and renderThread lockHardwareCanvas.
+    private val surfaceLock = Any()
+    private var currentHolder: SurfaceHolder? = null
+    private var surfaceValid = false
+    private var hwCanvasSupported = true
+    @Volatile private var vsyncPeriodNanos = DEFAULT_VSYNC_NANOS
+    @Volatile private var destroyed = false
+
     private val timed = TimedComments(http, PlaybackDeviceSession.shared)
     private val prefs = activity.getSharedPreferences("danmaku-v1", 0)
-    private var active = false
+    @Volatile private var active = false
+    @Volatile private var generation = 0
+    private var styleCounter = 0
     private var key: Pair<String, String>? = null
     private var scope: RequestScope? = null
-    private var generation = 0
-    private var stage: DanmakuStageView? = null
+    private var surfaceView: DanmakuSurfaceView? = null
     private var loading = false
     private var failedAt = 0L
     private var dialog: AlertDialog? = null
     private val pageRanges = linkedMapOf<Long, CommentWindowRange>()
     private val pageItems = linkedMapOf<Long, List<DanmakuItem>>()
 
+    private val engine = RenderEngine()
+
     var enabled: Boolean
         get() = prefs.getBoolean("enabled", true)
         set(value) {
             prefs.edit().putBoolean("enabled", value).apply()
-            stage?.onEnabledChanged(value)
+            pushPlayerSample(discontinuity = true, forceRespawn = value)
+            if (value && active) {
+                main.removeCallbacks(tick)
+                main.post(tick)
+            }
         }
 
     fun toggleEnabled(): Boolean {
@@ -151,10 +209,10 @@ class TvDanmaku(
         return next
     }
 
-    /** Instant notification from MainActivity Player.Listener. */
+    /** Instant notification from MainActivity Player.Listener (runs on UI thread). */
     fun notifyPlayerStateChanged(discontinuity: Boolean = false) {
-        if (!active) return
-        stage?.syncPlaybackState(discontinuity = discontinuity)
+        if (!active || destroyed) return
+        pushPlayerSample(discontinuity = discontinuity, forceRespawn = false)
         if (discontinuity) {
             main.removeCallbacks(tick)
             main.post(tick)
@@ -163,17 +221,109 @@ class TvDanmaku(
 
     private fun dp(n: Int) = (n * activity.resources.displayMetrics.density).toInt()
 
+    @Suppress("DEPRECATION")
+    private fun refreshDisplayVsyncPeriod() {
+        val hz = runCatching {
+            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) activity.display
+            else activity.windowManager.defaultDisplay
+            disp?.refreshRate ?: 60f
+        }.getOrDefault(60f).coerceIn(24f, 240f)
+        vsyncPeriodNanos = (1_000_000_000.0 / hz.toDouble()).toLong().coerceIn(4_000_000L, 50_000_000L)
+    }
+
+    private fun buildStyleConfig(viewW: Int, viewH: Int): StyleConfig? {
+        if (viewW <= 0 || viewH <= 0) return null
+        val fontDp = prefs.getInt("font", DEFAULT_FONT_DP).coerceIn(14, 36)
+        val textSizePx = dp(fontDp)
+        val strokePx = dp(DEFAULT_STROKE_DP).coerceAtLeast(1)
+        val padPx = strokePx + 2
+        val alphaPercent = prefs.getInt("alpha", DEFAULT_OPACITY).coerceIn(20, 100)
+        val alphaInt = ((alphaPercent / 100f) * 255f).roundToInt().coerceIn(51, 255)
+
+        val probePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            textSize = textSizePx.toFloat()
+        }
+        val metrics = probePaint.fontMetricsInt
+        val textHeightPx = (metrics.bottom - metrics.top + strokePx * 2).coerceAtLeast(1)
+        val slotHeightPx = textHeightPx + padPx
+        val textBaseline = padPx - metrics.top.toFloat()
+        val lineHeightPx = maxOf(textHeightPx, (textSizePx * 15 + 9) / 10)
+        val region = DanmakuArea.fromPreference(prefs.getString("area", null)).region(
+            viewHeightPx = viewH,
+            topInsetPx = minOf(dp(24), viewH / 16),
+            bottomInsetPx = minOf(dp(44), viewH / 8),
+            textHeightPx = textHeightPx,
+        )
+        val travelMs = prefs.getInt("travel", DEFAULT_TRAVEL_MS).coerceIn(3000, 15000)
+        val lanes = region.laneCount(textHeightPx, lineHeightPx, MAX_LANES)
+        return StyleConfig(
+            generation = ++styleCounter,
+            viewportWidth = viewW,
+            viewportHeight = viewH,
+            textSizePx = textSizePx,
+            strokePx = strokePx,
+            padPx = padPx,
+            textHeightPx = textHeightPx,
+            slotHeightPx = slotHeightPx,
+            lineHeightPx = lineHeightPx,
+            textBaseline = textBaseline,
+            region = region,
+            lanes = lanes,
+            travelMs = travelMs,
+            gapPx = dp(14) + strokePx,
+            alphaInt = alphaInt,
+            merge = prefs.getBoolean("merge", true),
+            density = DanmakuDensity.fromPreference(prefs.getString("density", null)),
+        )
+    }
+
+    private fun capturePlayerSample(discontinuity: Boolean, forceRespawn: Boolean): PlayerSample {
+        val p = player()
+        return if (p == null) {
+            PlayerSample(
+                ticket = generation,
+                hasPlayer = false,
+                enabled = enabled,
+                active = active,
+                positionMs = 0L,
+                speed = 1.0,
+                playWhenReady = false,
+                playbackState = Player.STATE_IDLE,
+                isPlaying = false,
+                discontinuity = discontinuity,
+                forceRespawn = forceRespawn,
+            )
+        } else {
+            PlayerSample(
+                ticket = generation,
+                hasPlayer = true,
+                enabled = enabled,
+                active = active,
+                positionMs = p.currentPosition.coerceAtLeast(0L),
+                speed = p.playbackParameters.speed.toDouble().coerceIn(0.25, 4.0),
+                playWhenReady = p.playWhenReady,
+                playbackState = p.playbackState,
+                isPlaying = p.isPlaying,
+                discontinuity = discontinuity,
+                forceRespawn = forceRespawn,
+            )
+        }
+    }
+
+    private fun pushPlayerSample(discontinuity: Boolean, forceRespawn: Boolean, periodic: Boolean = false) {
+        if (destroyed) return
+        val sample = capturePlayerSample(discontinuity = discontinuity, forceRespawn = forceRespawn)
+        renderHandler.post {
+            engine.onPlayerSample(sample, periodic = periodic)
+        }
+    }
+
     private fun offerFreeSlab(slab: BitmapSlab?) {
-        if (slab == null) return
+        if (slab == null || destroyed) return
         if (freeSlabCount >= MAX_FREE_SLABS) return
         freeSlabs.offerFirst(slab)
         freeSlabCount = freeSlabs.size
-    }
-
-    /** Defers returning a View-detached slab until after the current VSYNC traversal syncs with RenderThread. */
-    private fun releaseViewSlabAfterFrame(slab: BitmapSlab?) {
-        if (slab == null) return
-        main.post { offerFreeSlab(slab) }
     }
 
     private fun acquireWorkerSlab(requiredWidth: Int, height: Int): BitmapSlab? {
@@ -230,15 +380,14 @@ class TvDanmaku(
 
     private val tick = object : Runnable {
         override fun run() {
-            if (!active) return
+            if (!active || destroyed) return
             val next = identity()
             if (next != key) {
                 reset()
                 key = next
             }
+            pushPlayerSample(discontinuity = false, forceRespawn = false, periodic = true)
             val p = player()
-            stage?.onPeriodicPlayerSample(p)
-            stage?.scheduleLookaheadPrewarm()
             if (
                 p != null &&
                 next != null &&
@@ -256,16 +405,21 @@ class TvDanmaku(
     }
 
     fun attach(root: FrameLayout) {
-        stage?.let {
-            it.clearAll()
-            (it.parent as? ViewGroup)?.removeView(it)
+        if (destroyed) return
+        refreshDisplayVsyncPeriod()
+        surfaceView?.let { old ->
+            synchronized(surfaceLock) {
+                if (currentHolder === old.holder) {
+                    surfaceValid = false
+                    currentHolder = null
+                }
+            }
+            (old.parent as? ViewGroup)?.removeView(old)
         }
-        stage = DanmakuStageView().also {
-            it.isFocusable = false
-            it.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            root.addView(it, FrameLayout.LayoutParams(-1, -1))
-        }
-        updateOverlayRows(incremental = false, forceRespawn = true)
+        val view = DanmakuSurfaceView()
+        surfaceView = view
+        root.addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        dispatchOverlayRowsToRenderThread(incremental = false, forceRespawn = true)
     }
 
     fun dismissSettings() {
@@ -275,15 +429,17 @@ class TvDanmaku(
     }
 
     fun foreground(value: Boolean) {
+        if (destroyed) return
         active = value
         main.removeCallbacks(tick)
         if (value) {
-            stage?.syncPlaybackState(discontinuity = true)
+            refreshDisplayVsyncPeriod()
+            pushPlayerSample(discontinuity = true, forceRespawn = false)
             main.post(tick)
         } else {
             dismissSettings()
             reset()
-            stage?.clearAll()
+            renderHandler.post { engine.onClear() }
         }
     }
 
@@ -295,14 +451,23 @@ class TvDanmaku(
         failedAt = 0L
         pageRanges.clear()
         pageItems.clear()
-        stage?.clearAll()
         key = null
+        if (!destroyed) {
+            renderHandler.post { engine.onClear() }
+        }
     }
 
     fun destroy() {
+        if (destroyed) return
         dismissSettings()
         foreground(false)
-        stage?.clearAll()
+        destroyed = true
+        synchronized(surfaceLock) {
+            surfaceValid = false
+            currentHolder = null
+        }
+        renderHandler.removeCallbacksAndMessages(null)
+        renderThread.quitSafely()
         freeSlabs.clear()
         freeSlabCount = 0
         netWorker.shutdownNow()
@@ -317,9 +482,15 @@ class TvDanmaku(
         return combined
     }
 
-    private fun updateOverlayRows(incremental: Boolean, forceRespawn: Boolean = false) {
-        val view = stage ?: return
-        view.submitItemsAsync(snapshotCombinedItems(), incremental = incremental, forceRespawn = forceRespawn)
+    private fun dispatchOverlayRowsToRenderThread(incremental: Boolean, forceRespawn: Boolean = false) {
+        if (destroyed) return
+        val ticket = generation
+        val items = snapshotCombinedItems()
+        val ranges = pageRanges.values.toList()
+        val sample = capturePlayerSample(discontinuity = forceRespawn, forceRespawn = forceRespawn)
+        renderHandler.post {
+            engine.onItemsSubmitted(ticket, items, ranges, incremental = incremental, forceRespawn = forceRespawn, latestSample = sample)
+        }
     }
 
     private fun loadTimed(ids: Pair<String, String>, start: Long, duration: Long) {
@@ -348,7 +519,7 @@ class TvDanmaku(
                     }
                 }
                 main.post {
-                    if (ticket != generation || !active) return@post
+                    if (ticket != generation || !active || destroyed) return@post
                     loading = false
                     pageRanges[start] = range
                     pageItems[start] = parsed
@@ -357,7 +528,7 @@ class TvDanmaku(
                         pageRanges.remove(evict)
                         pageItems.remove(evict)
                     }
-                    updateOverlayRows(incremental = true)
+                    dispatchOverlayRowsToRenderThread(incremental = true)
                 }
             } catch (_: Exception) {
                 main.post {
@@ -444,7 +615,19 @@ class TvDanmaku(
                         main.post(tick)
                     }
                 } else {
-                    stage?.rebuildStyleAndRespawn()
+                    val sv = surfaceView
+                    if (sv != null && sv.width > 0 && sv.height > 0 && !destroyed) {
+                        val nextStyle = buildStyleConfig(sv.width, sv.height)
+                        val sample = capturePlayerSample(discontinuity = true, forceRespawn = true)
+                        val items = snapshotCombinedItems()
+                        val ranges = pageRanges.values.toList()
+                        val ticket = generation
+                        if (nextStyle != null) {
+                            renderHandler.post {
+                                engine.onStyleChanged(ticket, nextStyle, items, ranges, sample)
+                            }
+                        }
+                    }
                 }
                 onChanged()
                 popup.dismiss()
@@ -463,74 +646,90 @@ class TvDanmaku(
     }
 
     /**
-     * Permanently VISIBLE leaf View parked off-screen when idle.
-     * Draws a single pre-uploaded GPU texture quad (`slab.bitmap`), falling back to non-subpixel
-     * text only on immediate un-warmed seek frames.
+     * Translucent media-overlay SurfaceView positioned between ExoPlayer's video SurfaceView (Z = -2)
+     * and the HUD / dialogs in the app UI window (Z >= 0).
      */
-    private inner class BulletSlotView(
-        private val bitmapPaint: Paint,
-        private val fallbackFill: Paint,
-        private val fallbackOutline: Paint,
-    ) : View(activity) {
-        var bullet: ScheduledDanmaku? = null
-        var slab: BitmapSlab? = null
-        var slotWidth = 0
-        var slotHeight = 0
-        var textBaseline = 0f
-        var padX = 0f
-        var currentX = PARKED_X.toDouble()
-        var endX = 0.0
-        var pxPerMediaMs = 0.0
-
+    private inner class DanmakuSurfaceView : SurfaceView(activity), SurfaceHolder.Callback {
         init {
             isFocusable = false
             isClickable = false
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-            visibility = VISIBLE
-            translationX = PARKED_X
+            setZOrderMediaOverlay(true)
+            holder.setFormat(PixelFormat.TRANSLUCENT)
+            holder.addCallback(this)
         }
 
-        override fun hasOverlappingRendering(): Boolean = false
+        override fun surfaceCreated(holder: SurfaceHolder) {
+            refreshDisplayVsyncPeriod()
+        }
 
-        override fun onDraw(canvas: Canvas) {
-            val b = bullet ?: return
-            val s = slab
-            if (s != null) {
-                canvas.drawBitmap(s.bitmap, 0f, 0f, bitmapPaint)
-            } else {
-                canvas.drawText(b.text, padX, textBaseline, fallbackOutline)
-                canvas.drawText(b.text, padX, textBaseline, fallbackFill)
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            if (destroyed) return
+            refreshDisplayVsyncPeriod()
+            synchronized(surfaceLock) {
+                currentHolder = holder
+                surfaceValid = width > 0 && height > 0
+                hwCanvasSupported = true
+            }
+            val nextStyle = buildStyleConfig(width, height) ?: return
+            val sample = capturePlayerSample(discontinuity = true, forceRespawn = false)
+            val items = snapshotCombinedItems()
+            val ranges = pageRanges.values.toList()
+            val ticket = generation
+            renderHandler.post {
+                engine.onSurfaceSizeChanged(ticket, nextStyle, items, ranges, sample)
+            }
+        }
+
+        override fun surfaceDestroyed(holder: SurfaceHolder) {
+            // Synchronously blocks (<0.5ms) if renderThread is mid-post, guaranteeing holder is never touched after return.
+            synchronized(surfaceLock) {
+                if (currentHolder === holder) {
+                    surfaceValid = false
+                    currentHolder = null
+                }
+            }
+            if (!destroyed) {
+                renderHandler.post { engine.onSurfaceLost() }
             }
         }
     }
 
-    private inner class DanmakuStageView : ViewGroup(activity), Choreographer.FrameCallback {
-        private val choreographer = Choreographer.getInstance()
+    /**
+     * 100% thread-confined to [renderThread] (`hongguotv-danmaku-render`, `THREAD_PRIORITY_DISPLAY`).
+     */
+    private inner class RenderEngine : Choreographer.FrameCallback {
+        private var choreographer: Choreographer? = null
         private var loopPosted = false
         private var playing = false
+        private var enabledState = true
+        private var activeState = false
         private var playbackSpeed = 1.0
         private var clockInitialized = false
         private var renderClockMs = 0.0
         private var targetDriftMs = 0.0
         private var lastFrameNanos = 0L
         private var bufferPausePending = false
-        private var styleGeneration = 0
-        private var scheduleRevision = 0
+        private var surfaceDirtyWithPixels = false
         private var awaitingWindowFill = true
-        private var style: StyleConfig? = null
 
-        private val bufferPauseRunnable = Runnable {
-            bufferPausePending = false
-            val p = player()
-            val actuallyPlaying = active && enabled && p != null && p.playWhenReady && p.isPlaying
-            if (!actuallyPlaying && playing) {
-                playing = false
-                stopLoop()
-            }
-        }
+        private var style: StyleConfig? = null
+        private var scheduleRevision = 0
+        private var rawItems: List<DanmakuItem> = emptyList()
+        private var ranges: List<CommentWindowRange> = emptyList()
+        private var scheduled: List<ScheduledDanmaku> = emptyList()
+        private var nextSpawnIndex = 0
+        private var lastSample: PlayerSample? = null
+
+        private val idleBullets = ArrayDeque<ActiveBullet>(POOL_SIZE)
+        private val activeBullets = ArrayList<ActiveBullet>(POOL_SIZE)
+        private val activeKeys = HashSet<String>(POOL_SIZE * 2)
+        private val readySlabs = LinkedHashMap<String, BitmapSlab>(MAX_READY_SLABS + 8)
+        private val inflightRasterKeys = HashSet<String>(MAX_READY_SLABS * 2)
 
         private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-        // Fallback paints purposely omit SUBPIXEL_TEXT_FLAG so even instant seeks never multiply glyph strikes 4x.
+        private val srcRect = Rect()
+        private val dstRect = RectF()
         private val fallbackFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = Typeface.DEFAULT_BOLD
             color = Color.WHITE
@@ -542,105 +741,37 @@ class TvDanmaku(
             color = Color.argb(235, 0, 0, 0)
         }
 
-        private val idleSlots = ArrayDeque<BulletSlotView>(POOL_SIZE)
-        private val activeSlots = ArrayList<BulletSlotView>(POOL_SIZE)
-        private val activeKeys = HashSet<String>(POOL_SIZE * 2)
-        private val readySlabs = LinkedHashMap<String, BitmapSlab>(MAX_READY_SLABS + 8)
-        private val inflightRasterKeys = HashSet<String>(MAX_READY_SLABS * 2)
-
-        private var rawItems: List<DanmakuItem> = emptyList()
-        private var scheduled: List<ScheduledDanmaku> = emptyList()
-        private var nextSpawnIndex = 0
+        private val bufferPauseRunnable = Runnable {
+            bufferPausePending = false
+            val s = lastSample
+            val actuallyPlaying = activeState && enabledState && s != null && s.hasPlayer && s.playWhenReady && s.isPlaying
+            if (!actuallyPlaying && playing) {
+                playing = false
+                stopLoop()
+            }
+        }
 
         init {
-            // clipChildren = false prevents View.java from setting PFLAG2_VIEW_QUICK_REJECTED on parked/edge
-            // slots, avoiding full 36-child parent DisplayList rebuilds when translationX enters/exits screen edges.
-            clipChildren = false
-            clipToPadding = false
-            isFocusable = false
-            repeat(POOL_SIZE) {
-                val slot = BulletSlotView(bitmapPaint, fallbackFill, fallbackOutline)
-                addView(slot, LayoutParams(0, 0))
-                idleSlots.addLast(slot)
-            }
+            repeat(POOL_SIZE) { idleBullets.addLast(ActiveBullet()) }
         }
 
-        override fun shouldDelayChildPressedState(): Boolean = false
-
-        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-            // Slots are positioned explicitly via slot.layout(...) upon spawn; zero parent relayout passes.
-        }
-
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-            super.onSizeChanged(w, h, oldw, oldh)
-            if (w > 0 && h > 0 && (w != oldw || h != oldh)) {
-                val hadSize = oldw > 0 && oldh > 0
-                refreshStyleConfig(w, h)
-                if (!hadSize) {
-                    recycleAllActive()
-                    submitItemsAsync(rawItems, incremental = false, forceRespawn = true)
-                } else {
-                    submitItemsAsync(rawItems, incremental = true, forceRespawn = false)
-                }
-            }
-        }
-
-        private fun refreshStyleConfig(viewW: Int = width, viewH: Int = height): StyleConfig? {
-            if (viewW <= 0 || viewH <= 0) return null
-            val fontDp = prefs.getInt("font", DEFAULT_FONT_DP).coerceIn(14, 36)
-            val textSizePx = dp(fontDp)
-            val strokePx = dp(DEFAULT_STROKE_DP).coerceAtLeast(1)
-            val padPx = strokePx + 2
-            val alphaPercent = prefs.getInt("alpha", DEFAULT_OPACITY).coerceIn(20, 100)
-            val slotAlpha = alphaPercent / 100f
-
-            fallbackFill.textSize = textSizePx.toFloat()
-            fallbackFill.alpha = 255
-            fallbackOutline.textSize = fallbackFill.textSize
-            fallbackOutline.alpha = 240
-            fallbackOutline.strokeWidth = strokePx * 1.35f
-
-            val metrics = fallbackFill.fontMetricsInt
-            val textHeightPx = (metrics.bottom - metrics.top + strokePx * 2).coerceAtLeast(1)
-            val slotHeightPx = textHeightPx + padPx
-            val textBaseline = padPx - metrics.top.toFloat()
-            val lineHeightPx = maxOf(textHeightPx, (textSizePx * 15 + 9) / 10)
-            val region = DanmakuArea.fromPreference(prefs.getString("area", null)).region(
-                viewHeightPx = viewH,
-                topInsetPx = minOf(dp(24), viewH / 16),
-                bottomInsetPx = minOf(dp(44), viewH / 8),
-                textHeightPx = textHeightPx,
-            )
-            val travelMs = prefs.getInt("travel", DEFAULT_TRAVEL_MS).coerceIn(3000, 15000)
-            val lanes = region.laneCount(textHeightPx, lineHeightPx, MAX_LANES)
-            val next = StyleConfig(
-                generation = ++styleGeneration,
-                viewportWidth = viewW,
-                viewportHeight = viewH,
-                textSizePx = textSizePx,
-                strokePx = strokePx,
-                padPx = padPx,
-                textHeightPx = textHeightPx,
-                slotHeightPx = slotHeightPx,
-                lineHeightPx = lineHeightPx,
-                textBaseline = textBaseline,
-                region = region,
-                lanes = lanes,
-                travelMs = travelMs,
-                gapPx = dp(14) + strokePx,
-                slotAlpha = slotAlpha,
-                merge = prefs.getBoolean("merge", true),
-                density = DanmakuDensity.fromPreference(prefs.getString("density", null)),
-            )
-            style = next
-            return next
-        }
+        private fun ensureChoreographer(): Choreographer =
+            choreographer ?: Choreographer.getInstance().also { choreographer = it }
 
         private fun cancelBufferPause() {
             if (bufferPausePending) {
                 bufferPausePending = false
-                main.removeCallbacks(bufferPauseRunnable)
+                renderHandler.removeCallbacks(bufferPauseRunnable)
             }
+        }
+
+        private fun applyFallbackStyle(s: StyleConfig) {
+            bitmapPaint.alpha = s.alphaInt
+            fallbackFill.textSize = s.textSizePx.toFloat()
+            fallbackFill.alpha = s.alphaInt
+            fallbackOutline.textSize = fallbackFill.textSize
+            fallbackOutline.alpha = (s.alphaInt * 240) / 255
+            fallbackOutline.strokeWidth = s.strokePx * 1.35f
         }
 
         private fun clearReadySlabs() {
@@ -649,60 +780,134 @@ class TvDanmaku(
             inflightRasterKeys.clear()
         }
 
-        fun onEnabledChanged(on: Boolean) {
-            cancelBufferPause()
-            if (!on) {
-                stopLoop()
-                recycleAllActive()
-                clearReadySlabs()
-            } else {
-                if (scheduled.isEmpty() && rawItems.isNotEmpty()) {
-                    submitItemsAsync(rawItems, incremental = false, forceRespawn = true)
-                } else {
-                    syncPlaybackState(discontinuity = true, forceRespawn = true)
-                }
+        private fun recycleAllActive(): List<BitmapSlab> {
+            if (activeBullets.isEmpty()) return emptyList()
+            val released = ArrayList<BitmapSlab>(activeBullets.size)
+            for (i in activeBullets.indices) {
+                val b = activeBullets[i]
+                b.bullet = null
+                b.slab?.let { released += it }
+                b.slab = null
+                idleBullets.addLast(b)
             }
+            activeBullets.clear()
+            activeKeys.clear()
+            return released
         }
 
-        fun clearAll() {
+        private fun releaseSlabsAfterDraw(slabs: List<BitmapSlab>) {
+            if (slabs.isEmpty() || destroyed) return
+            renderHandler.postDelayed({
+                for (i in slabs.indices) offerFreeSlab(slabs[i])
+            }, 34L)
+        }
+
+        fun onClear() {
             cancelBufferPause()
             stopLoop()
-            recycleAllActive()
+            val released = recycleAllActive()
             clearReadySlabs()
             scheduleRevision++
             awaitingWindowFill = true
             rawItems = emptyList()
+            ranges = emptyList()
             scheduled = emptyList()
             nextSpawnIndex = 0
             clockInitialized = false
             renderClockMs = 0.0
             targetDriftMs = 0.0
+            clearSurfaceIfDirty()
+            releaseSlabsAfterDraw(released)
         }
 
-        fun rebuildStyleAndRespawn() {
+        fun onSurfaceLost() {
+            surfaceDirtyWithPixels = false
+            stopLoop()
+        }
+
+        fun onSurfaceSizeChanged(
+            ticket: Int,
+            newStyle: StyleConfig,
+            items: List<DanmakuItem>,
+            windowRanges: List<CommentWindowRange>,
+            sample: PlayerSample,
+        ) {
+            if (ticket != generation) return
+            val hadStyle = style != null
+            val sameMetrics = style?.let {
+                it.textSizePx == newStyle.textSizePx && it.strokePx == newStyle.strokePx && it.slotHeightPx == newStyle.slotHeightPx
+            } == true
+            style = newStyle
+            applyFallbackStyle(newStyle)
+            if (!sameMetrics) clearReadySlabs()
+            surfaceDirtyWithPixels = true
+            onPlayerSample(sample, periodic = false)
+            onItemsSubmitted(
+                ticket = ticket,
+                items = items,
+                windowRanges = windowRanges,
+                incremental = hadStyle && sameMetrics,
+                forceRespawn = !hadStyle,
+                latestSample = sample,
+            )
+            drawCurrentFrame()
+        }
+
+        fun onStyleChanged(
+            ticket: Int,
+            newStyle: StyleConfig,
+            items: List<DanmakuItem>,
+            windowRanges: List<CommentWindowRange>,
+            sample: PlayerSample,
+        ) {
+            if (ticket != generation) return
             cancelBufferPause()
             stopLoop()
-            recycleAllActive()
+            val released = recycleAllActive()
             clearReadySlabs()
-            refreshStyleConfig()
-            submitItemsAsync(rawItems, incremental = false, forceRespawn = true)
+            style = newStyle
+            applyFallbackStyle(newStyle)
+            surfaceDirtyWithPixels = true
+            clearSurfaceIfDirty()
+            releaseSlabsAfterDraw(released)
+            onItemsSubmitted(
+                ticket = ticket,
+                items = items,
+                windowRanges = windowRanges,
+                incremental = false,
+                forceRespawn = true,
+                latestSample = sample,
+            )
         }
 
-        fun submitItemsAsync(values: List<DanmakuItem>, incremental: Boolean, forceRespawn: Boolean) {
-            rawItems = values
+        fun onItemsSubmitted(
+            ticket: Int,
+            items: List<DanmakuItem>,
+            windowRanges: List<CommentWindowRange>,
+            incremental: Boolean,
+            forceRespawn: Boolean,
+            latestSample: PlayerSample,
+        ) {
+            if (ticket != generation) return
+            rawItems = items
+            ranges = windowRanges
+            lastSample = latestSample
             val rev = ++scheduleRevision
-            if (values.isEmpty()) {
+            if (items.isEmpty()) {
                 scheduled = emptyList()
                 nextSpawnIndex = 0
+                if (forceRespawn) {
+                    val released = recycleAllActive()
+                    clearSurfaceIfDirty()
+                    releaseSlabsAfterDraw(released)
+                }
                 return
             }
-            val curStyle = style ?: refreshStyleConfig() ?: return
-            val sessionTicket = generation
-            val pinned = if (incremental && !forceRespawn && activeSlots.isNotEmpty()) {
-                activeSlots.mapNotNull { it.bullet }
+            val curStyle = style ?: return
+            val pinned = if (incremental && !forceRespawn && activeBullets.isNotEmpty()) {
+                activeBullets.mapNotNull { it.bullet }
             } else emptyList()
-            val approxNowMs = player()?.currentPosition?.coerceAtLeast(0L)
-                ?: renderClockMs.toLong().coerceAtLeast(0L)
+            val approxNowMs = if (latestSample.hasPlayer) latestSample.positionMs else renderClockMs.toLong().coerceAtLeast(0L)
             val alreadyWarmKeys = HashSet<String>(activeKeys.size + readySlabs.size + inflightRasterKeys.size).apply {
                 addAll(activeKeys)
                 addAll(readySlabs.keys)
@@ -710,10 +915,10 @@ class TvDanmaku(
             }
 
             prepWorker.submit {
-                if (sessionTicket != generation) return@submit
+                if (ticket != generation || destroyed) return@submit
                 configureWorkerPaints(curStyle)
                 val assigned = DanmakuLayout.assign(
-                    items = values,
+                    items = items,
                     lanes = curStyle.lanes,
                     travelMs = curStyle.travelMs,
                     viewportWidthPx = curStyle.viewportWidth,
@@ -724,7 +929,6 @@ class TvDanmaku(
                     pinned = pinned,
                     measureText = { text -> workerWidthCache.getOrPut(text) { workerFillPaint.measureText(text) } },
                 )
-                // Pre-rasterize initial / upcoming lookahead window off-thread BEFORE handing schedule to UI thread.
                 val prewarmStart = approxNowMs - curStyle.travelMs
                 val prewarmEnd = approxNowMs + PREWARM_AHEAD_MS
                 val firstIdx = DanmakuLayout.firstStartingAfter(assigned, prewarmStart - 1L)
@@ -740,20 +944,22 @@ class TvDanmaku(
                     }
                     i++
                 }
-                main.post {
-                    if (sessionTicket != generation || rev != scheduleRevision || curStyle.generation != style?.generation) {
+                if (destroyed) return@submit
+                renderHandler.post {
+                    if (ticket != generation || rev != scheduleRevision || curStyle.generation != style?.generation) {
                         for (item in rasterized) offerFreeSlab(item.slab)
                         return@post
                     }
                     storeRasterizedBatch(rasterized)
                     val hadScheduled = scheduled.isNotEmpty()
                     scheduled = assigned
-                    if (!active || !enabled) return@post
-                    if (forceRespawn || !clockInitialized || ((!hadScheduled || awaitingWindowFill) && activeSlots.isEmpty())) {
-                        syncPlaybackState(discontinuity = true, forceRespawn = true)
+                    if (!activeState || !enabledState) return@post
+                    if (forceRespawn || !clockInitialized || ((!hadScheduled || awaitingWindowFill) && activeBullets.isEmpty())) {
+                        val s = lastSample ?: latestSample
+                        onPlayerSample(s.copy(discontinuity = true, forceRespawn = true), periodic = false)
                     } else {
                         nextSpawnIndex = DanmakuLayout.firstStartingAfter(scheduled, renderClockMs.toLong() - 40L)
-                        if (playing && !loopPosted && isAttachedToWindow) startLoop()
+                        if (playing && !loopPosted) startLoop()
                     }
                 }
             }
@@ -775,8 +981,8 @@ class TvDanmaku(
             }
         }
 
-        fun scheduleLookaheadPrewarm() {
-            if (!active || !enabled || scheduled.isEmpty()) return
+        private fun scheduleLookaheadPrewarm() {
+            if (!activeState || !enabledState || scheduled.isEmpty() || destroyed) return
             val curStyle = style ?: return
             val nowLong = renderClockMs.toLong()
             val until = nowLong + PREWARM_AHEAD_MS
@@ -796,55 +1002,67 @@ class TvDanmaku(
                 i++
             }
             val batchToWarm = candidates ?: return
-            val sessionTicket = generation
+            val ticket = generation
             prepWorker.submit {
-                if (sessionTicket != generation) return@submit
+                if (ticket != generation || destroyed) return@submit
                 configureWorkerPaints(curStyle)
                 val out = ArrayList<RasterizedItem>(batchToWarm.size)
                 for (j in batchToWarm.indices) {
-                    if (sessionTicket != generation) break
+                    if (ticket != generation || destroyed) break
                     val b = batchToWarm[j]
                     rasterizeOnWorker(b, curStyle)?.let { slab ->
                         out += RasterizedItem(b.key, slab)
                     }
                 }
-                main.post {
-                    if (!active || sessionTicket != generation || curStyle.generation != style?.generation) {
-                        for (j in batchToWarm.indices) inflightRasterKeys.remove(batchToWarm[j].key)
+                if (destroyed) return@submit
+                renderHandler.post {
+                    for (j in batchToWarm.indices) inflightRasterKeys.remove(batchToWarm[j].key)
+                    if (!activeState || ticket != generation || curStyle.generation != style?.generation) {
                         for (item in out) offerFreeSlab(item.slab)
                         return@post
                     }
-                    for (j in batchToWarm.indices) inflightRasterKeys.remove(batchToWarm[j].key)
                     storeRasterizedBatch(out)
                 }
             }
         }
 
-        fun syncPlaybackState(discontinuity: Boolean, forceRespawn: Boolean = false) {
-            val p = player()
-            if (!enabled || !active || p == null) {
+        fun onPlayerSample(sample: PlayerSample, periodic: Boolean) {
+            if (sample.ticket != generation) return
+            lastSample = sample
+            enabledState = sample.enabled
+            activeState = sample.active
+
+            if (!sample.enabled || !sample.active || !sample.hasPlayer) {
                 cancelBufferPause()
                 playing = false
                 stopLoop()
-                if (!enabled || !active) recycleAllActive()
+                if (!sample.enabled || !sample.active) {
+                    val released = recycleAllActive()
+                    if (!sample.enabled) clearReadySlabs()
+                    clearSurfaceIfDirty()
+                    releaseSlabsAfterDraw(released)
+                }
                 return
             }
 
-            playbackSpeed = p.playbackParameters.speed.toDouble().coerceIn(0.25, 4.0)
-            val pos = p.currentPosition.coerceAtLeast(0L).toDouble()
+            playbackSpeed = sample.speed
+            val pos = sample.positionMs.toDouble()
             val firstInit = !clockInitialized
-            val bigSeek = discontinuity && abs(pos - renderClockMs) > SEEK_RESET_THRESHOLD_MS
-            if (firstInit || forceRespawn || bigSeek) {
+            val bigSeek = (sample.discontinuity || periodic) && abs(pos - renderClockMs) > SEEK_RESET_THRESHOLD_MS
+
+            if (firstInit || sample.forceRespawn || bigSeek) {
                 cancelBufferPause()
                 renderClockMs = pos
                 targetDriftMs = 0.0
                 clockInitialized = true
-                recycleAllActive()
-                val activelyPlaying = p.playWhenReady && p.isPlaying
+                val released = recycleAllActive()
+                val activelyPlaying = sample.playWhenReady && sample.isPlaying
                 playing = activelyPlaying
                 respawnVisibleAtCurrentClock()
+                drawCurrentFrame()
+                releaseSlabsAfterDraw(released)
                 scheduleLookaheadPrewarm()
-                if (activelyPlaying && isAttachedToWindow) startLoop() else stopLoop()
+                if (activelyPlaying) startLoop() else stopLoop()
                 return
             }
 
@@ -857,64 +1075,17 @@ class TvDanmaku(
                 targetDriftMs = drift
             }
 
-            applyRunState(p)
+            if (periodic) scheduleLookaheadPrewarm()
+            applyRunState(sample)
         }
 
-        fun onPeriodicPlayerSample(p: Player?) {
-            if (p == null || !enabled || !active) {
-                cancelBufferPause()
-                if (playing) {
-                    playing = false
-                    stopLoop()
-                }
-                return
-            }
-            playbackSpeed = p.playbackParameters.speed.toDouble().coerceIn(0.25, 4.0)
-            val pos = p.currentPosition.coerceAtLeast(0L).toDouble()
-
-            if (!clockInitialized) {
-                renderClockMs = pos
-                targetDriftMs = 0.0
-                clockInitialized = true
-                val activelyPlaying = p.playWhenReady && p.isPlaying
-                playing = activelyPlaying
-                respawnVisibleAtCurrentClock()
-                if (activelyPlaying && isAttachedToWindow) startLoop() else stopLoop()
-                return
-            }
-
-            val drift = pos - renderClockMs
-            if (abs(drift) > SEEK_RESET_THRESHOLD_MS) {
-                // Genuine external/MediaSession seek (>1.8s): reset cleanly.
-                cancelBufferPause()
-                renderClockMs = pos
-                targetDriftMs = 0.0
-                recycleAllActive()
-                val activelyPlaying = p.playWhenReady && p.isPlaying
-                playing = activelyPlaying
-                respawnVisibleAtCurrentClock()
-                scheduleLookaheadPrewarm()
-                if (activelyPlaying && isAttachedToWindow) startLoop() else stopLoop()
-                return
-            } else if (drift > DRIFT_SNAP_FUTURE_ONLY_MS) {
-                // Forward settle drift (250ms..1800ms): align future spawns only, never touching active bullets.
-                renderClockMs = pos
-                targetDriftMs = 0.0
-                nextSpawnIndex = DanmakuLayout.firstStartingAfter(scheduled, pos.toLong())
-            } else {
-                // Includes gentle negative drift after transient micro-buffering so renderClockMs never jumps backwards.
-                targetDriftMs = drift
-            }
-
-            applyRunState(p)
-        }
-
-        private fun applyRunState(p: Player) {
-            val userWantsPlay = p.playWhenReady && p.playbackState != Player.STATE_ENDED && p.playbackState != Player.STATE_IDLE
-            val activelyPlaying = userWantsPlay && p.isPlaying
+        private fun applyRunState(sample: PlayerSample) {
+            val userWantsPlay = sample.playWhenReady &&
+                sample.playbackState != Player.STATE_ENDED &&
+                sample.playbackState != Player.STATE_IDLE
+            val activelyPlaying = userWantsPlay && sample.isPlaying
 
             if (!userWantsPlay) {
-                // Explicit user pause or episode ended -> freeze in 0ms without tearing down any slot state.
                 cancelBufferPause()
                 if (playing) {
                     playing = false
@@ -927,128 +1098,81 @@ class TvDanmaku(
                 cancelBufferPause()
                 if (!playing) {
                     playing = true
-                    if (isAttachedToWindow) startLoop()
-                } else if (!loopPosted && isAttachedToWindow) {
+                    startLoop()
+                } else if (!loopPosted) {
                     startLoop()
                 }
             } else if (playing && !bufferPausePending) {
-                // Transient STATE_BUFFERING while playWhenReady == true: debounce 450ms so brief
-                // network jitter never freezes bullets mid-screen.
                 bufferPausePending = true
-                main.postDelayed(bufferPauseRunnable, BUFFER_PAUSE_DEBOUNCE_MS)
+                renderHandler.postDelayed(bufferPauseRunnable, BUFFER_PAUSE_DEBOUNCE_MS)
             }
         }
 
         private fun respawnVisibleAtCurrentClock() {
-            val curStyle = style ?: refreshStyleConfig() ?: return
-            if (!enabled || !active || scheduled.isEmpty()) {
+            val curStyle = style ?: return
+            if (!enabledState || !activeState || scheduled.isEmpty()) {
                 awaitingWindowFill = true
                 return
             }
             val now = renderClockMs
             val nowLong = now.toLong()
-            val windowCovered = pageRanges.values.any { it.startMs <= nowLong && it.nextMs > nowLong }
+            val windowCovered = ranges.any { it.startMs <= nowLong && it.nextMs > nowLong }
             awaitingWindowFill = !windowCovered
             val first = DanmakuLayout.firstStartingAfter(scheduled, nowLong - curStyle.travelMs)
             val end = DanmakuLayout.firstStartingAfter(scheduled, nowLong)
             for (i in first until end) {
                 val b = scheduled[i]
                 if (now >= b.startMs && now < b.endMs - 80L) {
-                    spawnSlot(b, now, curStyle)
+                    spawnBullet(b, now, curStyle)
                 }
             }
             nextSpawnIndex = end
         }
 
-        private fun spawnSlot(b: ScheduledDanmaku, nowMs: Double, curStyle: StyleConfig) {
+        private fun spawnBullet(b: ScheduledDanmaku, nowMs: Double, curStyle: StyleConfig) {
             if (b.key in activeKeys) return
             val top = curStyle.region.topPx + b.lane * curStyle.lineHeightPx
             if (top + curStyle.slotHeightPx > curStyle.region.topPx + curStyle.region.heightPx + curStyle.padPx) return
-            val slot = idleSlots.removeFirstOrNull() ?: return
+            val slot = idleBullets.removeFirstOrNull() ?: return
             val w = (ceil(b.widthPx.toDouble()).toInt() + curStyle.padPx * 2).coerceIn(1, 4096)
             val h = curStyle.slotHeightPx.coerceIn(1, 512)
             val claimedSlab = readySlabs.remove(b.key)
-            val drawW = if (claimedSlab != null) maxOf(w, claimedSlab.bucketWidth) else w
 
             slot.bullet = b
             slot.slab = claimedSlab
-            slot.slotWidth = w
-            slot.slotHeight = h
+            slot.drawW = if (claimedSlab != null) minOf(w, claimedSlab.bitmap.width) else w
+            slot.drawH = if (claimedSlab != null) minOf(h, claimedSlab.bitmap.height) else h
+            slot.topY = top.toFloat()
             slot.padX = curStyle.padPx.toFloat()
             slot.textBaseline = curStyle.textBaseline
-            slot.alpha = curStyle.slotAlpha
-            slot.layout(0, top, drawW, top + h)
 
             val initialX = (b.xAt(nowMs, curStyle.viewportWidth) - curStyle.padPx).toDouble()
             val durationMs = (b.endMs - b.startMs).coerceAtLeast(1L).toDouble()
             slot.currentX = initialX
             slot.endX = -(w + curStyle.padPx).toDouble()
             slot.pxPerMediaMs = (curStyle.viewportWidth + b.widthPx).toDouble() / durationMs
-            slot.translationX = initialX.toFloat()
-            slot.invalidate()
 
-            activeSlots += slot
+            activeBullets += slot
             activeKeys += b.key
         }
 
-        private fun recycleSlotAt(index: Int) {
-            val lastIdx = activeSlots.lastIndex
-            val slot = activeSlots[index]
-            if (index != lastIdx) {
-                activeSlots[index] = activeSlots[lastIdx]
-            }
-            activeSlots.removeAt(lastIdx)
-            detachAndParkSlot(slot)
-        }
-
-        private fun detachAndParkSlot(slot: BulletSlotView) {
-            slot.bullet?.let { activeKeys.remove(it.key) }
-            slot.bullet = null
-            val oldSlab = slot.slab
-            slot.slab = null
-            slot.currentX = PARKED_X.toDouble()
-            slot.pxPerMediaMs = 0.0
-            slot.translationX = PARKED_X
-            slot.invalidate()
-            idleSlots.addLast(slot)
-            releaseViewSlabAfterFrame(oldSlab)
-        }
-
-        private fun recycleAllActive() {
-            if (activeSlots.isEmpty()) return
-            for (i in activeSlots.indices) {
-                val slot = activeSlots[i]
-                slot.bullet = null
-                val oldSlab = slot.slab
-                slot.slab = null
-                slot.currentX = PARKED_X.toDouble()
-                slot.pxPerMediaMs = 0.0
-                slot.translationX = PARKED_X
-                slot.invalidate()
-                idleSlots.addLast(slot)
-                releaseViewSlabAfterFrame(oldSlab)
-            }
-            activeSlots.clear()
-            activeKeys.clear()
-        }
-
         private fun startLoop() {
-            if (loopPosted) return
+            if (loopPosted || destroyed) return
             loopPosted = true
             lastFrameNanos = 0L
-            choreographer.postFrameCallback(this)
+            ensureChoreographer().postFrameCallback(this)
         }
 
         private fun stopLoop() {
             if (!loopPosted) return
             loopPosted = false
             lastFrameNanos = 0L
-            choreographer.removeFrameCallback(this)
+            choreographer?.removeFrameCallback(this)
         }
 
         override fun doFrame(frameTimeNanos: Long) {
             if (!loopPosted) return
-            if (!active || !enabled || !playing || !isAttachedToWindow) {
+            if (destroyed || !activeState || !enabledState || !playing) {
                 loopPosted = false
                 lastFrameNanos = 0L
                 return
@@ -1056,25 +1180,42 @@ class TvDanmaku(
 
             var dtMediaMs = 0.0
             if (lastFrameNanos != 0L) {
-                val rawDtMs = ((frameTimeNanos - lastFrameNanos).coerceIn(0L, 85_000_000L)) / 1_000_000.0
-                dtMediaMs = rawDtMs * playbackSpeed
-                // Monotonic clamped PLL: renderClockMs never steps backwards even after micro-buffering.
+                val rawDeltaNanos = (frameTimeNanos - lastFrameNanos).coerceIn(0L, 100_000_000L)
+                val period = vsyncPeriodNanos
+                val ratio = rawDeltaNanos.toDouble() / period.toDouble()
+                // Snap consecutive non-dropped VSYNCs to exact display refresh period to eliminate DispSync phase jitter.
+                val effectiveNanos = when {
+                    ratio in 0.70..1.30 -> period.toDouble()
+                    ratio in 1.75..2.25 -> period.toDouble() * 2.0
+                    else -> rawDeltaNanos.toDouble()
+                }
+                dtMediaMs = (effectiveNanos / 1_000_000.0) * playbackSpeed
                 val correction = (targetDriftMs * PLL_GAIN).coerceAtLeast(-dtMediaMs * 0.45)
                 renderClockMs += dtMediaMs + correction
                 targetDriftMs -= correction
             }
             lastFrameNanos = frameTimeNanos
 
-            if (dtMediaMs > 0.0 && activeSlots.isNotEmpty()) {
-                var i = activeSlots.lastIndex
+            var exitedSlabs: ArrayList<BitmapSlab>? = null
+            if (dtMediaMs > 0.0 && activeBullets.isNotEmpty()) {
+                var i = activeBullets.lastIndex
                 while (i >= 0) {
-                    val slot = activeSlots[i]
+                    val slot = activeBullets[i]
                     val nextX = slot.currentX - slot.pxPerMediaMs * dtMediaMs
                     if (nextX <= slot.endX) {
-                        recycleSlotAt(i)
+                        val lastIdx = activeBullets.lastIndex
+                        if (i != lastIdx) activeBullets[i] = activeBullets[lastIdx]
+                        activeBullets.removeAt(lastIdx)
+                        slot.bullet?.let { activeKeys.remove(it.key) }
+                        slot.bullet = null
+                        slot.slab?.let { slab ->
+                            if (exitedSlabs == null) exitedSlabs = ArrayList(4)
+                            exitedSlabs!!.add(slab)
+                        }
+                        slot.slab = null
+                        idleBullets.addLast(slot)
                     } else {
                         slot.currentX = nextX
-                        slot.translationX = nextX.toFloat()
                     }
                     i--
                 }
@@ -1088,25 +1229,90 @@ class TvDanmaku(
                     if (candidate.startMs > now) break
                     nextSpawnIndex++
                     if (now < candidate.endMs - 80L) {
-                        spawnSlot(candidate, now, curStyle)
+                        spawnBullet(candidate, now, curStyle)
                     }
                 }
             }
 
-            choreographer.postFrameCallback(this)
+            if (activeBullets.isNotEmpty() || surfaceDirtyWithPixels) {
+                drawCurrentFrame()
+            }
+            exitedSlabs?.let(::releaseSlabsAfterDraw)
+
+            ensureChoreographer().postFrameCallback(this)
         }
 
-        override fun onAttachedToWindow() {
-            super.onAttachedToWindow()
-            syncPlaybackState(discontinuity = true, forceRespawn = true)
+        private fun clearSurfaceIfDirty() {
+            if (!surfaceDirtyWithPixels) return
+            synchronized(surfaceLock) {
+                val holder = currentHolder
+                if (!surfaceValid || holder == null) {
+                    surfaceDirtyWithPixels = false
+                    return
+                }
+                var canvas: Canvas? = null
+                try {
+                    canvas = lockSurfaceCanvas(holder) ?: return
+                    canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                    surfaceDirtyWithPixels = false
+                } catch (_: Throwable) {
+                } finally {
+                    if (canvas != null) {
+                        runCatching { holder.unlockCanvasAndPost(canvas) }
+                    }
+                }
+            }
         }
 
-        override fun onDetachedFromWindow() {
-            cancelBufferPause()
-            stopLoop()
-            recycleAllActive()
-            clearReadySlabs()
-            super.onDetachedFromWindow()
+        private fun drawCurrentFrame() {
+            synchronized(surfaceLock) {
+                val holder = currentHolder
+                if (!surfaceValid || holder == null) return
+                if (activeBullets.isEmpty() && !surfaceDirtyWithPixels) return
+                var canvas: Canvas? = null
+                try {
+                    canvas = lockSurfaceCanvas(holder) ?: return
+                    canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                    val count = activeBullets.size
+                    if (count == 0) {
+                        surfaceDirtyWithPixels = false
+                    } else {
+                        for (i in 0 until count) {
+                            val slot = activeBullets[i]
+                            val b = slot.bullet ?: continue
+                            val x = slot.currentX.toFloat()
+                            val y = slot.topY
+                            val s = slot.slab
+                            if (s != null) {
+                                srcRect.set(0, 0, slot.drawW, slot.drawH)
+                                dstRect.set(x, y, x + slot.drawW, y + slot.drawH)
+                                canvas.drawBitmap(s.bitmap, srcRect, dstRect, bitmapPaint)
+                            } else {
+                                val tx = x + slot.padX
+                                val ty = y + slot.textBaseline
+                                canvas.drawText(b.text, tx, ty, fallbackOutline)
+                                canvas.drawText(b.text, tx, ty, fallbackFill)
+                            }
+                        }
+                        surfaceDirtyWithPixels = true
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    if (canvas != null) {
+                        runCatching { holder.unlockCanvasAndPost(canvas) }
+                    }
+                }
+            }
+        }
+
+        private fun lockSurfaceCanvas(holder: SurfaceHolder): Canvas? {
+            if (hwCanvasSupported) {
+                val hw = runCatching { holder.lockHardwareCanvas() }.getOrNull()
+                if (hw != null) return hw
+                if (!surfaceValid) return null
+                hwCanvasSupported = false
+            }
+            return runCatching { holder.lockCanvas() }.getOrNull()
         }
     }
 }

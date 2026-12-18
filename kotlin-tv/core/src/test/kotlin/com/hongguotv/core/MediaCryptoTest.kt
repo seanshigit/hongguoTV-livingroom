@@ -49,4 +49,23 @@ class MediaCryptoTest {
         val data=ContentRepository.extractRouter("<script>window._ROUTER_DATA = {\"loaderData\":{\"x\":\"a}\\\"b\",\"list\":[1,2]}};</script>")
         assertEquals("a}\"b",data.getJSONObject("loaderData").getString("x"))
     }
+    @Test fun counter128AdditionMatchesBigIntegerAcrossCarryAndWrapBoundaries() {
+        val cases = listOf(
+            hex("00000000000000000000000000000000") to 0L,
+            hex("0000000000000000ffffffffffffffff") to 1L,
+            hex("0000000000000000ffffffffffffffff") to 513L,
+            hex("ffffffffffffffffffffffffffffffff") to 1L,
+            hex("fffffffffffffffffffffffffffffffe") to 5L,
+            iv to 65537L,
+        )
+        val out = ByteArray(16)
+        val mask = java.math.BigInteger.ONE.shiftLeft(128) - java.math.BigInteger.ONE
+        for ((base, add) in cases) {
+            MediaCrypto.addCounter128(base, add, out)
+            val big = (java.math.BigInteger(1, base) + java.math.BigInteger.valueOf(add)).and(mask).toByteArray()
+            val expected = ByteArray(16)
+            big.copyInto(expected, maxOf(0, 16 - big.size), maxOf(0, big.size - 16), big.size)
+            assertArrayEquals("${base.hex()}+$add", expected, out)
+        }
+    }
 }
