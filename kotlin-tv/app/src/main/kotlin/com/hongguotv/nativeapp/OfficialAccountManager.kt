@@ -53,7 +53,7 @@ class OfficialAccountManager(
         val key: String,
         val json: String,
         val pending: List<CloudPending>,
-        val favoritesJson: String,
+        val favoritesJson: String?,
         val favoritesPending: List<CloudFavoriteOp>,
     )
 
@@ -94,8 +94,17 @@ class OfficialAccountManager(
         }
     }
 
-    private fun key(uid: String) = MessageDigest.getInstance("SHA-256").digest(uid.toByteArray(Charsets.UTF_8))
-        .joinToString("") { "%02x".format(it) }
+    private fun key(uid: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(uid.toByteArray(Charsets.UTF_8))
+        val digits = "0123456789abcdef"
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = digits[v ushr 4]
+            out[i * 2 + 1] = digits[v and 0x0F]
+        }
+        return String(out)
+    }
     private fun notifyChanged() { main.post { if (!synchronized(lock) { closed }) changed() } }
     fun status(): Status = synchronized(lock) {
         val pendingCount = (history?.pending()?.size ?: 0) + (favorites?.pending()?.size ?: 0)
@@ -146,48 +155,53 @@ class OfficialAccountManager(
         main.removeCallbacks(periodic); main.postDelayed(periodic, 90_000)
     }
 
-    private fun capture(expected: Long): Persisted? = synchronized(lock) {
+    private fun capture(expected: Long, includeFavorites: Boolean = true): Persisted? = synchronized(lock) {
         if (closed || generation != expected) return@synchronized null
         val account = session ?: return@synchronized null
         val state = history ?: return@synchronized null
         val favState = favorites ?: return@synchronized null
-        Persisted(key(account.userId), state.encode(), state.pending(), favState.encode(), favState.pending())
+        Persisted(
+            key = key(account.userId),
+            json = state.encode(),
+            pending = state.pending(),
+            favoritesJson = if (includeFavorites) favState.encode() else null,
+            favoritesPending = favState.pending(),
+        )
     }
     private fun commit(value: Persisted): Boolean =
         prefs.edit().putString(value.key, value.json).commit() &&
-            favPrefs.edit().putString(value.key, value.favoritesJson).commit()
-    private fun persistAsync(sync: Boolean, prompt: Boolean = false) {
-        synchronized(lock) {
-            val expected = generation
-            val snapshot = capture(expected) ?: return
-            disk.execute {
-                val ok = runCatching { commit(snapshot) }.getOrDefault(false)
-                if (!ok) synchronized(lock) { if (!closed && generation == expected) message = "本机记录保存失败，稍后重试" }
-                notifyChanged()
-                if (ok && sync) main.post {
-                    if (synchronized(lock) { !closed && generation == expected }) {
-                        if (prompt) {
-                            main.removeCallbacks(delayedSync)
-                            delayedPending = false
-                            requestSync()
-                        } else if (!delayedPending) {
-                            delayedPending = true
-                            main.postDelayed(delayedSync, 30_000)
-                        }
+            (value.favoritesJson == null || favPrefs.edit().putString(value.key, value.favoritesJson).commit())
+    private fun persistAsync(sync: Boolean, prompt: Boolean = false, includeFavorites: Boolean = false) {
+        val expected = synchronized(lock) {
+            if (closed || session == null) return
+            generation
+        }
+        // Defer JSON serialization + SHA-256 onto the serial disk thread so playback checkpoints take ~0ms on UI thread.
+        disk.execute {
+            val snapshot = capture(expected, includeFavorites = includeFavorites) ?: return@execute
+            val ok = runCatching { commit(snapshot) }.getOrDefault(false)
+            if (!ok) synchronized(lock) { if (!closed && generation == expected) message = "本机记录保存失败，稍后重试" }
+            notifyChanged()
+            if (ok && sync) main.post {
+                if (synchronized(lock) { !closed && generation == expected }) {
+                    if (prompt) {
+                        main.removeCallbacks(delayedSync)
+                        delayedPending = false
+                        requestSync()
+                    } else if (!delayedPending) {
+                        delayedPending = true
+                        main.postDelayed(delayedSync, 30_000)
                     }
                 }
             }
         }
     }
-    private fun persistBlocking(expected: Long): Persisted {
-        val (value, write) = synchronized(lock) {
-            val snapshot = capture(expected) ?: throw java.io.IOException("账号已切换")
-            snapshot to disk.submit<Boolean> { commit(snapshot) }
-        }
-        val success = write.get(30, TimeUnit.SECONDS)
-        if (!success) throw java.io.IOException("本机记录保存失败")
-        return value
-    }
+    private fun persistBlocking(expected: Long): Persisted =
+        disk.submit<Persisted> {
+            val snapshot = capture(expected, includeFavorites = true) ?: throw java.io.IOException("账号已切换")
+            if (!commit(snapshot)) throw java.io.IOException("本机记录保存失败")
+            snapshot
+        }.get(30, TimeUnit.SECONDS)
     private fun publishHistory(expected: Long) {
         val snapshot = synchronized(lock) {
             if (closed || generation != expected) return
@@ -236,7 +250,7 @@ class OfficialAccountManager(
             val state = favorites ?: return
             if (!state.setFavorite(series, add)) false else { favoritesRevision++; true }
         }
-        if (updated) persistAsync(sync = true, prompt = true)
+        if (updated) persistAsync(sync = true, prompt = true, includeFavorites = true)
     }
     fun importGuest(): Int {
         val guestHistory = library.snapshot().history
@@ -251,7 +265,7 @@ class OfficialAccountManager(
         if (historyMerged > 0) publishHistory(expected)
         if (favMerged > 0) publishFavorites(expected)
         val total = historyMerged + favMerged
-        if (total > 0) persistAsync(sync = true, prompt = favMerged > 0)
+        if (total > 0) persistAsync(sync = true, prompt = favMerged > 0, includeFavorites = favMerged > 0)
         return total
     }
 

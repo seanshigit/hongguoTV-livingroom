@@ -65,6 +65,7 @@ class MainActivity: Activity() {
     private var cachePrefetchScope: RequestScope?=null
     private var prefetchedFor=""
     private var cachePrefetchKey=""
+    @Volatile private var cacheCompleteKey=""
     private var readySince=0L
     private lateinit var artwork: ArtworkLoader
     private data class DeferredUi(val apply: ()->Unit,val discard: ()->Unit={})
@@ -142,11 +143,21 @@ class MainActivity: Activity() {
     private var foreground=false
     private lateinit var connectivity: ConnectivityManager
     private var networkRegistered=false
+    @Volatile private var cachedNetOnline=true
+    @Volatile private var cachedNetMetered=false
+    private fun refreshNetworkSnapshot(caps: NetworkCapabilities?=null) {
+        val resolved=caps ?: runCatching { connectivity.getNetworkCapabilities(connectivity.activeNetwork) }.getOrNull()
+        cachedNetOnline=resolved?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)==true
+        cachedNetMetered=resolved!=null && !resolved.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
     private val networkCallback=object: ConnectivityManager.NetworkCallback() {
-        private fun changed() { main.post { if(connectivity.isActiveNetworkMetered || !networkAvailable()) cancelPrefetch(); if(foreground && screen=="player" && playError && autoRecovery) scheduleRecovery() } }
+        private fun changed(caps: NetworkCapabilities?=null) {
+            refreshNetworkSnapshot(caps)
+            main.post { if(networkMetered() || !networkAvailable()) cancelPrefetch(); if(foreground && screen=="player" && playError && autoRecovery) scheduleRecovery() }
+        }
         override fun onAvailable(network: Network) { changed() }
         override fun onLost(network: Network) { changed() }
-        override fun onCapabilitiesChanged(network: Network,capabilities: NetworkCapabilities) { changed() }
+        override fun onCapabilitiesChanged(network: Network,capabilities: NetworkCapabilities) { changed(capabilities) }
         override fun onBlockedStatusChanged(network: Network,blocked: Boolean) { changed() }
     }
     private val retryRunnable=Runnable {
@@ -216,7 +227,7 @@ class MainActivity: Activity() {
                 if(hud.visibility==View.VISIBLE) updatePlaybackText()
                 maybePrefetch()
                 val now=android.os.SystemClock.elapsedRealtime()
-                if(player?.isPlaying==true && now-lastSaved>5000) { saveProgress(); lastSaved=now }
+                if(player?.isPlaying==true && now-lastSaved>15000) { saveProgress(); lastSaved=now }
             }
             main.postDelayed(this,1000)
         }
@@ -274,6 +285,7 @@ class MainActivity: Activity() {
         updater=AppUpdater(this) { foreground && library.isLoaded && screen=="catalog" && !tvTools.showing }
         connectivity=getSystemService(ConnectivityManager::class.java)
         runCatching { connectivity.registerDefaultNetworkCallback(networkCallback); networkRegistered=true }
+        io.execute { refreshNetworkSnapshot() }
         favoriteMonitor=FavoriteMonitor(library,repository) { refreshFavoriteLabels() }
         danmaku=TvDanmaku(this,repository.http,{ player },{ val d=detail; val ep=d?.episodes?.getOrNull(episodeIndex); if(d!=null && ep!=null) d.series.id to ep else null })
         mediaSession=TvMediaSession(this,{ if(foreground && screen=="player") requestPlayback(true) },{ if(foreground && screen=="player") requestPlayback(false) },{ position -> if(foreground && screen=="player") seekTo(position) },{ direction -> skipEpisode(direction) },{ if(foreground && screen=="player") returnToDetail() })
@@ -1340,29 +1352,34 @@ class MainActivity: Activity() {
         // Closing an idle TLS connection can write close_notify; keep it off the UI thread.
         networkCleanup.execute { http.dispatcher.cancelAll(); http.connectionPool.evictAll(); http.dispatcher.executorService.shutdown() }
     }
-    private fun cancelCachePrefetch() {
+    private fun cancelCachePrefetch(resetCompleted: Boolean=true) {
         cachePrefetchScope?.cancel(); cachePrefetchScope=null
         cachePrefetchJob?.cancel(true); cachePrefetchJob=null
         closeTransport(cachePrefetchHttp); cachePrefetchHttp=null; cachePrefetchKey=""
+        if(resetCompleted) cacheCompleteKey=""
     }
     private fun maybeCacheAhead() {
         val p=player ?: return; val remote=video ?: return
         if(!foreground || screen!="player" || !p.isPlaying || !playbackReady || playError || sleepStopped) return
-        if(playbackCache.maxBytes()<=0L || connectivity.isActiveNetworkMetered || !networkAvailable()) return
+        if(playbackCache.maxBytes()<=0L || networkMetered() || !networkAvailable()) return
         if(cachePrefetchJob?.isDone==false) return
         val data=detail ?: return; if(episodeIndex !in data.episodes.indices || remote.total<=0L) return
         val key=playbackCacheKey(data.episodes[episodeIndex],library.maxQuality)
-        val start=remote.cachedPrefixEnd()
-        if(start==0L && p.currentPosition<2_500L) return
-        if(start>=remote.total) return
-        val end=minOf(remote.total,start+8L*1024*1024)
-        if(end<=start) return
+        if(cacheCompleteKey==key || p.currentPosition<2_500L) return
+        val total=remote.total
         val scope=RequestScope(); val info=remote.info
         val http=okhttp3.OkHttpClient.Builder().connectTimeout(8,java.util.concurrent.TimeUnit.SECONDS).readTimeout(15,java.util.concurrent.TimeUnit.SECONDS).callTimeout(25,java.util.concurrent.TimeUnit.SECONDS).build()
         cachePrefetchScope=scope; cachePrefetchHttp=http; cachePrefetchKey=key
         cachePrefetchJob=cachePrefetchWorker.submit {
             var warm: RemoteVideo?=null
             try {
+                val start=remote.cachedPrefixEnd()
+                if(start>=total) {
+                    cacheCompleteKey=key
+                    return@submit
+                }
+                val end=minOf(total,start+8L*1024*1024)
+                if(end<=start) return@submit
                 warm=RemoteVideo(http,info,playbackCache,key)
                 scope.run {
                     warm!!.prepare()
@@ -1374,6 +1391,7 @@ class MainActivity: Activity() {
                         offset+=length
                     }
                 }
+                if(end>=total) cacheCompleteKey=key
                 android.util.Log.i("HongguoTV","Playback cache prefetched ${start}-${end} for episode=${episodeIndex+1}")
             } catch(error: Exception) {
                 if(!error.message.orEmpty().contains("取消",ignoreCase=true)) android.util.Log.w("HongguoTV","Playback cache prefetch skipped",error)
@@ -1412,7 +1430,7 @@ class MainActivity: Activity() {
         if(preparedNext.isFresh(key) || prefetchJob?.isDone==false) return
         val now=android.os.SystemClock.elapsedRealtime()
         if(readySince==0L || now-readySince<3000 || p.bufferedPosition-p.currentPosition<5000) return
-        if(prefetchAttempts>=3 || (prefetchAttempts>0 && now-prefetchAttemptAt<15_000) || connectivity.isActiveNetworkMetered || !networkAvailable()) return
+        if(prefetchAttempts>=3 || (prefetchAttempts>0 && now-prefetchAttemptAt<15_000) || networkMetered() || !networkAvailable()) return
         cancelPrefetch(); prefetchedFor=key; prefetchAttemptAt=now; prefetchAttempts++
         val ticket=preparedNext.begin(key)
         val playbackTicket=generation
@@ -1440,7 +1458,8 @@ class MainActivity: Activity() {
             } catch(_: Exception) { remote?.close() }
         }
     }
-    private fun networkAvailable(): Boolean = connectivity.getNetworkCapabilities(connectivity.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)==true
+    private fun networkMetered(): Boolean = if(networkRegistered) cachedNetMetered else connectivity.isActiveNetworkMetered
+    private fun networkAvailable(): Boolean = if(networkRegistered) cachedNetOnline else connectivity.getNetworkCapabilities(connectivity.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)==true
     private fun currentPosition(): Long = pendingSeek ?: player?.currentPosition?.takeIf { playbackReady } ?: startPosition
     private fun cancelRecovery() { main.removeCallbacks(retryRunnable); retryPending=false; autoRecovery=false }
     private fun scheduleRecovery() {

@@ -51,6 +51,17 @@ class LibraryIndex(data: BackupData, updates: Map<String, FavoriteUpdate> = empt
     fun save(progress: BackupProgress): Boolean {
         val previous = progressById[progress.series.id]
         if (previous != null && previous.copy(updatedAt = progress.updatedAt) == progress) return false
+        if (historyRows.isNotEmpty() &&
+            historyRows[0].series.id == progress.series.id &&
+            (historyRows.size == 1 || progress.updatedAt >= historyRows[1].updatedAt)
+        ) {
+            val updated = ArrayList<BackupProgress>(historyRows.size)
+            updated.add(progress)
+            for (i in 1 until historyRows.size) updated.add(historyRows[i])
+            historyRows = updated
+            progressById[progress.series.id] = progress
+            return true
+        }
         historyRows = (listOf(progress) + historyRows.filterNot { it.series.id == progress.series.id }).take(historyLimit).sortedByDescending { it.updatedAt }
         progressById.clear()
         historyRows.forEach { progressById[it.series.id] = it }

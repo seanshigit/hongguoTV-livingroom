@@ -10,12 +10,21 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import org.bouncycastle.crypto.digests.SM3Digest
 
+private val HEX_DIGITS = charArrayOf('0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f')
 internal fun Byte.u() = toInt() and 255
 internal fun hex(value: String): ByteArray {
     require(value.length % 2 == 0)
     return ByteArray(value.length / 2) { value.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
 }
-internal fun ByteArray.hex() = joinToString("") { "%02x".format(it.u()) }
+internal fun ByteArray.hex(): String {
+    val out = CharArray(size * 2)
+    for (i in indices) {
+        val v = this[i].toInt() and 0xFF
+        out[i * 2] = HEX_DIGITS[v ushr 4]
+        out[i * 2 + 1] = HEX_DIGITS[v and 0x0F]
+    }
+    return String(out)
+}
 internal fun decode64(s: String): ByteArray = Base64.getDecoder().decode(s.replace('-', '+').replace('_', '/'))
 internal fun ByteArray.base64(): String = Base64.getEncoder().encodeToString(this)
 internal fun le32(n: Int) = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(n).array()
