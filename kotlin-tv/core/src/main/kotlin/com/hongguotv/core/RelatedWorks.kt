@@ -25,8 +25,11 @@ data class RelatedWork(
 }
 
 /**
- * A multi-season collection grouping all seasons of the same series (e.g. 第1季…第10季)
- * ordered chronologically so viewers never need to search each season individually.
+ * A multi-season collection grouping all seasons of the exact same production (e.g. 第1季…第10季)
+ * ordered chronologically, strictly excluding other adaptations/versions of the same IP (`同IP`).
+ *
+ * [stem] is a canonical production-scoped identifier (`series:<firstSeasonSeriesId>`) so two
+ * different adaptations sharing the same title stem never overwrite each other in local storage.
  */
 data class SeasonCollection(
     val stem: String,
@@ -34,34 +37,63 @@ data class SeasonCollection(
     val seasons: List<RelatedWork>,
 ) {
     val playableCount: Int get() = seasons.count { !it.upcoming }
+    val totalPlayableEpisodes: Int get() = seasons.filterNot { it.upcoming }.sumOf { it.episodeCount.coerceAtLeast(0) }
     val latestPlayable: RelatedWork? get() = seasons.lastOrNull { !it.upcoming }
+
+    fun containsSeries(seriesId: String): Boolean = seasons.any { it.series.id == seriesId }
+
+    /**
+     * Returns the strictly consecutive playable next season in this exact production, or null if
+     * [seriesId] is the final released season or the next season is still upcoming (`待上线`).
+     * Never skips over an unreleased season and never crosses into another `同IP` adaptation.
+     */
+    fun nextPlayableAfter(seriesId: String): RelatedWork? {
+        val idx = seasons.indexOfFirst { it.series.id == seriesId }
+        if (idx < 0) return null
+        val currentEntry = seasons[idx]
+        val immediateNext = seasons.getOrNull(idx + 1) ?: return null
+        if (immediateNext.upcoming || immediateNext.rawTag == "同IP" || immediateNext.series.id == seriesId) {
+            return null
+        }
+        if (currentEntry.seasonIndex > 0 &&
+            immediateNext.seasonIndex > 0 &&
+            immediateNext.seasonIndex != currentEntry.seasonIndex + 1
+        ) {
+            return null
+        }
+        return immediateNext
+    }
 }
 
 /**
- * Computes monotonic multi-season episode totals so opening a single season's Detail page
- * or hitting a transient `related()` failure never collapses a collection's tracked total
- * down to Season 1's episode count.
+ * Computes multi-season episode totals for [seriesId].
+ * - Ignores any [collection] that does not actually contain [seriesId].
+ * - Preserves [existingTrackedTotal] across transient network failures, while allowing
+ *   [authoritativeStandalone] (`true` when Hongguo's `系列剧` table confirms single-season)
+ *   to self-heal any legacy stem-collided episode totals back to [singleSeasonCount].
  */
 fun trackedCollectionEpisodes(
     seriesId: String,
     singleSeasonCount: Int,
     collection: SeasonCollection?,
     existingTrackedTotal: Int = 0,
+    authoritativeStandalone: Boolean = false,
 ): Int {
     val safeSingle = singleSeasonCount.coerceAtLeast(1)
-    if (collection != null) {
+    if (collection != null && collection.containsSeries(seriesId)) {
         val sum = collection.seasons.filterNot { it.upcoming }.sumOf { season ->
             if (season.series.id == seriesId) safeSingle
             else season.episodeCount.coerceAtLeast(0)
         }
         return maxOf(safeSingle, sum)
     }
-    return maxOf(safeSingle, existingTrackedTotal)
+    return if (authoritativeStandalone) safeSingle else maxOf(safeSingle, existingTrackedTotal)
 }
 
 /**
- * Reading plan's related-work cell, verified with public season metadata. Only short-drama / comic
- * video types are actionable; novels/audio are intentionally excluded.
+ * Hongguo multi-season & related-work resolver.
+ * Primary source is `single_col_same_ip_series` (`系列剧`, exact production season table);
+ * fallback `detail_page_more_related` (`相关作品`) strictly whitelists season tags and rejects `同IP`.
  */
 object RelatedWorks {
     private val seasonSuffix = Regex("(?:[（(]?第?([0-9零〇一二两三四五六七八九十百]+)[季部][）)]?|[（(](?<!\\d)([0-9]{1,2})[）)]|(?<!\\d)([0-9]{1,2}))$")
@@ -100,7 +132,6 @@ object RelatedWorks {
         val bareNumber = match.groupValues[2].ifEmpty { match.groupValues[3] }
         val rawNum = explicitSeason.ifEmpty { bareNumber }
         val prefix = trimmed.substring(0, match.range.first)
-        // Guard against stripping a bare number from very short titles like "749" or years/large numbers.
         val parsed = seasonNumber(rawNum)
         if (explicitSeason.isEmpty()) {
             if (prefix.trim().length < 2) return null
@@ -120,10 +151,18 @@ object RelatedWorks {
     fun displayStem(title: String): String =
         (marker(title)?.first ?: title.trim()).trimEnd(' ', '：', ':', '-', '—', '·', '（', '(').ifBlank { title.trim() }
 
-    private fun inferredSeasonNumber(series: Series, explicitIndex: Int = 0, rawTag: String = ""): Int {
+    private fun explicitSeasonNumber(series: Series, explicitIndex: Int = 0, rawTag: String = ""): Int? {
         seasonTag.find(rawTag.trim())?.let { seasonNumber(it.groupValues[1]) }?.let { return it }
         if (explicitIndex > 0) return explicitIndex
-        return marker(series.title)?.second ?: 1
+        return marker(series.title)?.second
+    }
+
+    private fun inferredSeasonNumber(series: Series, explicitIndex: Int = 0, rawTag: String = ""): Int =
+        explicitSeasonNumber(series, explicitIndex, rawTag) ?: 1
+
+    private fun canonicalCollectionKey(seasons: List<RelatedWork>, fallbackId: String): String {
+        val anchorId = seasons.firstOrNull()?.series?.id?.takeIf { it.isNotBlank() } ?: fallbackId
+        return "series:$anchorId"
     }
 
     fun ordered(current: Series, rows: List<RelatedWork>): List<RelatedWork> = rows.sortedWith(
@@ -133,36 +172,110 @@ object RelatedWorks {
     )
 
     /**
-     * Groups [current] together with all related seasons belonging to the same series (by matching
-     * title stem OR official season tag/index), sorted from Season 1 to Season N.
-     * Returns null when there are no other seasons to form a multi-season collection.
+     * Builds an authoritative [SeasonCollection] from Hongguo's `single_col_same_ip_series` (`系列剧`)
+     * rows (which include [current] itself alongside all official seasons of the same production).
+     */
+    fun fromOfficialSeasons(
+        current: Series,
+        officialRows: List<RelatedWork>,
+        currentEpisodeCount: Int = 0,
+    ): SeasonCollection? {
+        val clean = officialRows
+            .filter { it.rawTag != "同IP" && it.series.id.isNotBlank() }
+            .distinctBy { it.series.id }
+        if (clean.size < 2 || clean.none { it.series.id == current.id }) return null
+
+        val normalized = clean.map { row ->
+            val resolvedIdx = explicitSeasonNumber(row.series, row.seasonIndex, row.rawTag)
+                ?: inferredSeasonNumber(row.series, row.seasonIndex, row.rawTag)
+            val resolvedLabel = row.season.ifBlank { "第${resolvedIdx}季" }
+            if (row.series.id == current.id) {
+                val mergedSeries = if (current.title.isNotBlank() && row.series.title.isBlank()) current else row.series
+                row.copy(
+                    series = mergedSeries,
+                    season = resolvedLabel,
+                    seasonIndex = resolvedIdx,
+                    episodeCount = if (currentEpisodeCount > 0) currentEpisodeCount else row.episodeCount,
+                )
+            } else {
+                row.copy(season = resolvedLabel, seasonIndex = resolvedIdx)
+            }
+        }.sortedWith(
+            compareBy<RelatedWork> { it.seasonIndex.takeIf { n -> n > 0 } ?: Int.MAX_VALUE }
+                .thenBy { if (it.upcoming) 1 else 0 }
+                .thenBy { it.series.id }
+        )
+        if (normalized.size < 2) return null
+        val displayTitle = displayStem(normalized.first().series.title).ifBlank { displayStem(current.title) }
+        return SeasonCollection(
+            stem = canonicalCollectionKey(normalized, current.id),
+            title = displayTitle,
+            seasons = normalized,
+        )
+    }
+
+    /**
+     * Groups [current] together with all related seasons belonging to the exact same production,
+     * sorted from Season 1 to Season N. Returns null for standalone dramas or conflicting remakes.
      */
     fun seasonCollection(current: Series, rows: List<RelatedWork>, currentEpisodeCount: Int = 0): SeasonCollection? {
+        if (rows.any { it.series.id == current.id }) {
+            return fromOfficialSeasons(current, rows, currentEpisodeCount)
+        }
         val currentStem = stem(current.title)
-        val sameSeries = rows.filter { row ->
-            row.series.id != current.id &&
-                row.rawTag != "同IP" &&
-                (taggedSeason(row) != null ||
-                    (row.rawTag.isBlank() && currentStem.isNotBlank() && stem(row.series.title) == currentStem))
+        val candidates = rows.filter { row ->
+            if (row.series.id == current.id || row.rawTag == "同IP") return@filter false
+            val officialTagNum = taggedSeason(row)
+            if (officialTagNum != null) return@filter true
+            // When rawTag is empty, NEVER merge unnumbered same-name remakes; require identical stem AND an explicit season number.
+            row.rawTag.isBlank() &&
+                currentStem.isNotBlank() &&
+                stem(row.series.title) == currentStem &&
+                explicitSeasonNumber(row.series, row.seasonIndex, row.rawTag) != null
+        }
+        if (candidates.isEmpty()) return null
+
+        // Deduplicate by season number: if multiple entries claim the same season number, keep only a unique stem match.
+        val sameSeries = ArrayList<RelatedWork>(candidates.size)
+        val groupedByNum = candidates.groupBy { inferredSeasonNumber(it.series, it.seasonIndex, it.rawTag) }
+        for ((_, group) in groupedByNum) {
+            val chosen = if (group.size == 1) {
+                group.first()
+            } else {
+                group.filter { currentStem.isNotBlank() && stem(it.series.title) == currentStem }.singleOrNull()
+            }
+            if (chosen != null) sameSeries += chosen
         }
         if (sameSeries.isEmpty()) return null
+
         val taken = sameSeries.map { inferredSeasonNumber(it.series, it.seasonIndex, it.rawTag) }.toSet()
         val fromTag = seasonTag.find(current.tags.trim())?.let { seasonNumber(it.groupValues[1]) }
         val fromTitle = marker(current.title)?.second
         val direct = fromTag ?: fromTitle
+        // If current explicitly states a season number (e.g. 第一季) that is already occupied by another series_id,
+        // current is a different adaptation/version rather than a missing season of that collection.
+        if (direct != null && direct in taken) return null
+
         val currentNum = when {
-            direct != null && direct !in taken -> direct
+            direct != null -> direct
             taken.isNotEmpty() -> {
                 val maxTaken = taken.max()
                 val gaps = (1..maxTaken).filter { it !in taken }
                 when {
                     gaps.size == 1 -> gaps.first()
-                    direct != null -> direct
                     1 !in taken -> 1
-                    else -> maxTaken + 1
+                    // Only append at maxTaken + 1 when existing seasons already form a real multi-season sequence (>= 2)
+                    // or explicitly tagged >= Season 2; never fabricate Season 2 from a single Season 1 remake.
+                    sameSeries.any { taggedSeason(it) != null } && (maxTaken >= 2 || sameSeries.size >= 2) -> maxTaken + 1
+                    else -> return null
                 }
             }
-            else -> direct ?: 1
+            else -> return null
+        }
+
+        val normalizedPeers = sameSeries.map { row ->
+            val idx = inferredSeasonNumber(row.series, row.seasonIndex, row.rawTag)
+            row.copy(season = row.season.ifBlank { "第${idx}季" }, seasonIndex = idx)
         }
         val currentWork = RelatedWork(
             series = current,
@@ -172,63 +285,73 @@ object RelatedWorks {
             rawTag = "",
             episodeCount = currentEpisodeCount,
         )
-        val all = (listOf(currentWork) + sameSeries)
+        val all = (listOf(currentWork) + normalizedPeers)
             .distinctBy { it.series.id }
             .sortedWith(
-                compareBy<RelatedWork> { inferredSeasonNumber(it.series, it.seasonIndex, it.rawTag) }
+                compareBy<RelatedWork> { it.seasonIndex.takeIf { n -> n > 0 } ?: inferredSeasonNumber(it.series, it.seasonIndex, it.rawTag) }
                     .thenBy { if (it.upcoming) 1 else 0 }
                     .thenBy { it.series.id }
             )
         if (all.size < 2) return null
+        val displayTitle = displayStem(all.first().series.title).ifBlank { displayStem(current.title) }
         return SeasonCollection(
-            stem = currentStem.ifBlank { current.id },
-            title = displayStem(current.title),
+            stem = canonicalCollectionKey(all, current.id),
+            title = displayTitle,
             seasons = all,
         )
     }
 
-    /** Conservative: identical title stem, consecutive season, unique playable candidate. */
-    fun nextSeason(current: Series, rows: List<RelatedWork>): RelatedWork? {
-        val title = current.title.trim()
-        val own = marker(title)
-        val number = if (own == null) 1 else own.second ?: return null
-        val currentStem = stem(title)
-        if (currentStem.isBlank()) return null
-        return rows.filter { row ->
-            val candidateTitle = row.series.title.trim()
-            val fromTitle = marker(candidateTitle)?.second
-            val index = row.seasonIndex.takeIf { it > 0 } ?: taggedSeason(row) ?: fromTitle
-            !row.upcoming && row.series.id != current.id && index == number + 1 &&
-                (fromTitle == null || fromTitle == index) &&
-                stem(candidateTitle) == currentStem
-        }.singleOrNull()
-            ?: rows.filter { row ->
-                !row.upcoming && row.series.id != current.id &&
-                    (row.seasonIndex == number + 1 || taggedSeason(row) == number + 1)
-            }.singleOrNull()
-    }
+    /**
+     * Strictly resolves the consecutive playable next season within the verified [seasonCollection].
+     * Never crosses into `同IP` remakes, never misidentifies unnumbered late seasons as Season 1,
+     * and never skips over an `upcoming` (`待上线`) season.
+     */
+    fun nextSeason(current: Series, rows: List<RelatedWork>): RelatedWork? =
+        seasonCollection(current, rows)?.nextPlayableAfter(current.id)
 
-    fun parse(raw: String, currentId: String): List<RelatedWork> {
+    /** Parses Hongguo's authoritative `single_col_same_ip_series` (`系列剧`) response, retaining all seasons including current. */
+    fun parseSeriesSeasons(raw: String): List<RelatedWork> =
+        parseInternal(
+            raw = raw,
+            excludeSeriesId = null,
+            acceptBlock = { it.optInt("show_type") == 547 || it.str("cell_name") == "系列剧" },
+            errorLabel = "系列剧",
+        ).filter { it.rawTag != "同IP" }
+
+    fun parse(raw: String, currentId: String): List<RelatedWork> =
+        parseInternal(
+            raw = raw,
+            excludeSeriesId = currentId,
+            acceptBlock = { it.optInt("show_type") == 547 || it.str("cell_name") == "相关作品" },
+            errorLabel = "相关作品",
+        )
+
+    private fun parseInternal(
+        raw: String,
+        excludeSeriesId: String?,
+        acceptBlock: (JSONObject) -> Boolean,
+        errorLabel: String,
+    ): List<RelatedWork> {
         val root = JSONObject(raw)
-        if (root.optInt("code", -1) != 0) throw IOException("相关作品接口暂不可用")
-        val cells = root.optJSONArray("data") ?: throw IOException("相关作品数据格式已变化")
+        if (root.optInt("code", -1) != 0) throw IOException("${errorLabel}接口暂不可用")
+        val cells = root.optJSONArray("data") ?: throw IOException("${errorLabel}数据格式已变化")
         return cells
             .objects()
-            .filter { it.optInt("show_type") == 547 || it.str("cell_name") == "相关作品" }
+            .filter(acceptBlock)
             .flatMap { cell -> cell.optJSONArray("video_data")?.objects().orEmpty() }
             .mapNotNull { row ->
-                val id = row.str("series_id")
+                val id = row.str("series_id_str").ifBlank { row.str("series_id") }
                 val title = row.str("title")
                 val type = row.optInt("content_type")
                 if (
-                    id == currentId ||
+                    (excludeSeriesId != null && id == excludeSeriesId) ||
                         !id.matches(Regex("[0-9]{1,30}")) ||
                         title.isBlank() ||
                         type !in listOf(1004, 1007)
                 )
                     return@mapNotNull null
                 val upcoming = type == 1007
-                val episodeCnt = row.optInt("episode_cnt").coerceAtLeast(0)
+                val episodeCnt = row.optInt("episode_cnt", row.optInt("episode_total_cnt", 0)).coerceAtLeast(0)
                 if (!upcoming && (row.optBoolean("disable_play") || episodeCnt <= 0))
                     return@mapNotNull null
                 val rawTag = row.optJSONObject("tag_info")?.str("text").orEmpty().trim()
@@ -285,6 +408,7 @@ object RelatedWorks {
             val id = s.str("id")
             val title = s.str("title")
             if (id.isBlank() || title.isBlank()) return@mapNotNull null
+            if (row.str("rawTag") == "同IP") return@mapNotNull null
             RelatedWork(
                 series = Series.fromJson(s),
                 season = row.str("season"),
@@ -293,8 +417,11 @@ object RelatedWorks {
                 rawTag = row.str("rawTag"),
                 episodeCount = row.optInt("episodeCount", 0),
             )
-        }
+        }.distinctBy { it.series.id }
         if (seasons.size < 2) null
-        else SeasonCollection(o.str("stem"), o.str("title"), seasons)
+        else {
+            val canonicalKey = canonicalCollectionKey(seasons, seasons.first().series.id)
+            SeasonCollection(canonicalKey, o.str("title"), seasons)
+        }
     }.getOrNull()
 }

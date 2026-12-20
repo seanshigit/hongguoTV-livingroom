@@ -56,23 +56,28 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
                 val result = runCatching {
                     owned.run {
                         val currentCount = repository.detail(item, force = true).episodes.size
-                        val related = runCatching { repository.related(item.id, force = true) }.getOrDefault(emptyList())
-                        val freshCollection = com.hongguotv.core.RelatedWorks.seasonCollection(item, related, currentCount)
-                        Pair(currentCount, freshCollection)
+                        val resolved = runCatching { repository.resolveSeasonCollection(item, currentCount, force = true) }.getOrNull()
+                        Pair(currentCount, resolved)
                     }
                 }
                 main.post {
                     if (ticket != epoch) return@post
                     job = null
-                    result.onSuccess { (currentCount, freshCollection) ->
+                    result.onSuccess { (currentCount, resolved) ->
+                        val freshCollection = resolved?.collection
+                        val authoritativeStandalone = resolved?.authoritative == true && freshCollection == null
                         val previousCollection = library.seasonCollection(item.id)
-                        val effectiveCollection = freshCollection ?: previousCollection
+                        if (authoritativeStandalone) {
+                            library.removeSeasonCollectionFor(item.id)
+                        }
+                        val effectiveCollection = if (authoritativeStandalone) null else (freshCollection ?: previousCollection)
                         val existingTotal = library.favoriteUpdate(item.id)?.total ?: 0
                         val totalTracked = com.hongguotv.core.trackedCollectionEpisodes(
                             seriesId = item.id,
                             singleSeasonCount = currentCount,
                             collection = effectiveCollection,
                             existingTrackedTotal = existingTotal,
+                            authoritativeStandalone = authoritativeStandalone,
                         )
                         // First-time discovery of an existing multi-season collection upgrades a cold
                         // single-season favorite baseline without firing a bogus "新增 N 集" badge.
@@ -82,7 +87,7 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
                                 previousCollection == null &&
                                 existingTotal in 1 until totalTracked
                         freshCollection?.let { library.saveSeasonCollection(it) }
-                        library.observeFavorite(item.id, totalTracked, started, acknowledge = upgradingSingleBaseline)
+                        library.observeFavorite(item.id, totalTracked, started, acknowledge = upgradingSingleBaseline || authoritativeStandalone)
                         lastChangedId = item.id
                         consecutiveFailures = 0
                     }.onFailure { failures++; consecutiveFailures++ }

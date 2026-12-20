@@ -35,7 +35,8 @@ class Library(context: Context) {
     private val loader = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-library-load") }
     private val prefs by lazy { app.getSharedPreferences("native-library-v1", Context.MODE_PRIVATE) }
     private val homePrefs by lazy { app.getSharedPreferences("native-home-cache-v1", Context.MODE_PRIVATE) }
-    private val collectionPrefs by lazy { app.getSharedPreferences("native-season-collections-v1", Context.MODE_PRIVATE) }
+    private val legacyCollectionPrefs by lazy { app.getSharedPreferences("native-season-collections-v1", Context.MODE_PRIVATE) }
+    private val collectionPrefs by lazy { app.getSharedPreferences("native-season-collections-v2", Context.MODE_PRIVATE) }
     private val collectionCache = mutableMapOf<String, SeasonCollection>()
     private val seriesToCollectionStem = mutableMapOf<String, String>()
     private val writes = LatestWriteQueue<String, () -> Any?>("hongguotv-library-write", write = { batch -> commit(prefs, batch) },
@@ -90,6 +91,10 @@ class Library(context: Context) {
                 // Only remove legacy cache after the separate cache has been committed.
                 if (oldKeys.isNotEmpty() && migration.commit()) {
                     prefs.edit().also { edit -> oldKeys.forEach(edit::remove) }.commit()
+                }
+                // Purge v1 title-stem-keyed collection cache which could collide across different 同IP versions.
+                if (legacyCollectionPrefs.all.isNotEmpty()) {
+                    legacyCollectionPrefs.edit().clear().commit()
                 }
                 val collections = mutableMapOf<String, SeasonCollection>()
                 collectionPrefs.all.values.forEach { raw ->
@@ -172,20 +177,39 @@ class Library(context: Context) {
     fun updatedFavorites() = if (accountFavorites != null) accountFavoriteUpdates.values.count { it.added > 0 } else state().updatedFavorites()
     fun seasonCollection(seriesId: String): SeasonCollection? {
         val stem = seriesToCollectionStem[seriesId] ?: return null
-        return collectionCache[stem]
+        return collectionCache[stem]?.takeIf { it.containsSeries(seriesId) }
     }
     fun saveSeasonCollection(collection: SeasonCollection) {
+        collectionCache[collection.stem]?.seasons?.forEach { oldMember ->
+            if (seriesToCollectionStem[oldMember.series.id] == collection.stem) {
+                seriesToCollectionStem.remove(oldMember.series.id)
+            }
+        }
         collectionCache[collection.stem] = collection
         collection.seasons.forEach { w -> seriesToCollectionStem[w.series.id] = collection.stem }
         val encoded = RelatedWorks.encodeCollection(collection)
         collectionPrefs.edit().putString("col:${collection.stem}", encoded).apply()
+    }
+    fun removeSeasonCollectionFor(seriesId: String) {
+        val stem = seriesToCollectionStem.remove(seriesId) ?: return
+        val existing = collectionCache[stem] ?: return
+        if (existing.seasons.count { it.series.id != seriesId } < 2) {
+            collectionCache.remove(stem)
+            existing.seasons.forEach { w ->
+                if (seriesToCollectionStem[w.series.id] == stem) seriesToCollectionStem.remove(w.series.id)
+            }
+            collectionPrefs.edit().remove("col:$stem").apply()
+        }
     }
     fun favoriteLabel(id: String): String {
         val col = seasonCollection(id)
         val prefix = if (col != null && col.seasons.size >= 2) "合集 ${col.playableCount} 季 · " else ""
         return favoriteUpdate(id)?.let {
             if (it.added > 0) "${prefix}新增 ${it.added} 集 · 更新至 ${it.total} 集" else "${prefix}更新至 ${it.total} 集"
-        } ?: if (prefix.isNotEmpty()) "${prefix}自动追更中" else "尚未检查更新"
+        } ?: if (prefix.isNotEmpty()) {
+            val totalEps = col?.totalPlayableEpisodes ?: 0
+            if (totalEps > 0) "${prefix}共 $totalEps 集" else "${prefix}自动追更中"
+        } else "尚未检查更新"
     }
     fun toggle(series: Series): Boolean {
         val remote = accountFavorites

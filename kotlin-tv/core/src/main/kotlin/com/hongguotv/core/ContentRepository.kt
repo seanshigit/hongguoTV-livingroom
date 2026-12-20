@@ -73,6 +73,7 @@ class ContentRepository(
     private val titleCatalogs=mutableMapOf<ContentType,TitleCatalog>()
     private val categorySlugs=mutableMapOf<ContentType,List<String>>()
     private val relatedCache=linkedMapOf<String,List<RelatedWork>>()
+    private val seriesSeasonsCache=linkedMapOf<String,List<RelatedWork>>()
     private val supplementHttp by lazy { http.newBuilder().connectTimeout(3,TimeUnit.SECONDS).readTimeout(3,TimeUnit.SECONDS).callTimeout(4,TimeUnit.SECONDS).build() }
     private val playbackModelHttp by lazy {
         http.newBuilder().connectTimeout(5,TimeUnit.SECONDS).readTimeout(8,TimeUnit.SECONDS)
@@ -449,6 +450,91 @@ class ContentRepository(
         Regex("""全\s*(\d+)\s*集""").find(badge)?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
     fun detail(series: Series, force: Boolean = false): Detail = detail(series.id, series, force)
+
+    /**
+     * Queries Hongguo's authoritative `single_col_same_ip_series` (`系列剧`) table for [id].
+     * Returns ONLY the official seasons belonging to the exact same production (including [id] itself
+     * with its exact `season_index`), or an empty list when [id] is a standalone single-season work.
+     */
+    fun seriesSeasons(id: String, force: Boolean = false): List<RelatedWork> {
+        require(id.matches(Regex("[0-9]{1,30}")))
+        if (!force) synchronized(seriesSeasonsCache) { seriesSeasonsCache[id]?.let { return it } }
+        var failure: Exception? = null
+        val values = VendorConstants.device.toMutableMap().apply {
+            for (key in listOf("version_code", "manifest_version_code", "update_version_code", "pv_player")) {
+                put(key, "73532")
+            }
+            put("version_name", "7.3.5.32")
+            putAll(
+                mapOf(
+                    "scene" to "10",
+                    "from" to "single_col_same_ip_series",
+                    "offset" to "0",
+                    "limit" to "0",
+                    "total_chapter_num" to "0",
+                    "current_chapter_num" to "0",
+                    "post_id" to "0",
+                    "is_horizontal_screen" to "false",
+                    "bookstore_tab" to "0",
+                    "bookstore_tab_type" to "0",
+                    "book_id" to id,
+                    "filter_ids" to id,
+                )
+            )
+        }
+        for (host in listOf(
+            "api5-normal-sinfonlinec.fqnovel.com",
+            "api5-normal-hl.fqnovel.com",
+            "api5-normal-lf.fqnovel.com",
+        )) {
+            RequestScope.ensureActive()
+            try {
+                val request = signer.sign("https://$host/reading/bookapi/plan/v:version/", values)
+                val raw = text(request.url, request)
+                if (raw.isBlank()) {
+                    failure = IOException("系列剧接口暂无响应")
+                    continue
+                }
+                val rows = RelatedWorks.parseSeriesSeasons(raw)
+                synchronized(seriesSeasonsCache) {
+                    if (seriesSeasonsCache.size >= 32) seriesSeasonsCache.remove(seriesSeasonsCache.keys.first())
+                    seriesSeasonsCache[id] = rows
+                }
+                return rows
+            } catch (problem: Exception) {
+                RequestScope.ensureActive()
+                failure = problem
+            }
+        }
+        throw failure ?: IOException("系列剧暂不可用")
+    }
+
+    data class ResolvedCollection(
+        val collection: SeasonCollection?,
+        val authoritative: Boolean,
+    )
+
+    /**
+     * Resolves the official [SeasonCollection] for [series] using `系列剧` first so same-IP remakes
+     * sharing the same title stem never contaminate the collection or auto-next playback.
+     * Falls back to hardened `related()` only if `seriesSeasons()` fails with an I/O error.
+     */
+    fun resolveSeasonCollection(series: Series, currentEpisodeCount: Int = 0, force: Boolean = false): ResolvedCollection {
+        return try {
+            val official = seriesSeasons(series.id, force = force)
+            ResolvedCollection(
+                collection = RelatedWorks.fromOfficialSeasons(series, official, currentEpisodeCount),
+                authoritative = true,
+            )
+        } catch (primaryFailure: Exception) {
+            RequestScope.ensureActive()
+            val fallbackRows = related(series.id, force = force)
+            ResolvedCollection(
+                collection = RelatedWorks.seasonCollection(series, fallbackRows, currentEpisodeCount),
+                authoritative = false,
+            )
+        }
+    }
 
     fun related(id: String, force: Boolean = false): List<RelatedWork> {
         require(id.matches(Regex("[0-9]{1,30}")))

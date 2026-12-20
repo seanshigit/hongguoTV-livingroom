@@ -101,4 +101,112 @@ class RelatedWorksTest {
         assertEquals(listOf("1", "2", "3", "4"), col.seasons.map { it.series.id })
         assertEquals(listOf("第1季", "第2季", "第3季", "第4季"), col.seasons.map { it.season })
     }
+
+    @Test fun finishingSeason12NeverJumpsToSeason13OfAnotherSameIpVersion() {
+        val current = Series("812", "凡人仙葫之问道第十二季")
+        val rows = (1..11).map { n ->
+            RelatedWork(
+                series = Series("80$n", "凡人仙葫之问道第${n}季"),
+                season = "第${n}季",
+                upcoming = false,
+                seasonIndex = n,
+                rawTag = "第${n}季",
+                episodeCount = 60,
+            )
+        } + listOf(
+            // Another studio's 同IP adaptation has a unique playable seasonIndex = 13!
+            RelatedWork(
+                series = Series("913", "凡人仙葫第十三季"),
+                season = "同IP",
+                upcoming = false,
+                seasonIndex = 13,
+                rawTag = "同IP",
+                episodeCount = 107,
+            ),
+            RelatedWork(
+                series = Series("902", "凡人仙葫之问道第二季"),
+                season = "同IP",
+                upcoming = false,
+                seasonIndex = 13,
+                rawTag = "同IP",
+                episodeCount = 80,
+            ),
+        )
+        val col = RelatedWorks.seasonCollection(current, rows, 12)!!
+        assertEquals(12, col.seasons.size)
+        assertFalse(col.containsSeries("913"))
+        assertNull(col.nextPlayableAfter(current.id))
+        assertNull(RelatedWorks.nextSeason(current, rows))
+    }
+
+    @Test fun twoSameStemAdaptationsHaveDisjointCanonicalKeysAndNeverCrossContaminateCounts() {
+        val a1 = Series("A1", "逆天萌兽:绝世妖女倾天下")
+        val a2 = Series("A2", "逆天萌兽:绝世妖女倾天下第二季")
+        val b1 = Series("B1", "逆天萌兽：绝世妖女倾天下！第一季")
+        val b2 = Series("B2", "逆天萌兽：绝世妖女倾天下！第二季")
+        assertEquals(RelatedWorks.stem(a1.title), RelatedWorks.stem(b1.title))
+
+        val colA = RelatedWorks.seasonCollection(
+            a1,
+            listOf(RelatedWork(a2, "第2季", upcoming = false, seasonIndex = 2, rawTag = "第2季", episodeCount = 150)),
+            currentEpisodeCount = 187,
+        )!!
+        val colB = RelatedWorks.seasonCollection(
+            b1,
+            listOf(RelatedWork(b2, "第2季", upcoming = false, seasonIndex = 2, rawTag = "第2季", episodeCount = 80)),
+            currentEpisodeCount = 12,
+        )!!
+
+        assertNotEquals(colA.stem, colB.stem)
+        assertEquals("series:A1", colA.stem)
+        assertEquals("series:B1", colB.stem)
+        assertEquals(337, colA.totalPlayableEpisodes)
+        assertEquals(92, colB.totalPlayableEpisodes)
+        // Passing alien colA for series B1 must be ignored rather than summing colA's 337 episodes.
+        assertEquals(12, trackedCollectionEpisodes("B1", singleSeasonCount = 12, collection = colA))
+        // Authoritative standalone confirmation self-heals previously polluted existingTrackedTotal.
+        assertEquals(12, trackedCollectionEpisodes("S1", singleSeasonCount = 12, collection = null, existingTrackedTotal = 1800, authoritativeStandalone = true))
+    }
+
+    @Test fun standalone12EpisodeDramaNeverMergesWithUnnumberedSameNameOrConflictingSeason1Remake() {
+        val current = Series("500", "斩神")
+        val unnumberedRemake = RelatedWork(Series("501", "斩神"), "", upcoming = false, seasonIndex = 0, rawTag = "", episodeCount = 60)
+        val sameIpS2 = RelatedWork(Series("502", "斩神第二季"), "同IP", upcoming = false, seasonIndex = 2, rawTag = "同IP", episodeCount = 60)
+        assertNull(RelatedWorks.seasonCollection(current, listOf(unnumberedRemake, sameIpS2), 12))
+        assertNull(RelatedWorks.nextSeason(current, listOf(unnumberedRemake, sameIpS2)))
+
+        // Current explicitly says 第一季 while related rows already have another 第一季 -> conflicting version, must not fabricate Season 2!
+        val curS1 = Series("600", "贴地武夫，谁教他练剑起飞的！第一季")
+        val otherS1 = RelatedWork(Series("601", "贴地武夫谁教他练剑起飞的第一季"), "", upcoming = false, seasonIndex = 1, rawTag = "", episodeCount = 670)
+        assertNull(RelatedWorks.seasonCollection(curS1, listOf(otherS1), 12))
+    }
+
+    @Test fun officialSeriesSeasonsResolvesUnnumberedLateSeasonAndStopsAtUpcomingGap() {
+        val raw = """
+        {
+          "code": 0,
+          "data": [{
+            "show_type": 547,
+            "cell_name": "系列剧",
+            "video_data": [
+              {"series_id":"701","title":"聚宝仙盆之杂灵根才是真BOSS","content_type":1004,"episode_cnt":99,"season_index":1,"tag_info":{"text":""}},
+              {"series_id":"718","title":"聚宝仙盆之杂灵根才是真BOSS第十八季","content_type":1004,"episode_cnt":200,"season_index":18,"tag_info":{"text":""}},
+              {"series_id":"719","title":"聚宝仙盆之杂灵根才是真BOSS第十九季","content_type":1007,"episode_cnt":0,"season_index":19,"tag_info":{"text":""}},
+              {"series_id":"720","title":"聚宝仙盆之杂灵根才是真BOSS逆命归来","content_type":1004,"episode_cnt":99,"season_index":20,"tag_info":{"text":""}}
+            ]
+          }]
+        }
+        """.trimIndent()
+        val official = RelatedWorks.parseSeriesSeasons(raw)
+        val s20 = Series("720", "聚宝仙盆之杂灵根才是真BOSS逆命归来")
+        val col = RelatedWorks.fromOfficialSeasons(s20, official, currentEpisodeCount = 99)!!
+        assertEquals("series:701", col.stem)
+        assertEquals("聚宝仙盆之杂灵根才是真BOSS", col.title)
+        assertEquals(398, col.totalPlayableEpisodes)
+        // Finishing Season 20 must NOT misidentify as Season 1 and jump to Season 2!
+        assertNull(col.nextPlayableAfter("720"))
+        assertNull(RelatedWorks.nextSeason(s20, official))
+        // Finishing Season 18 must NOT skip unreleased Season 19 (upcoming=true) to jump to Season 20!
+        assertNull(col.nextPlayableAfter("718"))
+    }
 }

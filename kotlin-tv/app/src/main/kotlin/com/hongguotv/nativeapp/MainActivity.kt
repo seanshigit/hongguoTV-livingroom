@@ -114,7 +114,6 @@ class MainActivity: Activity() {
     private var sleepStopped=false
     private var playerView: PlayerView?=null
     private lateinit var danmaku: TvDanmaku
-    private var currentRelated: List<RelatedWork> = emptyList()
     private var currentCollection: SeasonCollection? = null
     private var seasonStripContainer: LinearLayout? = null
     private var relatedTask: java.util.concurrent.Future<*>? = null
@@ -989,13 +988,32 @@ class MainActivity: Activity() {
             }
         }
     }
-    private fun trackedEpisodesFor(seriesId: String, singleSeasonCount: Int, explicitCollection: SeasonCollection?=null): Int {
-        val col=explicitCollection
-            ?: currentCollection?.takeIf { c -> c.seasons.any { it.series.id==seriesId } }
-            ?: library.seasonCollection(seriesId)
-        return trackedCollectionEpisodes(seriesId,singleSeasonCount,col,library.favoriteUpdate(seriesId)?.total ?: 0)
+    private fun trackedEpisodesFor(
+        seriesId: String,
+        singleSeasonCount: Int,
+        explicitCollection: SeasonCollection? = null,
+        authoritativeStandalone: Boolean = false,
+    ): Int {
+        val col = if (authoritativeStandalone) null else {
+            explicitCollection?.takeIf { it.containsSeries(seriesId) }
+                ?: currentCollection?.takeIf { it.containsSeries(seriesId) }
+                ?: library.seasonCollection(seriesId)
+        }
+        return trackedCollectionEpisodes(
+            seriesId = seriesId,
+            singleSeasonCount = singleSeasonCount,
+            collection = col,
+            existingTrackedTotal = library.favoriteUpdate(seriesId)?.total ?: 0,
+            authoritativeStandalone = authoritativeStandalone,
+        )
     }
-    private fun switchSeasonInPlayer(nextSeries: Series) {
+    private fun seasonEntryTarget(result: Detail, autoAdvance: Boolean): ResumeTarget {
+        if (autoAdvance) return ResumeTarget(0, 0L)
+        val progress = library.progress(result.series.id) ?: return ResumeTarget(0, 0L)
+        if (progress.completed && progress.episodeIndex >= result.episodes.lastIndex) return ResumeTarget(0, 0L)
+        return ResumePlayback.target(result.episodes, progress.episodeId, progress.position, progress.completed, progress.episodeIndex)
+    }
+    private fun switchSeasonInPlayer(nextSeries: Series, autoAdvance: Boolean = false) {
         if(screen!="player" || player==null || playerView==null || playError) {
             openDetail(nextSeries,resume=true,autoplay=true)
             return
@@ -1006,17 +1024,16 @@ class MainActivity: Activity() {
         cancelPendingSeek()
         playbackReady=false
         val warm=nextSeasonDetail?.takeIf { it.series.id==nextSeries.id }
+        val retainedCollection=currentCollection?.takeIf { it.containsSeries(nextSeries.id) }
         cancelRelatedLoad()
         pendingDetail=nextSeries; detailAutoplay=true
         fun applyAndPlay(result: Detail) {
             switchingSeason=false
             detail=result
             nextSeasonDetail=null
-            currentRelated=emptyList()
-            currentCollection=library.seasonCollection(result.series.id)
+            currentCollection=retainedCollection ?: library.seasonCollection(result.series.id)
             library.observeFavorite(result.series.id,trackedEpisodesFor(result.series.id,result.episodes.size,currentCollection),System.currentTimeMillis(),acknowledge=true)
-            val progress=library.progress(result.series.id)
-            val target=ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true,progress?.episodeIndex)
+            val target=seasonEntryTarget(result,autoAdvance=autoAdvance)
             episodeIndex=target.index; group=episodeIndex/20
             playEpisode(target.index,target.position,autoplay=true)
             loadSeasonCollection(result.series,result.episodes.size)
@@ -1041,12 +1058,11 @@ class MainActivity: Activity() {
         val owned=RequestScope()
         relatedScope=owned
         relatedTask=io.submit {
-            val rows=runCatching { owned.run { repository.related(series.id) } }.getOrNull() ?: return@submit
-            val col=RelatedWorks.seasonCollection(series,rows,episodeCount)
+            val resolved=runCatching { owned.run { repository.resolveSeasonCollection(series,episodeCount) } }.getOrNull() ?: return@submit
+            val col=resolved.collection
             main.post {
                 if(detail?.series?.id!=series.id) return@post
-                currentRelated=rows
-                if(col!=null) {
+                if(col!=null && col.containsSeries(series.id)) {
                     currentCollection=col
                     library.saveSeasonCollection(col)
                     if(library.favorite(series.id)) {
@@ -1054,17 +1070,27 @@ class MainActivity: Activity() {
                         library.observeFavorite(series.id,total,System.currentTimeMillis(),acknowledge=true)
                     }
                     seasonStripContainer?.takeIf { it.isAttachedToWindow && screen=="detail" }?.let { renderSeasonStrip(it,series,col) }
+                } else if(resolved.authoritative) {
+                    currentCollection=null
+                    library.removeSeasonCollectionFor(series.id)
+                    if(library.favorite(series.id)) {
+                        val total=trackedEpisodesFor(series.id,episodeCount,explicitCollection=null,authoritativeStandalone=true)
+                        library.observeFavorite(series.id,total,System.currentTimeMillis(),acknowledge=true)
+                    }
+                    seasonStripContainer?.takeIf { it.isAttachedToWindow && screen=="detail" }?.apply {
+                        removeAllViews()
+                        visibility=View.GONE
+                    }
                 }
                 nextSeasonFor(series)?.let { prewarmNextSeasonDetail(series.id,it.series) }
             }
         }
     }
     private fun nextSeasonFor(series: Series): RelatedWork? {
-        RelatedWorks.nextSeason(series,currentRelated)?.let { return it }
-        val col=currentCollection ?: library.seasonCollection(series.id) ?: return null
-        val idx=col.seasons.indexOfFirst { it.series.id==series.id }
-        if(idx<0) return null
-        return col.seasons.drop(idx+1).firstOrNull { !it.upcoming }
+        val col=currentCollection?.takeIf { it.containsSeries(series.id) }
+            ?: library.seasonCollection(series.id)
+            ?: return null
+        return col.nextPlayableAfter(series.id)
     }
     private fun showSeasonPicker(collection: SeasonCollection,anchor: View,inPlayer: Boolean=false,onCancelled: ()->Unit={}) {
         val currentId=detail?.series?.id
@@ -1073,8 +1099,9 @@ class MainActivity: Activity() {
             val state=if(w.upcoming) "待上线" else if(w.episodeCount>0) "全 ${w.episodeCount} 集" else "已上线"
             "${w.season.ifBlank { w.series.title }} · ${w.series.title} · $state$mark"
         }.toTypedArray()
+        val totalSummary=if(collection.totalPlayableEpisodes>0) " · 已上线共 ${collection.totalPlayableEpisodes} 集" else ""
         var switched=false
-        val d=AlertDialog.Builder(this).setTitle("系列合集 · ${collection.title}（共 ${collection.seasons.size} 季）")
+        val d=AlertDialog.Builder(this).setTitle("系列合集 · ${collection.title}（共 ${collection.seasons.size} 季$totalSummary）")
             .setItems(labels) { popup,which ->
                 val chosen=collection.seasons[which]
                 if(chosen.series.id!=currentId && !chosen.upcoming) switched=true
@@ -1083,7 +1110,7 @@ class MainActivity: Activity() {
                 if(chosen.upcoming) {
                     Toast.makeText(this,"《${chosen.series.title}》尚未上线，上线后合集会自动更新",Toast.LENGTH_SHORT).show()
                 } else if(inPlayer) {
-                    switchSeasonInPlayer(chosen.series)
+                    switchSeasonInPlayer(chosen.series,autoAdvance=false)
                 } else {
                     openDetail(chosen.series,resume=false,autoplay=true)
                 }
@@ -1096,7 +1123,8 @@ class MainActivity: Activity() {
         container.removeAllViews()
         container.visibility=View.VISIBLE
         val header=row().apply { setPadding(0,dp(4),0,dp(6)) }
-        header.addView(text("系列合集  ·  ${collection.title}（共 ${collection.seasons.size} 季，已上线 ${collection.playableCount} 季）",15f).apply { setTypeface(null,Typeface.BOLD) },lp(0,-2).apply { weight=1f })
+        val totalEpsInfo=if(collection.totalPlayableEpisodes>0) " · 共 ${collection.totalPlayableEpisodes} 集" else ""
+        header.addView(text("系列合集  ·  ${collection.title}（共 ${collection.seasons.size} 季，已上线 ${collection.playableCount} 季$totalEpsInfo）",15f).apply { setTypeface(null,Typeface.BOLD) },lp(0,-2).apply { weight=1f })
         lateinit var allBtn: TextView
         allBtn=addButton(header,"全部季 ›") { showSeasonPicker(collection,allBtn,inPlayer=false) }
         container.addView(header)
@@ -1127,7 +1155,6 @@ class MainActivity: Activity() {
         }
         cancelRelatedLoad()
         nextSeasonDetail=null
-        currentRelated=emptyList()
         currentCollection=library.seasonCollection(series.id)
         pendingDetail=series; detailAutoplay=autoplay
         invalidatePage(); releaseCatalogViews(); screen="detail"; directPlayback=resume; detail=null; synopsisExpanded=false
@@ -1317,8 +1344,9 @@ class MainActivity: Activity() {
                         else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext) {
                             val next=nextSeasonFor(data.series)
                             if(next!=null) {
-                                Toast.makeText(this@MainActivity,"自动连播下一季：${next.series.title}",Toast.LENGTH_SHORT).show()
-                                switchSeasonInPlayer(next.series)
+                                val epInfo=if(next.episodeCount>0) "（共 ${next.episodeCount} 集）" else ""
+                                Toast.makeText(this@MainActivity,"自动连播下一季：${next.series.title}$epInfo",Toast.LENGTH_SHORT).show()
+                                switchSeasonInPlayer(next.series,autoAdvance=true)
                             } else {
                                 requestedAutoplay=false; p.pause(); playbackText.text="本集已结束"; showPanel()
                             }
@@ -1405,10 +1433,8 @@ class MainActivity: Activity() {
                 prewarmNextSeasonDetail(data.series.id,nextWork.series)
                 return
             }
-            val nextProgress=library.progress(nextDet.series.id)
-            val nextTarget=ResumePlayback.target(nextDet.episodes,nextProgress?.episodeId,nextProgress?.position ?: 0,nextProgress?.completed==true,nextProgress?.episodeIndex)
-            if(nextTarget.position!=0L || nextTarget.index !in nextDet.episodes.indices) return
-            nextDet.episodes[nextTarget.index]
+            if(nextDet.episodes.isEmpty()) return
+            nextDet.episodes[0]
         } else return
         if(!PrefetchPolicy.nearEnd(p.currentPosition,p.duration,p.playbackParameters.speed)) return
         val quality=library.maxQuality; val key="$id:$quality"
@@ -1578,7 +1604,7 @@ class MainActivity: Activity() {
         val options=row().apply { setPadding(0,dp(8),0,0) }; controls.addView(options)
         lateinit var episodes: TextView
         episodes=addButton(options,"选集") { showEpisodePanel(episodes) }
-        (currentCollection ?: detail?.series?.id?.let { library.seasonCollection(it) })?.let { col ->
+        (currentCollection?.takeIf { it.containsSeries(detail?.series?.id.orEmpty()) } ?: detail?.series?.id?.let { library.seasonCollection(it) })?.let { col ->
             lateinit var seasonsBtn: TextView
             seasonsBtn=addButton(options,"换季 (${col.playableCount}季)") { showSeasonPicker(col,seasonsBtn,inPlayer=true) }
         }
@@ -1658,7 +1684,7 @@ class MainActivity: Activity() {
                 if(overlayWasVisible || sleepStopped || !requestedAutoplay) showHud() else hidePlaybackOverlay()
             }
         }
-        val col=currentCollection ?: library.seasonCollection(data.series.id)
+        val col=currentCollection?.takeIf { it.containsSeries(data.series.id) } ?: library.seasonCollection(data.series.id)
         val next=EpisodePanel(this,data.episodes.size,episodeIndex,
             { current,view,located -> tvTools.episodePicker(data.episodes.size,current,view,located) },
             { selected ->
