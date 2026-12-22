@@ -61,7 +61,8 @@ class ArtworkLoader(context: Context) {
     // This client owns its dispatcher and pool; cancelling artwork never cancels video or catalog calls.
     private val http = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS).callTimeout(12, TimeUnit.SECONDS).build()
-    private val workers = Executors.newFixedThreadPool(if (lowRam) 1 else 2) { runnable ->
+    private val workerCount = if (lowRam) 2 else 4
+    private val workers = Executors.newFixedThreadPool(workerCount) { runnable ->
         Thread(runnable, "hongguotv-artwork").apply { priority = Thread.NORM_PRIORITY - 1 }
     }
     private val signal = Object()
@@ -72,7 +73,7 @@ class ArtworkLoader(context: Context) {
     private var order = 0L
     @Volatile private var closed = false
 
-    init { repeat(if (lowRam) 1 else 2) { workers.execute(::work) } }
+    init { repeat(workerCount) { workers.execute(::work) } }
 
     /** Size defaults to the laid-out content bounds, including the detail page's portrait artwork. */
     fun load(view: ImageView, url: String, priority: Int = PRIORITY_VISIBLE, widthPx: Int = 0, heightPx: Int = 0) {
@@ -278,6 +279,9 @@ class ArtworkLoader(context: Context) {
         val options = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888 }
         val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
         if (job.cancelled) { decoded.recycle(); return null }
+        // Let HWUI GPU scale posters that are already within 2x of target bounds, avoiding a second
+        // full-size ARGB_8888 allocation and CPU bilinear filter pass on every poster.
+        if (decoded.width <= width * 2 && decoded.height <= height * 2) return decoded
         val result = try { Bitmap.createScaledBitmap(decoded, width, height, true) }
         catch (problem: Throwable) { decoded.recycle(); throw problem }
         if (result !== decoded) decoded.recycle()

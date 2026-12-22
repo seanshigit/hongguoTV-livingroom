@@ -58,23 +58,62 @@ object MediaCrypto {
         while(end>0 && bytes[end-1].u()==0) end--
         return String(bytes,0,end,Charsets.UTF_8)
     }
-    private data class Box(val start: Int,val end: Int,val body: Int,val type: String)
+    private const val BOX_FTYP = 0x66747970
+    private const val BOX_MOOV = 0x6d6f6f76
+    private const val BOX_TRAK = 0x7472616b
+    private const val BOX_MDIA = 0x6d646961
+    private const val BOX_MINF = 0x6d696e66
+    private const val BOX_STBL = 0x7374626c
+    private const val BOX_STSD = 0x73747364
+    private const val BOX_SAIZ = 0x7361697a
+    private const val BOX_SAIO = 0x7361696f
+    private const val BOX_STSZ = 0x7374737a
+    private const val BOX_STSC = 0x73747363
+    private const val BOX_STCO = 0x7374636f
+    private const val BOX_CO64 = 0x636f3634
+    private const val BOX_SINF = 0x73696e66
+    private const val BOX_FRMA = 0x66726d61
+    private const val BOX_ENCV = 0x656e6376
+    private const val BOX_ENCA = 0x656e6361
+    private val FREE_TAG = byteArrayOf('f'.code.toByte(), 'r'.code.toByte(), 'e'.code.toByte(), 'e'.code.toByte())
+
+    private data class Box(val start: Int, val end: Int, val body: Int, val type: Int)
     private fun box(data: ByteArray, at: Int, limit: Int = data.size): Box? {
         if(at<0 || at+8>limit) return null
         var size=data.u32(at); var header=8
         if(size==1L) { if(at+16>limit) return null; size=data.i64(at+8); header=16 }
         if(size==0L) size=(limit-at).toLong()
         if(size<header || size>limit-at) return null
-        return Box(at,at+size.toInt(),at+header,String(data,at+4,4,Charsets.US_ASCII))
+        return Box(at,at+size.toInt(),at+header,data.i32(at+4))
     }
-    private fun find(data: ByteArray,type: String,start: Int,limit: Int): Box? {
-        for(at in start..limit-8) if(data[at+4].toInt()==type[0].code) { val b=box(data,at,limit); if(b?.type==type) return b }
+    /** O(children) ISO BMFF container child lookup instead of byte-by-byte scanning. */
+    private fun findChild(data: ByteArray, type: Int, start: Int, limit: Int): Box? {
+        var cursor=start
+        while(cursor+8<=limit) {
+            val b=box(data,cursor,limit) ?: return null
+            if(b.type==type) return b
+            cursor=b.end
+        }
+        return null
+    }
+    /** Bounded fallback scan used only inside small sample entries (e.g. encv/enca) to locate sinf. */
+    private fun scanBox(data: ByteArray, type: Int, start: Int, limit: Int): Box? {
+        val b0=((type ushr 24) and 0xFF).toByte()
+        val b1=((type ushr 16) and 0xFF).toByte()
+        val b2=((type ushr 8) and 0xFF).toByte()
+        val b3=(type and 0xFF).toByte()
+        for(at in start..limit-8) {
+            if(data[at+4]==b0 && data[at+5]==b1 && data[at+6]==b2 && data[at+7]==b3) {
+                val b=box(data,at,limit)
+                if(b!=null && b.type==type) return b
+            }
+        }
         return null
     }
     fun headerEnd(first: ByteArray,total: Long): Int {
-        if(first.size<16 || String(first,4,4,Charsets.US_ASCII)!="ftyp") throw IOException("不支持的视频容器")
+        if(first.size<16 || first.i32(4)!=BOX_FTYP) throw IOException("不支持的视频容器")
         val ftyp=first.u32(0)
-        if(ftyp<8 || ftyp+8>first.size || String(first,ftyp.toInt()+4,4,Charsets.US_ASCII)!="moov") throw IOException("视频索引不在文件开头")
+        if(ftyp<8 || ftyp+8>first.size || first.i32(ftyp.toInt()+4)!=BOX_MOOV) throw IOException("视频索引不在文件开头")
         val size=first.u32(ftyp.toInt()); val end=ftyp+size
         if(size<8 || end>total || end>8*1024*1024) throw IOException("视频索引大小异常")
         return end.toInt()
@@ -82,28 +121,46 @@ object MediaCrypto {
     fun prepare(data: ByteArray,key: ByteArray?): Prepared {
         if(key==null) return Prepared(data.copyOf(),emptyList())
         val moov=box(data,data.u32(0).toInt()) ?: throw IOException("视频索引不完整")
-        require(moov.type=="moov")
-        val samples=mutableListOf<Sample>(); val header=data.copyOf()
+        require(moov.type==BOX_MOOV)
+        val samples=ArrayList<Sample>(256); val header=data.copyOf()
         var cursor=moov.body
         while(cursor<moov.end) {
             val track=box(data,cursor,moov.end) ?: throw IOException("视频轨道格式异常"); cursor=track.end
-            if(track.type!="trak") continue
-            val stbl=find(data,"stbl",track.body,track.end) ?: continue
-            val saiz=find(data,"saiz",stbl.body,stbl.end) ?: continue
-            val saio=find(data,"saio",stbl.body,stbl.end) ?: throw IOException("视频加密索引缺失")
-            val stsz=find(data,"stsz",stbl.body,stbl.end) ?: throw IOException("样本索引缺失")
-            val stsc=find(data,"stsc",stbl.body,stbl.end) ?: throw IOException("块索引缺失")
-            val chunks=find(data,"stco",stbl.body,stbl.end) ?: find(data,"co64",stbl.body,stbl.end) ?: throw IOException("块偏移缺失")
+            if(track.type!=BOX_TRAK) continue
+            val mdia=findChild(data,BOX_MDIA,track.body,track.end) ?: continue
+            val minf=findChild(data,BOX_MINF,mdia.body,mdia.end) ?: continue
+            val stbl=findChild(data,BOX_STBL,minf.body,minf.end) ?: continue
+            var saiz: Box?=null; var saio: Box?=null; var stsz: Box?=null
+            var stsc: Box?=null; var chunks: Box?=null; var stsd: Box?=null
+            var stblCursor=stbl.body
+            while(stblCursor+8<=stbl.end) {
+                val child=box(data,stblCursor,stbl.end) ?: break
+                stblCursor=child.end
+                when(child.type) {
+                    BOX_SAIZ -> if(saiz==null) saiz=child
+                    BOX_SAIO -> if(saio==null) saio=child
+                    BOX_STSZ -> if(stsz==null) stsz=child
+                    BOX_STSC -> if(stsc==null) stsc=child
+                    BOX_STCO, BOX_CO64 -> if(chunks==null) chunks=child
+                    BOX_STSD -> if(stsd==null) stsd=child
+                }
+            }
+            if(saiz==null) continue
+            if(saio==null) throw IOException("视频加密索引缺失")
+            if(stsz==null) throw IOException("样本索引缺失")
+            if(stsc==null) throw IOException("块索引缺失")
+            if(chunks==null) throw IOException("块偏移缺失")
             fun count(at: Int,limit: Int): Int { if(at+4>limit) throw IOException("索引越界"); return data.u32(at).also { if(it>200000) throw IOException("索引数量过大") }.toInt() }
             val n=count(stsz.body+8,stsz.end); val defaultSize=data.u32(stsz.body+4)
             if(defaultSize==0L && stsz.body+12+n.toLong()*4>stsz.end) throw IOException("样本索引截断")
             val sizes=LongArray(n) { if(defaultSize>0) defaultSize else data.u32(stsz.body+12+it*4) }
-            val chunkCount=count(chunks.body+4,chunks.end); val width=if(chunks.type=="co64") 8 else 4
+            val chunkCount=count(chunks.body+4,chunks.end); val width=if(chunks.type==BOX_CO64) 8 else 4
             if(chunks.body+8+chunkCount.toLong()*width>chunks.end) throw IOException("块偏移截断")
             val offsets=LongArray(chunkCount) { if(width==8) data.i64(chunks.body+8+it*width) else data.u32(chunks.body+8+it*width) }
             val entryCount=count(stsc.body+4,stsc.end)
             if(stsc.body+8+entryCount.toLong()*12>stsc.end || entryCount==0) throw IOException("块索引截断")
-            val entries=(0 until entryCount).map { data.u32(stsc.body+8+it*12) to data.u32(stsc.body+12+it*12) }
+            val entryFirstChunk=LongArray(entryCount) { data.u32(stsc.body+8+it*12) }
+            val entrySamplesPerChunk=LongArray(entryCount) { data.u32(stsc.body+12+it*12) }
             // ISO BMFF auxiliary-info flags may insert an eight-byte type/parameter pair.
             val sizeBase=saiz.body+4+(if(data.i32(saiz.body) and 1 != 0) 8 else 0)
             if(sizeBase+5>saiz.end) throw IOException("辅助索引截断")
@@ -114,26 +171,29 @@ object MediaCrypto {
             val offsetWidth=if(data[saio.body].u()==1) 8 else 4
             if(count(offsetBase,saio.end)!=1 || offsetBase+4+offsetWidth>saio.end) throw IOException("不支持的辅助索引布局")
             var aux=if(offsetWidth==8) data.i64(offsetBase+4) else data.u32(offsetBase+4)
-            val auxEnd=aux+auxSizes.sumOf { it.toLong() }
+            var auxTotal=0L; for(v in auxSizes) auxTotal+=v.toLong()
+            val auxEnd=aux+auxTotal
             if(aux<0 || auxEnd>data.size) throw IOException("辅助数据超出索引范围")
+            samples.ensureCapacity(samples.size+n)
             var sampleIndex=0; var entry=0
             for(chunk in offsets.indices) {
-                while(entry+1<entries.size && entries[entry+1].first<=chunk+1) entry++
-                val count=entries[entry].second
-                if(count>n-sampleIndex || entries[entry].first>chunk+1) throw IOException("样本与块数量不一致")
+                while(entry+1<entryCount && entryFirstChunk[entry+1]<=chunk+1) entry++
+                val count=entrySamplesPerChunk[entry]
+                if(count>n-sampleIndex || entryFirstChunk[entry]>chunk+1) throw IOException("样本与块数量不一致")
                 var position=offsets[chunk]
                 repeat(count.toInt()) {
                     val length=sizes[sampleIndex]; val auxSize=auxSizes[sampleIndex]
                     if(position<0 || length<=0 || position>Long.MAX_VALUE-length || auxSize<8) throw IOException("样本索引异常")
-                    val iv=data.copyOfRange(aux.toInt(),aux.toInt()+8)+ByteArray(8)
+                    val auxInt=aux.toInt()
+                    val iv=ByteArray(16).also { data.copyInto(it,0,auxInt,auxInt+8) }
                     if(auxSize==8) samples+=Sample(position,position+length,iv)
                     else {
                         if(auxSize<10) throw IOException("不支持的加密样本格式")
-                        val subs=(data[aux.toInt()+8].u() shl 8) or data[aux.toInt()+9].u()
+                        val subs=(data[auxInt+8].u() shl 8) or data[auxInt+9].u()
                         if(auxSize!=10+subs*6) throw IOException("加密子样本索引异常")
                         var offset=position; var encrypted=0L
                         for(sub in 0 until subs) {
-                            val at=aux.toInt()+10+sub*6; val clear=(data[at].u() shl 8) or data[at+1].u(); val size=data.u32(at+2)
+                            val at=auxInt+10+sub*6; val clear=(data[at].u() shl 8) or data[at+1].u(); val size=data.u32(at+2)
                             offset+=clear
                             if(offset+size>position+length) throw IOException("加密子样本越界")
                             if(size>0) samples+=Sample(offset,offset+size,iv,encrypted)
@@ -145,25 +205,29 @@ object MediaCrypto {
                 }
             }
             if(sampleIndex!=n) throw IOException("视频样本不完整")
-            // Preserve the original codec from frma (AVC and HEVC), not a hardcoded HEVC tag.
-            var at=stbl.body
-            while(at+8<=stbl.end) {
-                val sinf=find(data,"sinf",at,stbl.end) ?: break
-                val frma=find(data,"frma",sinf.body,sinf.end) ?: throw IOException("原始编码格式缺失")
-                if(frma.body+4>frma.end) throw IOException("原始编码格式无效")
-                val original=data.copyOfRange(frma.body,frma.body+4)
-                var entryAt=sinf.start-1
-                while(entryAt>=stbl.body) {
-                    val type=String(data,entryAt,4,Charsets.US_ASCII)
-                    if(type=="encv" || type=="enca") { original.copyInto(header,entryAt); break }; entryAt--
+            // Preserve the original codec from frma (AVC and HEVC), walking stsd entries directly.
+            if(stsd!=null && stsd.body+8<=stsd.end) {
+                var entryCursor=stsd.body+8
+                while(entryCursor+8<=stsd.end) {
+                    val sampleEntry=box(data,entryCursor,stsd.end) ?: break
+                    entryCursor=sampleEntry.end
+                    if(sampleEntry.type!=BOX_ENCV && sampleEntry.type!=BOX_ENCA) continue
+                    val fixedHeader=if(sampleEntry.type==BOX_ENCV) 78 else 28
+                    val sinf=(if(sampleEntry.body+fixedHeader<sampleEntry.end) findChild(data,BOX_SINF,sampleEntry.body+fixedHeader,sampleEntry.end) else null)
+                        ?: scanBox(data,BOX_SINF,sampleEntry.body,sampleEntry.end) ?: continue
+                    val frma=findChild(data,BOX_FRMA,sinf.body,sinf.end) ?: scanBox(data,BOX_FRMA,sinf.body,sinf.end) ?: throw IOException("原始编码格式缺失")
+                    if(frma.body+4>frma.end) throw IOException("原始编码格式无效")
+                    data.copyInto(header,sampleEntry.start+4,frma.body,frma.body+4)
+                    FREE_TAG.copyInto(header,sinf.start+4); header.fill(0,sinf.body,sinf.end)
                 }
-                "free".toByteArray().copyInto(header,sinf.start+4); header.fill(0,sinf.body,sinf.end); at=sinf.end
             }
         }
         if(samples.isEmpty()) throw IOException("视频加密索引不可用")
-        val sorted=samples.sortedBy { it.start }
-        if(sorted.zipWithNext().any { (a,b) -> a.end>b.start }) throw IOException("视频样本重叠")
-        return Prepared(header,sorted)
+        samples.sortBy { it.start }
+        for(i in 1 until samples.size) {
+            if(samples[i-1].end>samples[i].start) throw IOException("视频样本重叠")
+        }
+        return Prepared(header,samples)
     }
     fun decrypt(data: ByteArray,start: Long,key: ByteArray?,prepared: Prepared,inPlace: Boolean=false): ByteArray {
         require(start>=0)

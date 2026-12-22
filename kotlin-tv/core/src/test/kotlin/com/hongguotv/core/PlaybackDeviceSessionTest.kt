@@ -222,4 +222,24 @@ class PlaybackDeviceSessionTest {
         session.profile(http)
         assertEquals(1, registrations)
     }
+
+    @Test
+    fun prewarmedFreshProfileIsConsumedOnceWithoutBlockingNextPlayback() {
+        var calls = 0
+        val session = PlaybackDeviceSession {
+            calls++
+            DeviceRegister.Registered((200 + calls).toString(), (300 + calls).toString())
+        }
+        val http = OkHttpClient()
+        session.prewarmFreshProfile(http)
+        assertEquals(1, calls)
+        // Consuming the prewarmed identity performs zero additional registration calls.
+        val first = session.freshProfile(http)
+        assertEquals("201", first.values["device_id"])
+        assertEquals(1, calls)
+        // A second consumption must still register a brand-new anonymous identity.
+        val second = session.freshProfile(http)
+        assertEquals("202", second.values["device_id"])
+        assertEquals(2, calls)
+    }
 }

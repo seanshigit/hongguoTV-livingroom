@@ -9,12 +9,21 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 
-/** Serial foreground checks; cancellation owns only calls made by this monitor. */
+/** Bounded-concurrency foreground update checks; cancellation owns only calls made by this monitor. */
 class FavoriteMonitor(private val library: Library, source: ContentRepository, private val changed: () -> Unit) {
+    companion object {
+        private const val CONCURRENCY = 3
+    }
+
     private val main = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = Executors.newFixedThreadPool(CONCURRENCY) { r ->
+        Thread(r, "hongguotv-fav-check").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
     @Volatile private var epoch = 0
-    private var job: Future<*>? = null
+    private val activeJobs = mutableSetOf<Future<*>>()
     private var scope: RequestScope? = null
     private var destroyed = false
     private val http = source.http.newBuilder().callTimeout(12, TimeUnit.SECONDS)
@@ -38,72 +47,104 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
         val owned = RequestScope()
         scope = owned
         running = true
-        var completed = 0; var failures = 0; var consecutiveFailures = 0
-        fun next() {
+        var dispatched = 0
+        var completed = 0
+        var inFlight = 0
+        var failures = 0
+        var consecutiveFailures = 0
+        var aborted = false
+
+        fun finishIfDone() {
             if (ticket != epoch) return
-            if (completed == items.size || consecutiveFailures >= 3) {
+            if (inFlight == 0 && (completed == items.size || aborted)) {
                 running = false
                 status = "已检查 $completed/${items.size} 部" + (if (failures > 0) " · $failures 部失败，稍后可重试" else " · 检查完成")
-                changed(); return
-            }
-            val item = items[completed]
-            val started = System.currentTimeMillis()
-            status = "检查更新 ${completed + 1}/${items.size}…"
-            changed()
-            lastChangedId = null
-            job = worker.submit {
-                if (ticket != epoch) return@submit
-                val result = runCatching {
-                    owned.run {
-                        val currentCount = repository.detail(item, force = true).episodes.size
-                        val resolved = runCatching { repository.resolveSeasonCollection(item, currentCount, force = true) }.getOrNull()
-                        Pair(currentCount, resolved)
-                    }
-                }
-                main.post {
-                    if (ticket != epoch) return@post
-                    job = null
-                    result.onSuccess { (currentCount, resolved) ->
-                        val freshCollection = resolved?.collection
-                        val authoritativeStandalone = resolved?.authoritative == true && freshCollection == null
-                        val previousCollection = library.seasonCollection(item.id)
-                        if (authoritativeStandalone) {
-                            library.removeSeasonCollectionFor(item.id)
-                        }
-                        val effectiveCollection = if (authoritativeStandalone) null else (freshCollection ?: previousCollection)
-                        val existingTotal = library.favoriteUpdate(item.id)?.total ?: 0
-                        val totalTracked = com.hongguotv.core.trackedCollectionEpisodes(
-                            seriesId = item.id,
-                            singleSeasonCount = currentCount,
-                            collection = effectiveCollection,
-                            existingTrackedTotal = existingTotal,
-                            authoritativeStandalone = authoritativeStandalone,
-                        )
-                        // First-time discovery of an existing multi-season collection upgrades a cold
-                        // single-season favorite baseline without firing a bogus "新增 N 集" badge.
-                        val upgradingSingleBaseline =
-                            freshCollection != null &&
-                                freshCollection.seasons.size >= 2 &&
-                                previousCollection == null &&
-                                existingTotal in 1 until totalTracked
-                        freshCollection?.let { library.saveSeasonCollection(it) }
-                        library.observeFavorite(item.id, totalTracked, started, acknowledge = upgradingSingleBaseline || authoritativeStandalone)
-                        lastChangedId = item.id
-                        consecutiveFailures = 0
-                    }.onFailure { failures++; consecutiveFailures++ }
-                    completed++
-                    next()
-                }
+                changed()
             }
         }
-        next()
+
+        fun pump() {
+            if (ticket != epoch) return
+            while (!aborted && inFlight < CONCURRENCY && dispatched < items.size) {
+                val item = items[dispatched++]
+                val started = System.currentTimeMillis()
+                inFlight++
+                status = "检查更新 ${minOf(completed + 1, items.size)}/${items.size}…"
+                changed()
+                var futureRef: Future<*>? = null
+                val submitted = worker.submit {
+                    if (ticket != epoch) return@submit
+                    val result = runCatching {
+                        owned.run {
+                            val currentCount = repository.detail(item, force = true).episodes.size
+                            val resolved = runCatching { repository.resolveSeasonCollection(item, currentCount, force = true) }.getOrNull()
+                            Pair(currentCount, resolved)
+                        }
+                    }
+                    main.post {
+                        if (ticket != epoch) return@post
+                        futureRef?.let { activeJobs.remove(it) }
+                        inFlight--
+                        result.onSuccess { (currentCount, resolved) ->
+                            val freshCollection = resolved?.collection
+                            val authoritativeStandalone = resolved?.authoritative == true && freshCollection == null
+                            val previousCollection = library.seasonCollection(item.id)
+                            if (authoritativeStandalone) {
+                                library.removeSeasonCollectionFor(item.id)
+                            }
+                            val effectiveCollection = if (authoritativeStandalone) null else (freshCollection ?: previousCollection)
+                            val existingTotal = library.favoriteUpdate(item.id)?.total ?: 0
+                            val totalTracked = com.hongguotv.core.trackedCollectionEpisodes(
+                                seriesId = item.id,
+                                singleSeasonCount = currentCount,
+                                collection = effectiveCollection,
+                                existingTrackedTotal = existingTotal,
+                                authoritativeStandalone = authoritativeStandalone,
+                            )
+                            // First-time discovery of an existing multi-season collection upgrades a cold
+                            // single-season favorite baseline without firing a bogus "新增 N 集" badge.
+                            val upgradingSingleBaseline =
+                                freshCollection != null &&
+                                    freshCollection.seasons.size >= 2 &&
+                                    previousCollection == null &&
+                                    existingTotal in 1 until totalTracked
+                            freshCollection?.let { library.saveSeasonCollection(it) }
+                            library.observeFavorite(item.id, totalTracked, started, acknowledge = upgradingSingleBaseline || authoritativeStandalone)
+                            lastChangedId = item.id
+                            consecutiveFailures = 0
+                        }.onFailure {
+                            failures++
+                            consecutiveFailures++
+                            if (consecutiveFailures >= 3) {
+                                aborted = true
+                                owned.cancel()
+                            }
+                        }
+                        completed++
+                        if (completed < items.size && !aborted) {
+                            status = "检查更新 ${completed + 1}/${items.size}…"
+                            changed()
+                        }
+                        pump()
+                        finishIfDone()
+                    }
+                }
+                futureRef = submitted
+                activeJobs += submitted
+            }
+            finishIfDone()
+        }
+        pump()
     }
+
     fun stop() {
         epoch++
         if (running) status = "更新检查已暂停，返回目录后继续"
         running = false
         scope?.cancel(); scope = null
-        job?.cancel(true); job = null
+        activeJobs.toList().forEach { it.cancel(true) }
+        activeJobs.clear()
     }
+
     fun destroy() { destroyed = true; stop(); worker.shutdownNow() }
 }

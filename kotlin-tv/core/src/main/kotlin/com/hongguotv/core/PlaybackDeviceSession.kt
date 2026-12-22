@@ -43,6 +43,31 @@ class PlaybackDeviceSession(
     private val cdid = UUID.randomUUID().toString()
     private var ready: Profile? = null
     private val refreshNanos = java.util.ArrayDeque<Long>()
+    private val prewarmLock = Any()
+    private var prewarmed: Pair<Long, Profile>? = null
+    private var prewarming = false
+
+    /**
+     * Pre-registers one fresh one-time anonymous identity off the playback critical path
+     * so the next episode's [freshProfile] returns in 0ms without reusing any prior identity.
+     */
+    fun prewarmFreshProfile(http: OkHttpClient) {
+        val now = clockNanos()
+        synchronized(prewarmLock) {
+            if (prewarming) return
+            val existing = prewarmed
+            if (existing != null && now - existing.first in 0..java.util.concurrent.TimeUnit.SECONDS.toNanos(90)) return
+            prewarmed = null
+            prewarming = true
+        }
+        val registered = runCatching { registerFresh(http) }.getOrNull()
+        synchronized(prewarmLock) {
+            prewarming = false
+            if (registered != null && prewarmed == null) {
+                prewarmed = clockNanos() to registered
+            }
+        }
+    }
 
     @Synchronized
     internal fun refresh(http: OkHttpClient, rejected: Profile): Profile {
@@ -73,6 +98,18 @@ class PlaybackDeviceSession(
     // Playback identities may be consumed by one model request; account sessions keep profile().
     @Synchronized
     internal fun freshProfile(http: OkHttpClient): Profile {
+        if (Thread.currentThread().isInterrupted) throw InterruptedIOException("播放请求已取消")
+        val cached = synchronized(prewarmLock) {
+            val slot = prewarmed
+            prewarmed = null
+            val now = clockNanos()
+            if (slot != null && now - slot.first in 0..java.util.concurrent.TimeUnit.SECONDS.toNanos(90)) slot.second else null
+        }
+        if (cached != null) return cached
+        return registerFresh(http)
+    }
+
+    private fun registerFresh(http: OkHttpClient): Profile {
         if (Thread.currentThread().isInterrupted) throw InterruptedIOException("播放请求已取消")
         val device =
             try {

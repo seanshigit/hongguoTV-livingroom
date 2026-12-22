@@ -142,13 +142,38 @@ class ContentRepository(
         val first=home(1,type)
         val items=first.items.toMutableList()
         var more=first.hasMore; var loaded=1; var notice=""
-        for(page in 2..3) {
-            if(!more) break
-            val next=try { home(page,type) } catch(e: Exception) {
-                RequestScope.ensureActive()
-                notice="部分内容未加载，刷新可重试"; break
+        if(more) {
+            val scope=RequestScope.current()
+            val pool=java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
+                Thread(r,"hongguotv-discover").apply { isDaemon=true }
             }
-            items+=next.items; more=next.hasMore; loaded=page
+            try {
+                val f2=pool.submit<Result<CatalogPage>> { runCatching { if(scope!=null) scope.run { home(2,type) } else home(2,type) } }
+                val f3=pool.submit<Result<CatalogPage>> { runCatching { if(scope!=null) scope.run { home(3,type) } else home(3,type) } }
+                val r2=try { f2.get() } catch(e: Exception) { Result.failure(e) }
+                if(r2.isFailure) {
+                    f3.cancel(true)
+                    RequestScope.ensureActive()
+                    notice="部分内容未加载，刷新可重试"
+                } else {
+                    val p2=r2.getOrThrow()
+                    items+=p2.items; more=p2.hasMore; loaded=2
+                    if(more) {
+                        val r3=try { f3.get() } catch(e: Exception) { Result.failure(e) }
+                        if(r3.isFailure) {
+                            RequestScope.ensureActive()
+                            notice="部分内容未加载，刷新可重试"
+                        } else {
+                            val p3=r3.getOrThrow()
+                            items+=p3.items; more=p3.hasMore; loaded=3
+                        }
+                    } else {
+                        f3.cancel(true)
+                    }
+                }
+            } finally {
+                pool.shutdownNow()
+            }
         }
         return CatalogPage(valid(items).take(90),more,loadedPages=loaded,notice=notice)
     }

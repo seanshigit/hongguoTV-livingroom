@@ -310,14 +310,24 @@ class MainActivity: Activity() {
         library.loadAsync(onFailure={ problem ->
             if(!isDestroyed) { libraryLoadError=problem; if(foreground) showLibraryError(problem) }
         }) {
+            if(!isDestroyed && foreground && initialCatalogPending) {
+                applyPlaybackCacheLimit()
+                showCatalog(load=true)
+            }
             if(!accountRestoreStarted) {
                 accountRestoreStarted=true
                 account.restore {
                     accountReady=true
-                    if(!isDestroyed && foreground) { applyPlaybackCacheLimit(); showCatalog(load=true); favoriteMonitor.check() }
+                    if(!isDestroyed && foreground) {
+                        applyPlaybackCacheLimit()
+                        if(initialCatalogPending) showCatalog(load=true)
+                        favoriteMonitor.check()
+                    }
                 }
             } else if(accountReady && !isDestroyed && foreground) {
-                applyPlaybackCacheLimit(); showCatalog(load=true); favoriteMonitor.check()
+                applyPlaybackCacheLimit()
+                if(initialCatalogPending) showCatalog(load=true)
+                favoriteMonitor.check()
             }
         }
     }
@@ -1221,23 +1231,30 @@ class MainActivity: Activity() {
             renderSeasonStrip(stripBox,data.series,col)
         }
         loadSeasonCollection(data.series,data.episodes.size)
-        val groupRow=row(); groupRow.setPadding(0,dp(3),0,dp(5))
-        val maxGroup=data.episodes.lastIndex/20; group=group.coerceIn(0,maxGroup)
-        val previous=addButton(groupRow,"‹ 上一组") { if(group>0) { group--; showDetail(true) } }.apply { isEnabled=group>0; isFocusable=group>0; alpha=if(group>0) 1f else .4f }
-        groupRow.addView(text("第 ${group*20+1}—${minOf((group+1)*20,data.episodes.size)} 集",16f).apply { gravity=Gravity.CENTER },lp(dp(190),dp(42)))
-        addButton(groupRow,"下一组 ›") { if(group<maxGroup) { group++; showDetail(true) } }.apply { isEnabled=group<maxGroup; isFocusable=group<maxGroup; alpha=if(group<maxGroup) 1f else .4f }
-        lateinit var jump: TextView
-        jump=addButton(groupRow,"跳转集数") { tvTools.episodePicker(data.episodes.size,episodeIndex,jump) { target -> episodeIndex=target; group=target/20; showDetail(true) } }
-        content.addView(groupRow)
-        val episodes=mutableListOf<View>()
-        (group*20 until minOf((group+1)*20,data.episodes.size)).toList().chunked(10).forEach { numbers ->
-            val line=row()
-            numbers.forEach { index -> val item=button("${index+1}",index==episodeIndex) { playEpisode(index,if(progress?.episodeId==data.episodes[index] && !progress.completed) progress.position else 0) }; item.contentDescription="第 ${index+1} 集"; line.addView(item,lp(0,dp(42)).apply { weight=1f; rightMargin=dp(6) }); episodes+=item }
-            repeat(10-numbers.size) { line.addView(Space(this),lp(0,dp(42)).apply { weight=1f; rightMargin=dp(6) }) }
-            content.addView(line,lp(-1,dp(49)))
+        val episodeSection=column()
+        content.addView(episodeSection)
+        fun renderEpisodeSection(shouldFocus: Boolean) {
+            episodeSection.removeAllViews()
+            val groupRow=row(); groupRow.setPadding(0,dp(3),0,dp(5))
+            val maxGroup=data.episodes.lastIndex/20; group=group.coerceIn(0,maxGroup)
+            addButton(groupRow,"‹ 上一组") { if(group>0) { group--; renderEpisodeSection(true) } }.apply { isEnabled=group>0; isFocusable=group>0; alpha=if(group>0) 1f else .4f }
+            groupRow.addView(text("第 ${group*20+1}—${minOf((group+1)*20,data.episodes.size)} 集",16f).apply { gravity=Gravity.CENTER },lp(dp(190),dp(42)))
+            addButton(groupRow,"下一组 ›") { if(group<maxGroup) { group++; renderEpisodeSection(true) } }.apply { isEnabled=group<maxGroup; isFocusable=group<maxGroup; alpha=if(group<maxGroup) 1f else .4f }
+            lateinit var jump: TextView
+            jump=addButton(groupRow,"跳转集数") { tvTools.episodePicker(data.episodes.size,episodeIndex,jump) { target -> episodeIndex=target; group=target/20; renderEpisodeSection(true) } }
+            episodeSection.addView(groupRow)
+            val episodes=mutableListOf<View>()
+            (group*20 until minOf((group+1)*20,data.episodes.size)).toList().chunked(10).forEach { numbers ->
+                val line=row()
+                numbers.forEach { index -> val item=button("${index+1}",index==episodeIndex) { playEpisode(index,if(progress?.episodeId==data.episodes[index] && !progress.completed) progress.position else 0) }; item.contentDescription="第 ${index+1} 集"; line.addView(item,lp(0,dp(42)).apply { weight=1f; rightMargin=dp(6) }); episodes+=item }
+                repeat(10-numbers.size) { line.addView(Space(this),lp(0,dp(42)).apply { weight=1f; rightMargin=dp(6) }) }
+                episodeSection.addView(line,lp(-1,dp(49)))
+            }
+            episodes.forEachIndexed { i,v -> v.nextFocusLeftId=if(i%10==0) v.id else episodes[i-1].id; v.nextFocusRightId=if(i%10==9 || i==episodes.lastIndex) v.id else episodes[i+1].id; if(i>=10) v.nextFocusUpId=episodes[i-10].id; v.nextFocusDownId=if(i+10<episodes.size) episodes[i+10].id else v.id }
+            if(shouldFocus) episodes.getOrNull((episodeIndex-group*20).coerceIn(0,episodes.lastIndex))?.requestFocus()
         }
-        episodes.forEachIndexed { i,v -> v.nextFocusLeftId=if(i%10==0) v.id else episodes[i-1].id; v.nextFocusRightId=if(i%10==9 || i==episodes.lastIndex) v.id else episodes[i+1].id; if(i>=10) v.nextFocusUpId=episodes[i-10].id; v.nextFocusDownId=if(i+10<episodes.size) episodes[i+10].id else v.id }
-        if(focusEpisode) episodes.getOrNull((episodeIndex-group*20).coerceIn(0,episodes.lastIndex))?.requestFocus() else play.requestFocus()
+        renderEpisodeSection(focusEpisode)
+        if(!focusEpisode) play.requestFocus()
         prewarmDetailEpisode(data,if(watched) 0 else resumeIndex)
     }
     private fun prewarmDetailEpisode(data: Detail,targetIndex: Int) {
@@ -1378,6 +1395,9 @@ class MainActivity: Activity() {
                             readySince=android.os.SystemClock.elapsedRealtime()
                             android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=${prefetched!=null} reused=$reuse elapsedMs=${readySince-playbackStarted}")
                             if(!p.playWhenReady) showHud()
+                            if(!networkMetered() && networkAvailable()) {
+                                io.execute { PlaybackDeviceSession.shared.prewarmFreshProfile(prefetchHttp) }
+                            }
                         }
                         if(hud.visibility==View.VISIBLE) updatePlaybackText()
                     }
