@@ -7,7 +7,24 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 object MediaCrypto {
+    private const val MAX_RETAINED_BUFFER = 2 * 1024 * 1024
+    private class WorkBuffers {
+        val ivBuf = ByteArray(16)
+        var inBuf = ByteArray(0)
+        var outBuf = ByteArray(0)
+        fun acquireIn(size: Int): ByteArray {
+            if (size > MAX_RETAINED_BUFFER) return ByteArray(size)
+            if (inBuf.size < size) inBuf = ByteArray(size)
+            return inBuf
+        }
+        fun acquireOut(size: Int): ByteArray {
+            if (size > MAX_RETAINED_BUFFER) return ByteArray(size)
+            if (outBuf.size < size) outBuf = ByteArray(size)
+            return outBuf
+        }
+    }
     private val ctrCipher = ThreadLocal.withInitial { Cipher.getInstance("AES/CTR/NoPadding") }
+    private val workBuffers = ThreadLocal.withInitial { WorkBuffers() }
 
     internal fun addCounter128(baseIv: ByteArray, addend: Long, outIv: ByteArray) {
         outIv.fill(0)
@@ -148,9 +165,9 @@ object MediaCrypto {
         if(sorted.zipWithNext().any { (a,b) -> a.end>b.start }) throw IOException("视频样本重叠")
         return Prepared(header,sorted)
     }
-    fun decrypt(data: ByteArray,start: Long,key: ByteArray?,prepared: Prepared): ByteArray {
+    fun decrypt(data: ByteArray,start: Long,key: ByteArray?,prepared: Prepared,inPlace: Boolean=false): ByteArray {
         require(start>=0)
-        val result=data.copyOf(); val end=start+data.size
+        val result=if(inPlace) data else data.copyOf(); val end=start+data.size
         if(start<prepared.header.size) prepared.header.copyInto(result,0,start.toInt(),minOf(end,prepared.header.size.toLong()).toInt())
         if(key==null) return result
         val samples=prepared.samples
@@ -171,9 +188,10 @@ object MediaCrypto {
 
         val cipher=ctrCipher.get()
         val secretKey=SecretKeySpec(key,"AES")
-        val ivBuf=ByteArray(16)
-        val inBuf=ByteArray(maxSpan)
-        val outBuf=ByteArray(maxSpan)
+        val buffers=workBuffers.get()
+        val ivBuf=buffers.ivBuf
+        val inBuf=buffers.acquireIn(maxSpan)
+        val outBuf=buffers.acquireOut(maxSpan)
         for(i in low until samples.size) {
             val sample=samples[i]; if(sample.start>=end) break
             val begin=maxOf(start,sample.start); val stop=minOf(end,sample.end); if(begin>=stop) continue

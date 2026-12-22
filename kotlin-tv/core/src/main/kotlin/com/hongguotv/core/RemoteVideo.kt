@@ -9,11 +9,18 @@ import java.io.IOException
 import java.security.MessageDigest
 
 /** One playback stream. No listening socket or local HTTP service. */
-class RemoteVideo(private val http: OkHttpClient, initialInfo: StreamInfo, private val cache: PlaybackCache? = null, private val cacheKey: String = ""): Closeable {
+class RemoteVideo(
+    private val http: OkHttpClient,
+    initialInfo: StreamInfo,
+    private val cache: PlaybackCache? = null,
+    private val cacheKey: String = "",
+    private val refreshStream: (() -> StreamInfo)? = null,
+): Closeable {
     @Volatile private var closed=false
     private val calls=mutableSetOf<Call>()
-    private val candidates=initialInfo.candidates()
+    private var candidates=initialInfo.candidates()
     private var candidateIndex=0
+    private var refreshedOn403=false
     private var preparedState: MediaCrypto.Prepared?=null
     private var resourceFingerprint: String?=null
     @Volatile private var resolvedCacheKey: String?=null
@@ -74,7 +81,7 @@ class RemoteVideo(private val http: OkHttpClient, initialInfo: StreamInfo, priva
                 body.source().readByteArray(len.toLong())
             }
             if (raw.size != len) throw IOException("预缓存分段长度不匹配")
-            val decrypted = MediaCrypto.decrypt(raw, offset, snap.candidate.key, snap.prepared)
+            val decrypted = MediaCrypto.decrypt(raw, offset, snap.candidate.key, snap.prepared, inPlace = true)
             targetCache.write(snap.resolvedKey, offset, decrypted)
             offset += len
             if (paceMs > 0L && offset < end && !closed) {
@@ -145,10 +152,10 @@ class RemoteVideo(private val http: OkHttpClient, initialInfo: StreamInfo, priva
         }
         throw failure ?: IOException("没有可用播放地址")
     }
-    /** Bounded warm-up. Retains raw bytes so decryption still uses the absolute sample offset. */
+    /** Bounded warm-up aligned with VideoDataSource's 256 KB moov + 1 MB sequential chunk boundaries. */
     @Synchronized fun warm(): RemoteVideo {
         prepare()
-        val size=minOf(total,1024*1024L).toInt()
+        val size=minOf(total,1280*1024L).toInt()
         if(prefix.size<size) prefix=prefix+range(prefix.size.toLong(),size-1L).bytes
         return this
     }
@@ -158,16 +165,34 @@ class RemoteVideo(private val http: OkHttpClient, initialInfo: StreamInfo, priva
         if(key!=null) cache?.read(key,start,length)?.let { return it }
         val cached=prefix; val end=minOf(total,start+length)
         val available=(minOf(end,cached.size.toLong())-start).coerceAtLeast(0).toInt()
-        val first=if(available>0) cached.copyOfRange(start.toInt(),start.toInt()+available) else byteArrayOf()
-        val raw=if(start+available<end) first+range(start+available,end-1).bytes else first
-        return MediaCrypto.decrypt(raw,start,currentCandidate().key,preparedState ?: throw IOException("视频尚未准备完成")).also {
-            if(key!=null) cache?.write(key,start,it)
+        val raw=if(available==0) {
+            range(start,end-1).bytes
+        } else {
+            val first=cached.copyOfRange(start.toInt(),start.toInt()+available)
+            if(start+available<end) first+range(start+available,end-1).bytes else first
+        }
+        return MediaCrypto.decrypt(raw,start,currentCandidate().key,preparedState ?: throw IOException("视频尚未准备完成"),inPlace=true).also {
+            if(key!=null) cache?.writeAsync(key,start,it)
         }
     }
     private fun canSwitchAfter(error: IOException): Boolean {
         if(closed || Thread.currentThread().isInterrupted) return false
         if(error.message.orEmpty().contains("取消",ignoreCase=true) || error.message.orEmpty().contains("cancel",ignoreCase=true)) return false
-        if(error is HttpStatusException) return error.status in setOf(408,429,500,502,503,504)
+        if(error is HttpStatusException) return error.status in setOf(403,408,429,500,502,503,504)
+        return true
+    }
+    private fun tryRefreshExpiredStream(error: IOException): Boolean {
+        if(closed || Thread.currentThread().isInterrupted) return false
+        if(refreshedOn403 || refreshStream==null) return false
+        if(error !is HttpStatusException || error.status!=403) return false
+        refreshedOn403=true
+        val fresh=try { refreshStream.invoke() } catch(_: Exception) { return false }
+        val nextCandidates=fresh.candidates()
+        if(nextCandidates.isEmpty()) return false
+        candidates=nextCandidates
+        candidateIndex=0
+        resetPrepared(); publishCandidate()
+        prepare()
         return true
     }
     @Synchronized fun read(start: Long,length: Int): ByteArray {
@@ -177,15 +202,19 @@ class RemoteVideo(private val http: OkHttpClient, initialInfo: StreamInfo, priva
             RequestScope.ensureActive()
             if(preparedState==null) prepare()
             try {
-                return readCurrent(start,length)
+                return readCurrent(start,length).also { refreshedOn403=false }
             } catch(error: IOException) {
                 RequestScope.ensureActive()
-                if(!canSwitchAfter(error) || candidateIndex+1>=candidates.size) throw error
-                candidateIndex++
-                resetPrepared(); publishCandidate()
-                // Rebuild and match the resource on the replacement CDN before
-                // retrying the exact range. prepare() rejects different MP4s.
-                prepare()
+                if(canSwitchAfter(error) && candidateIndex+1<candidates.size) {
+                    candidateIndex++
+                    resetPrepared(); publishCandidate()
+                    // Rebuild and match the resource on the replacement CDN before
+                    // retrying the exact range. prepare() rejects different MP4s.
+                    prepare()
+                    continue
+                }
+                if(tryRefreshExpiredStream(error)) continue
+                throw error
             }
         }
     }

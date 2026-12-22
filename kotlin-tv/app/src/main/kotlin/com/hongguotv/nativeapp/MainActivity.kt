@@ -50,12 +50,23 @@ class MainActivity: Activity() {
             r.run()
         },name)
     }
-    private val networkCleanup=bgExecutor("hongguotv-net-cleanup")
     private val prefetchWorker=bgExecutor("hongguotv-prefetch")
     private val cachePrefetchWorker=bgExecutor("hongguotv-cache-ahead")
-    private var prefetchHttp: okhttp3.OkHttpClient?=null
-    private var cachePrefetchHttp: okhttp3.OkHttpClient?=null
-    private var playbackHttp: okhttp3.OkHttpClient?=null
+    private val prefetchHttp by lazy {
+        repository.http.newBuilder()
+            .connectTimeout(8,java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(15,java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(20,java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
+    private val cachePrefetchHttp by lazy {
+        repository.http.newBuilder()
+            .connectTimeout(8,java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(15,java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(25,java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
+    private val prefetchRepository by lazy { ContentRepository(prefetchHttp,playbackSession=PlaybackDeviceSession.shared) }
     private val preparedNext=PreparedSlot<RemoteVideo>({ android.os.SystemClock.elapsedRealtime() })
     private data class PreloadOwner(val key: String,val ticket: Long)
     private var prefetchMediaItem: MediaItem?=null
@@ -439,7 +450,7 @@ class MainActivity: Activity() {
             catalog=cached?.items ?: emptyList(); hasMore=cached?.hasMore ?: false; ranking=null; homeFromCache=cached!=null
             loadedPages=cached?.loadedPages ?: 1; catalogNotice=""; foundCount=0
         }
-        invalidatePage(); screen="catalog"; releaseCatalogViews(); val container=base()
+        invalidatePage(); cancelPrefetch(); screen="catalog"; releaseCatalogViews(); val container=base()
         if(foreground && library.isLoaded && !favoriteMonitor.running) main.post { if(foreground && screen=="catalog") favoriteMonitor.check() }
         val top=row().apply { setPadding(0,0,0,dp(8)) }
         val brand=row()
@@ -1227,6 +1238,32 @@ class MainActivity: Activity() {
         }
         episodes.forEachIndexed { i,v -> v.nextFocusLeftId=if(i%10==0) v.id else episodes[i-1].id; v.nextFocusRightId=if(i%10==9 || i==episodes.lastIndex) v.id else episodes[i+1].id; if(i>=10) v.nextFocusUpId=episodes[i-10].id; v.nextFocusDownId=if(i+10<episodes.size) episodes[i+10].id else v.id }
         if(focusEpisode) episodes.getOrNull((episodeIndex-group*20).coerceIn(0,episodes.lastIndex))?.requestFocus() else play.requestFocus()
+        prewarmDetailEpisode(data,if(watched) 0 else resumeIndex)
+    }
+    private fun prewarmDetailEpisode(data: Detail,targetIndex: Int) {
+        if(!foreground || screen!="detail" || targetIndex !in data.episodes.indices) return
+        if(networkMetered() || !networkAvailable()) return
+        val id=data.episodes[targetIndex]; val maxQuality=library.maxQuality; val key="$id:$maxQuality"
+        if(preparedNext.isFresh(key) || (prefetchJob?.isDone==false && prefetchedFor==key)) return
+        cancelPrefetch(); prefetchedFor=key
+        val ticket=preparedNext.begin(key)
+        val scope=RequestScope(); prefetchScope=scope
+        val cacheKey=playbackCacheKey(id,maxQuality)
+        prefetchJob=prefetchWorker.submit {
+            var remote: RemoteVideo?=null
+            try {
+                val prepared=scope.run {
+                    RemoteVideo(
+                        prefetchHttp,
+                        prefetchRepository.stream(id,maxQuality),
+                        playbackCache,
+                        cacheKey,
+                        refreshStream={ prefetchRepository.stream(id,maxQuality) },
+                    ).also { remote=it; it.prepare() }
+                }
+                if(!preparedNext.complete(ticket,key,prepared)) prepared.close()
+            } catch(_: Exception) { remote?.close() }
+        }
     }
     private fun playEpisode(index: Int,position: Long=0,autoplay: Boolean=true,recovering: Boolean=false) {
         updater.interrupt()
@@ -1236,21 +1273,21 @@ class MainActivity: Activity() {
         val reuse=screen=="player" && player!=null && playerView!=null && !recovering && !playError
         library.setWatched(data.series.id,false)
         val selectedIndex=index.coerceIn(0,data.episodes.lastIndex)
-        val prefetched=if(position==0L && !recovering) preparedNext.take("${data.episodes[selectedIndex]}:${library.maxQuality}") else null
-        val prefetchedSource=if(reuse && prefetched!=null && prefetchMediaItem?.mediaId==data.episodes[selectedIndex]) prefetchMediaItem?.let { preloadManager?.getMediaSource(it) } else null
-        val claimedHttp=if(prefetched!=null) prefetchHttp.also { prefetchHttp=null } else null
+        val prefetched=if(!recovering) preparedNext.take("${data.episodes[selectedIndex]}:${library.maxQuality}") else null
+        val prefetchedSource=if(reuse && position==0L && prefetched!=null && prefetchMediaItem?.mediaId==data.episodes[selectedIndex]) prefetchMediaItem?.let { preloadManager?.getMediaSource(it) } else null
         saveProgress(); library.flush(); invalidatePage(); favoriteMonitor.stop(); releaseCatalogViews()
         if(reuse) {
             cancelRecovery(); cancelPrefetch(keepMediaSource=prefetchedSource!=null); tvTools.close(); dismissModals()
             episodePanel?.dismiss(); episodePanel=null
             playerListener?.let { player?.removeListener(it) }; playerListener=null
-            player?.stop(); player?.clearMediaItems()
-            video?.close(); video=null; closeTransport(playbackHttp); playbackHttp=null
+            // Keep MediaCodec decoders warm across episode switches instead of tearing them down via stop().
+            if(prefetched==null) player?.pause()
+            video?.close(); video=null
             main.removeCallbacks(hideHud); cancelPendingSeek()
         } else releasePlayer()
         switchingSeason=false
         artwork.cancelPage(clearMemory=true)
-        playbackHttp=claimedHttp; video=prefetched
+        video=prefetched
         var firstReady=true; var firstFrame=true
         if(!recovering) recovery.reset()
         autoRecovery=false; readySince=0; startPosition=position.coerceAtLeast(0); requestedAutoplay=autoplay
@@ -1285,10 +1322,18 @@ class MainActivity: Activity() {
         syncMediaSession()
         val requestedId=data.episodes[episodeIndex]; val maxQuality=library.maxQuality; val ticket=generation
         val cacheKey=playbackCacheKey(requestedId,maxQuality)
-        work({ prefetched ?: RemoteVideo(repository.http,repository.stream(requestedId,maxQuality),playbackCache,cacheKey).prepare() }, { remote ->
+        work({
+            prefetched ?: RemoteVideo(
+                repository.http,
+                repository.stream(requestedId,maxQuality),
+                playbackCache,
+                cacheKey,
+                refreshStream={ repository.stream(requestedId,maxQuality) },
+            ).prepare()
+        }, { remote ->
             video=remote; quality=remote.info.quality
             val p=player ?: run {
-                val load=DefaultLoadControl.Builder().setBufferDurationsMs(15000,30000,1000,2000).setTargetBufferBytes(12*1024*1024).build()
+                val load=DefaultLoadControl.Builder().setBufferDurationsMs(15000,45000,500,1500).setTargetBufferBytes(16*1024*1024).build()
                 val renderers=androidx.media3.exoplayer.DefaultRenderersFactory(this).setEnableDecoderFallback(true)
                 // Shared builder keeps sample preloading and playback on the same allocator/looper.
                 val builder=DefaultPreloadManager.Builder(this) { _: Int -> DefaultPreloadManager.PreloadStatus.specifiedRangeLoaded(3000) }
@@ -1311,6 +1356,7 @@ class MainActivity: Activity() {
                 }
                 builder.buildExoPlayer().also {
                     player=it; playerView?.player=it
+                    it.setSeekParameters(androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC)
                     it.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),true)
                     it.setHandleAudioBecomingNoisy(true)
                 }
@@ -1367,7 +1413,7 @@ class MainActivity: Activity() {
             }
             playerListener=listener; p.addListener(listener)
             val source=prefetchedSource ?: videoSource(remote,requestedId)
-            p.setMediaSource(source); p.seekTo(position.coerceAtLeast(0)); p.prepare(); p.playWhenReady=foreground && requestedAutoplay && !pausedForLifecycle && episodePanel==null
+            p.setMediaSource(source,position.coerceAtLeast(0)); p.prepare(); p.playWhenReady=foreground && requestedAutoplay && !pausedForLifecycle && episodePanel==null
         }, { problem -> playerFailure(problem) })
     }
     private fun playbackCacheKey(id: String,quality: Int)="$id:$quality"
@@ -1375,15 +1421,10 @@ class MainActivity: Activity() {
     private fun preloadItem(id: String,key: String,ticket: Long)=videoItem(id).buildUpon().setTag(PreloadOwner(key,ticket)).build()
     private fun videoSource(remote: RemoteVideo,id: String)=videoSource(remote,videoItem(id))
     private fun videoSource(remote: RemoteVideo,item: MediaItem)=ProgressiveMediaSource.Factory { VideoDataSource(remote) }.createMediaSource(item)
-    private fun closeTransport(http: okhttp3.OkHttpClient?) {
-        if(http==null) return
-        // Closing an idle TLS connection can write close_notify; keep it off the UI thread.
-        networkCleanup.execute { http.dispatcher.cancelAll(); http.connectionPool.evictAll(); http.dispatcher.executorService.shutdown() }
-    }
     private fun cancelCachePrefetch(resetCompleted: Boolean=true) {
         cachePrefetchScope?.cancel(); cachePrefetchScope=null
         cachePrefetchJob?.cancel(true); cachePrefetchJob=null
-        closeTransport(cachePrefetchHttp); cachePrefetchHttp=null; cachePrefetchKey=""
+        cachePrefetchKey=""
         if(resetCompleted) cacheCompleteKey=""
     }
     private fun maybeCacheAhead() {
@@ -1394,18 +1435,17 @@ class MainActivity: Activity() {
         val data=detail ?: return; if(episodeIndex !in data.episodes.indices || remote.total<=0L) return
         val key=playbackCacheKey(data.episodes[episodeIndex],library.maxQuality)
         if(cacheCompleteKey==key) return
-        // Wait until ExoPlayer's own 15-30s playback buffer is healthy so background warming never
+        // Wait until ExoPlayer's own 15-45s playback buffer is healthy so background warming never
         // races with active decoding/buffering or creates duplicate downloads of initial segments.
         val pos=p.currentPosition; val dur=p.duration
         val bufferAhead=p.bufferedPosition-pos
         val nearFileEnd=dur>0L && p.bufferedPosition>=dur-1_500L
         if(pos<8_000L || (bufferAhead<14_000L && !nearFileEnd)) return
         val scope=RequestScope()
-        val http=cachePrefetchHttp ?: okhttp3.OkHttpClient.Builder().connectTimeout(8,java.util.concurrent.TimeUnit.SECONDS).readTimeout(15,java.util.concurrent.TimeUnit.SECONDS).callTimeout(25,java.util.concurrent.TimeUnit.SECONDS).build().also { cachePrefetchHttp=it }
         cachePrefetchScope=scope; cachePrefetchKey=key
         cachePrefetchJob=cachePrefetchWorker.submit {
             try {
-                val finished=scope.run { remote.warmAhead(http,maxBytes=4L*1024*1024,paceMs=45L) }
+                val finished=scope.run { remote.warmAhead(cachePrefetchHttp,maxBytes=4L*1024*1024,paceMs=45L) }
                 if(finished) cacheCompleteKey=key
             } catch(error: Exception) {
                 if(!error.message.orEmpty().contains("取消",ignoreCase=true)) android.util.Log.w("HongguoTV","Playback cache prefetch skipped",error)
@@ -1418,7 +1458,7 @@ class MainActivity: Activity() {
         if(!keepMediaSource) preloadManager?.reset()
         prefetchScope?.cancel(); prefetchScope=null
         preparedNext.clear(); prefetchJob?.cancel(true); prefetchJob=null
-        closeTransport(prefetchHttp); prefetchHttp=null; prefetchedFor=""; prefetchMediaItem=null
+        prefetchedFor=""; prefetchMediaItem=null
     }
     private fun maybePrefetch() {
         maybeCacheAhead()
@@ -1445,14 +1485,18 @@ class MainActivity: Activity() {
         cancelPrefetch(); prefetchedFor=key; prefetchAttemptAt=now; prefetchAttempts++
         val ticket=preparedNext.begin(key)
         val playbackTicket=generation
-        val http=okhttp3.OkHttpClient.Builder().connectTimeout(8,java.util.concurrent.TimeUnit.SECONDS).readTimeout(15,java.util.concurrent.TimeUnit.SECONDS).callTimeout(20,java.util.concurrent.TimeUnit.SECONDS).build()
-        val source=ContentRepository(http,playbackSession=PlaybackDeviceSession.shared); prefetchHttp=http
         val scope=RequestScope(); prefetchScope=scope
         prefetchJob=prefetchWorker.submit {
             var remote: RemoteVideo?=null
             try {
                 val prepared=scope.run {
-                    RemoteVideo(http,source.stream(id,quality),playbackCache,playbackCacheKey(id,quality)).also { remote=it; it.warm() }
+                    RemoteVideo(
+                        prefetchHttp,
+                        prefetchRepository.stream(id,quality),
+                        playbackCache,
+                        playbackCacheKey(id,quality),
+                        refreshStream={ prefetchRepository.stream(id,quality) },
+                    ).also { remote=it; it.warm() }
                 }
                 if(preparedNext.complete(ticket,key,prepared)) main.post {
                     if(foreground && generation==playbackTicket && player===p && prefetchedFor==key && preparedNext.isFresh(ticket,key)) {
@@ -1725,7 +1769,6 @@ class MainActivity: Activity() {
         main.removeCallbacks(hideHud); cancelPendingSeek()
         playerListener?.let { player?.removeListener(it) }; playerListener=null
         video?.close(); video=null; playerView?.player=null; playerView=null; player?.release(); player=null; playbackReady=false; transportPlay=null; sleepButton=null
-        closeTransport(playbackHttp); playbackHttp=null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
     private fun returnToDetail(forceDetail: Boolean=false) {
@@ -1842,7 +1885,7 @@ class MainActivity: Activity() {
         if(::danmaku.isInitialized) danmaku.destroy()
         favoriteMonitor.destroy(); tvTools.destroy(); updater.destroy(); saveProgress(); releasePlayer(); account.close(); library.close()
         artwork.close(); releaseCatalogViews(); mediaSession.release(); main.removeCallbacksAndMessages(null)
-        io.shutdownNow(); prefetchWorker.shutdownNow(); cachePrefetchWorker.shutdownNow(); networkCleanup.shutdown()
+        io.shutdownNow(); prefetchWorker.shutdownNow(); cachePrefetchWorker.shutdownNow()
         Thread({ repository.http.dispatcher.cancelAll(); repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown() },"hongguotv-network-cleanup").start()
         super.onDestroy()
     }

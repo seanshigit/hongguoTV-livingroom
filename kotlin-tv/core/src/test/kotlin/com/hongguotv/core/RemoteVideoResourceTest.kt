@@ -126,4 +126,35 @@ class RemoteVideoResourceTest {
             assertTrue(it.info.url.endsWith("/backup"))
         }
     }
+
+    @Test fun expired403UrlRefreshesStreamSeamlesslyForSameMp4() {
+        val red = video("red")
+        var refreshes = 0
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val range = requireNotNull(request.header("Range")).removePrefix("bytes=").split('-').map(String::toInt)
+            val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("test")
+            if (request.url.encodedPath == "/expired" && range[0] > 0) {
+                response.code(403).body(byteArrayOf().toResponseBody()).build()
+            } else {
+                val end = minOf(range[1], red.lastIndex)
+                response.code(206).header("Content-Range", "bytes ${range[0]}-$end/${red.size}")
+                    .body(red.copyOfRange(range[0], end + 1).toResponseBody()).build()
+            }
+        }.build()
+        RemoteVideo(
+            http,
+            StreamInfo("https://example.test/expired", null, "1080P"),
+            refreshStream = {
+                refreshes++
+                StreamInfo("https://example.test/fresh", null, "1080P")
+            },
+        ).use {
+            it.prepare()
+            assertArrayEquals(red.copyOf(4096), it.read(0, 4096))
+            assertArrayEquals(red.copyOfRange(300000, 300128), it.read(300000, 128))
+            assertEquals(1, refreshes)
+            assertTrue(it.info.url.endsWith("/fresh"))
+        }
+    }
 }

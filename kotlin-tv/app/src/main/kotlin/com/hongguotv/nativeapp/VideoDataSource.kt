@@ -27,7 +27,8 @@ class VideoDataSource(private val video: RemoteVideo): BaseDataSource(true) {
         if(offset>=buffer.size) {
             // Align the initial read at offset 0 with RemoteVideo.prepare()'s 256 KB in-memory prefix
             // so ExoPlayer parses moov and decodes the first frame in 0ms without blocking on a second Range request.
-            val chunk=if(position==0L && remaining>256*1024L) 256*1024L else 512*1024L
+            // Subsequent sequential reads use 1 MB chunks to halve HTTP Range round-trips on high-bitrate 1080P streams.
+            val chunk=if(position==0L && remaining>256*1024L) 256*1024L else 1024*1024L
             buffer=video.read(position,minOf(chunk,remaining).toInt()); offset=0
         }
         if(buffer.isEmpty()) throw java.io.EOFException("视频分段意外结束")

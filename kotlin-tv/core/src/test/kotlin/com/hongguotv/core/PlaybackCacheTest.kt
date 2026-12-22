@@ -95,4 +95,29 @@ class PlaybackCacheTest {
         assertEquals(listOf("100002", "100001"), idx.history().map { it.series.id })
         assertEquals(17_000L, idx.progress("100002")?.position)
     }
+
+    @Test fun writeAsyncIsImmediatelyReadableAndPersistsToDisk() {
+        val directory = Files.createTempDirectory("hongguotv-playback-cache-async").toFile()
+        try {
+            val cache = PlaybackCache(directory, 1024)
+            val first = ByteArray(16) { (it + 3).toByte() }
+            val second = ByteArray(16) { (it + 40).toByte() }
+            cache.writeAsync("episode:1080", 0, first)
+            cache.writeAsync("episode:1080", 16, second)
+            // Must be immediately visible before the background writer finishes.
+            assertEquals(32L, cache.contiguousEnd("episode:1080"))
+            assertArrayEquals(first + second, cache.read("episode:1080", 0, 32))
+
+            // Wait briefly for daemon writer to flush to disk and verify reload persistence.
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (System.currentTimeMillis() < deadline && cache.stats().bytes < 32L) {
+                Thread.sleep(15)
+            }
+            assertEquals(32L, cache.stats().bytes)
+            val reloaded = PlaybackCache(directory, 1024)
+            assertArrayEquals(first + second, reloaded.read("episode:1080", 0, 32))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
 }
