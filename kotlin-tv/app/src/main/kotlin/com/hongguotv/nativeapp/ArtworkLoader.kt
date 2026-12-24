@@ -17,6 +17,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.lang.ref.WeakReference
 import java.util.PriorityQueue
 import java.util.WeakHashMap
@@ -33,6 +34,50 @@ class ArtworkLoader(context: Context) {
         const val PRIORITY_PREFETCH = 2
         private const val MAX_PENDING = 32
         private const val MAX_BYTES = 4 * 1024 * 1024
+
+        internal fun readBoundedArtwork(
+            input: InputStream,
+            contentLength: Long,
+            maxBytes: Int,
+            cancelled: () -> Boolean,
+        ): ByteArray? {
+            if (maxBytes <= 0 || contentLength > maxBytes || cancelled()) return null
+            if (contentLength in 1..maxBytes) {
+                val expected = contentLength.toInt()
+                val exact = ByteArray(expected)
+                var total = 0
+                while (total < expected) {
+                    if (cancelled()) return null
+                    val count = input.read(exact, total, expected - total)
+                    if (count < 0) return exact.copyOf(total)
+                    total += count
+                }
+                if (cancelled()) return null
+                val extra = input.read()
+                if (extra < 0) return exact
+                if (total + 1 > maxBytes) return null
+                val overflow = ByteArrayOutputStream(minOf(maxBytes, expected + 8192))
+                overflow.write(exact, 0, total)
+                overflow.write(extra)
+                val buffer = ByteArray(8192)
+                while (!cancelled()) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    if (overflow.size() + count > maxBytes) return null
+                    overflow.write(buffer, 0, count)
+                }
+                return if (cancelled()) null else overflow.toByteArray()
+            }
+            val out = ByteArrayOutputStream(minOf(maxBytes, 32 * 1024))
+            val buffer = ByteArray(8192)
+            while (!cancelled()) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                if (out.size() + count > maxBytes) return null
+                out.write(buffer, 0, count)
+            }
+            return if (cancelled()) null else out.toByteArray()
+        }
     }
 
     private data class Key(val url: String, val width: Int, val height: Int)
@@ -273,18 +318,10 @@ class ArtworkLoader(context: Context) {
             call.execute().use { response ->
                 val body = response.body ?: return null
                 if (!response.isSuccessful || body.contentLength() > MAX_BYTES) return null
-                val out = ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                body.byteStream().use { input ->
-                    while (!job.cancelled) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        if (out.size() + count > MAX_BYTES) return null
-                        out.write(buffer, 0, count)
-                    }
-                }
-                if (job.cancelled) return null
-                out.toByteArray().also { disk.put(job.key.url, it) }
+                val downloaded = body.byteStream().use { input ->
+                    readBoundedArtwork(input, body.contentLength(), MAX_BYTES) { job.cancelled }
+                } ?: return null
+                downloaded.also { disk.put(job.key.url, it) }
             }
         }
         if (job.cancelled) return null
@@ -299,7 +336,8 @@ class ArtworkLoader(context: Context) {
         var sample = 1
         while (bounds.outWidth / (sample * 2) >= width && bounds.outHeight / (sample * 2) >= height) sample *= 2
         if ((bounds.outWidth / sample).toLong() * (bounds.outHeight / sample) > (if (lowRam) 2 else 4) * 1024 * 1024) return null
-        val options = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888 }
+        val preferredConfig = if (bounds.outMimeType == "image/jpeg") Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        val options = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = preferredConfig }
         val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
         if (job.cancelled) { decoded.recycle(); return null }
         // Let HWUI GPU scale posters within 2x of target pixel area, keeping LruCache memory bounded

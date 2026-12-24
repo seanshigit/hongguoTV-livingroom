@@ -14,7 +14,10 @@ import java.util.concurrent.TimeUnit
 
 internal fun JSONArray.objects() = (0 until length()).mapNotNull { optJSONObject(it) }
 internal fun JSONObject.str(key: String) = if (isNull(key)) "" else optString(key, "").trim()
-internal fun cleanUrl(s: String) = s.replace("\\/","/").replace("\\u002F","/",ignoreCase=true).replace("\\u0026","&").replace("&amp;","&")
+internal fun cleanUrl(s: String): String {
+    if ('\\' !in s && '&' !in s) return s
+    return s.replace("\\/","/").replace("\\u002F","/",ignoreCase=true).replace("\\u0026","&").replace("&amp;","&")
+}
 data class Series(val id: String, val title: String, val cover: String = "", val description: String = "", val badge: String = "", val tags: String = "") {
     fun toJson() = JSONObject().put("id",id).put("title",title).put("cover",cover).put("description",description).put("badge",badge).put("tags",tags)
     companion object { fun fromJson(o: JSONObject) = Series(o.str("id"),o.str("title"),o.str("cover"),o.str("description"),o.str("badge"),o.str("tags")) }
@@ -89,11 +92,19 @@ class ContentRepository(
         val action={ RequestScope.execute(client.newCall(built)) { response ->
             if (!response.isSuccessful) throw HttpStatusException(response.code,response.header("Retry-After"),"内容请求失败（HTTP ${response.code}）")
             val body = response.body ?: throw IOException("内容响应为空")
-            if (body.contentLength() > 16*1024*1024) throw IOException("内容响应过大")
-            val input=body.byteStream(); val out=java.io.ByteArrayOutputStream(); val buffer=ByteArray(8192)
-            while(out.size()<=16*1024*1024) { val n=input.read(buffer); if(n<0) break; out.write(buffer,0,n) }; val bytes=out.toByteArray()
-            if(bytes.size > 16*1024*1024) throw IOException("内容响应过大")
-            val result=String(bytes,Charsets.UTF_8)
+            val maxBytes = 16*1024*1024
+            val contentLength = body.contentLength()
+            if (contentLength > maxBytes) throw IOException("内容响应过大")
+            val result=if (contentLength in 1..maxBytes.toLong()) {
+                val bytes=readBoundedBytes(body.byteStream(),contentLength,maxBytes)
+                if(bytes.size > maxBytes) throw IOException("内容响应过大")
+                String(bytes,Charsets.UTF_8)
+            } else {
+                val out=DirectByteArrayOutputStream(32*1024); val input=body.byteStream(); val buffer=ByteArray(8192)
+                while(out.size()<=maxBytes) { val n=input.read(buffer,0,minOf(buffer.size,maxBytes+1-out.size())); if(n<0) break; out.write(buffer,0,n) }
+                if(out.size() > maxBytes) throw IOException("内容响应过大")
+                out.toUtf8String()
+            }
             val retryAfter=response.header("Retry-After")
             if(honorEmptyBackoff && result.isBlank() && !retryAfter.isNullOrBlank())
                 throw HttpStatusException(response.code,retryAfter,"播放服务暂时要求稍后重试")
@@ -108,7 +119,7 @@ class ContentRepository(
         val tags=o.optJSONArray("tags") ?: o.optJSONArray("category_list") ?: JSONArray()
         return Series(o.str("series_id"),o.str("series_name").ifEmpty { o.str("series_title").ifEmpty { item.str("name") } },cleanUrl(o.str("series_cover")),o.str("series_intro"),o.str("episode_right_text").ifEmpty { if(count>0) "全 ${count} 集" else "" },(0 until minOf(tags.length(),5)).joinToString(" · ") { tags.optJSONObject(it)?.str("name") ?: tags.optString(it) })
     }
-    private fun valid(rows: List<Series>) = rows.filter { it.id.matches(Regex("[0-9]{1,30}")) && it.title.isNotBlank() }.distinctBy { it.id }
+    private fun valid(rows: List<Series>) = rows.filter { isNumericId(it.id) && it.title.isNotBlank() }.distinctBy { it.id }
     fun comicRanking(page: Int = 1): CatalogPage {
         require(page in 1..MAX_CATALOG_PAGES)
         return ComicRank.parse(text("$site/rank/hot-comic-drama?page=$page"),page)
@@ -128,7 +139,7 @@ class ContentRepository(
         val section=data.optJSONObject("category_page") ?: data.optJSONObject("category_$") ?: throw IOException("首页数据结构已变化")
         val selectors=section.optJSONArray("selectorList")?.objects()?.flatMap { row ->
             row.optJSONArray("items")?.objects().orEmpty().mapNotNull { item ->
-                item.str("selector_item_id").takeIf { it.matches(Regex("[a-z0-9-]+")) }
+                item.str("selector_item_id").takeIf { it.isNotEmpty() && it.matches(SLUG_PATTERN) }
             }
         }?.distinct().orEmpty()
         if(selectors.isNotEmpty()) categorySlugs[type]=selectors
@@ -462,9 +473,14 @@ class ContentRepository(
                     } } }
                     val count = video.optInt("episode_cnt")
                     val tags = video.str("sub_title").ifEmpty { video.str("category") }
+                    val cleanTitle = if ('<' !in title && '&' !in title && !title.contains("  ") && '\n' !in title && '\r' !in title && '\t' !in title) {
+                        title.trim()
+                    } else {
+                        org.jsoup.Jsoup.parse(title).text().trim()
+                    }
                     list += Series(
                         id,
-                        org.jsoup.Jsoup.parse(title).text().trim(),
+                        cleanTitle,
                         cleanUrl(video.str("cover").ifEmpty { video.str("cover_url").ifEmpty { video.str("series_cover") } }),
                         video.str("video_desc").ifEmpty { video.str("series_intro") },
                         if (count > 0) "全 $count 集" else video.str("rec_text"),
@@ -491,7 +507,7 @@ class ContentRepository(
         this is WebsitePageException || (this is HttpStatusException && (status == 403 || status == 444))
 
     private fun Series.listedEpisodeCount(): Int =
-        Regex("""全\s*(\d+)\s*集""").find(badge)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        LISTED_EPISODE_PATTERN.find(badge)?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
     fun detail(series: Series, force: Boolean = false): Detail = detail(series.id, series, force)
 
@@ -501,7 +517,7 @@ class ContentRepository(
      * with its exact `season_index`), or an empty list when [id] is a standalone single-season work.
      */
     fun seriesSeasons(id: String, force: Boolean = false): List<RelatedWork> {
-        require(id.matches(Regex("[0-9]{1,30}")))
+        require(isNumericId(id))
         if (!force) {
             synchronized(seriesSeasonsCache) {
                 seriesSeasonsCache[id]?.takeIf { clock() - it.first in 0..1_800_000L }?.second
@@ -586,7 +602,7 @@ class ContentRepository(
     }
 
     fun related(id: String, force: Boolean = false): List<RelatedWork> {
-        require(id.matches(Regex("[0-9]{1,30}")))
+        require(isNumericId(id))
         if (!force) {
             synchronized(relatedCache) {
                 relatedCache[id]?.takeIf { clock() - it.first in 0..1_800_000L }?.second
@@ -657,7 +673,7 @@ class ContentRepository(
     }
 
     private fun detail(id: String, selected: Series, force: Boolean = false): Detail {
-        require(id.matches(Regex("[0-9]{1,30}")))
+        require(isNumericId(id))
         val minExpected = selected.listedEpisodeCount()
         if (!force) {
             synchronized(detailCache) {
@@ -722,7 +738,7 @@ class ContentRepository(
         }
     }
     private fun validEpisodeIds(ids: List<String>, expectedCount: Int): Boolean =
-        ids.isNotEmpty() && ids.size>=expectedCount && ids.distinct().size==ids.size && ids.all { it.matches(Regex("[0-9]{1,30}")) }
+        ids.isNotEmpty() && ids.size>=expectedCount && ids.distinct().size==ids.size && ids.all { isNumericId(it) }
 
     private fun directoryEpisodes(id: String, expectedCount: Int): List<String> {
         // The website can expose only preview tokens; keep its metadata and get the full ordered directory.
@@ -769,7 +785,7 @@ class ContentRepository(
         val rows=(video.optJSONArray("video_list") ?: throw IOException("备用分集列表为空")).objects().sortedBy { it.optInt("vid_index") }
         if(rows.isEmpty() || video.optInt("episode_cnt")!=rows.size || rows.withIndex().any { (index,row) -> row.optInt("vid_index")!=index+1 || row.str("series_id")!=id }) throw IOException("备用分集数据不完整")
         val episodes=rows.map { it.str("vid") }
-        if(episodes.any { !it.matches(Regex("[0-9]{1,30}")) } || episodes.distinct().size!=episodes.size) throw IOException("备用分集数据异常")
+        if(episodes.any { !isNumericId(it) } || episodes.distinct().size!=episodes.size) throw IOException("备用分集数据异常")
         return Detail(series,episodes)
     }
     fun stream(id: String, maxQuality: Int = 1080): StreamInfo {
@@ -785,7 +801,7 @@ class ContentRepository(
         throw failure ?: IOException("没有播放资源")
     }
     private fun streamOnce(id: String, maxQuality: Int): StreamInfo {
-        require(id.matches(Regex("[0-9]{1,30}")))
+        require(isNumericId(id))
         val identity=playbackSession.freshProfile(http)
         val get=playbackRequest(identity,id)
         val model=try {
@@ -937,7 +953,7 @@ class ContentRepository(
         val entries=videoList.keys().asSequence().mapNotNull { k -> videoList.optJSONObject(k)?.let { k to it } }.toList()
         fun incompatible(item: JSONObject): Boolean {
             val codec=listOf(item.str("codec_type"),item.str("gear_des_key"),item.optJSONObject("video_meta")?.str("codec_type").orEmpty()).joinToString(" ").lowercase()
-            return codec.contains("bytevc2") || Regex("(^|[^a-z0-9])bvc2([^a-z0-9]|$)").containsMatchIn(codec)
+            return codec.contains("bytevc2") || BVC2_PATTERN.containsMatchIn(codec)
         }
         val compatible=entries.filterNot { incompatible(it.second) }
         val byteVc2Only=entries.isNotEmpty() && compatible.isEmpty() && entries.size==videoList.length() &&
@@ -1029,6 +1045,10 @@ class ContentRepository(
         ))
     }
     companion object {
+        private val SLUG_PATTERN = Regex("[a-z0-9-]+")
+        private val LISTED_EPISODE_PATTERN = Regex("""全\s*(\d+)\s*集""")
+        private val BVC2_PATTERN = Regex("(^|[^a-z0-9])bvc2([^a-z0-9]|$)")
+        private val QUALITY_PATTERN = Regex("2160|1440|1080|720|576|540|480|360")
         fun extractRouter(html: String): JSONObject {
             val marker=html.indexOf("_ROUTER_DATA"); if(marker<0) throw WebsitePageException()
             val first=html.indexOf('{',marker); if(first<0) throw IOException("页面数据格式错误")
@@ -1040,6 +1060,6 @@ class ContentRepository(
             }
             throw IOException("页面数据不完整")
         }
-        fun qualityNumber(value: String): Int = Regex("2160|1440|1080|720|576|540|480|360").find(value)?.value?.toInt() ?: mapOf("1920" to 1080,"1280" to 720,"1024" to 576,"854" to 480,"640" to 360)[value] ?: value.toIntOrNull() ?: 0
+        fun qualityNumber(value: String): Int = QUALITY_PATTERN.find(value)?.value?.toInt() ?: mapOf("1920" to 1080,"1280" to 720,"1024" to 576,"854" to 480,"640" to 360)[value] ?: value.toIntOrNull() ?: 0
     }
 }

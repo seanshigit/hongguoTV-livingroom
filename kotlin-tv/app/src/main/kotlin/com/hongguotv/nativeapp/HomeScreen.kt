@@ -14,8 +14,8 @@ import com.hongguotv.core.Series
 class SeriesPreview(context: Context,compact: Boolean=false,metadata: Boolean=true): LinearLayout(context) {
     private fun label(size: Float,color: Int)=TextView(context).apply { textSize=size; setTextColor(color); includeFontPadding=false }
     private val title=label(if(compact) 20f else 25f,TvStyle.text).apply { minLines=1; maxLines=1; ellipsize=TextUtils.TruncateAt.END; typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL) }
-    private val meta=label(if(compact) 12f else 13f,TvStyle.muted).apply { visibility=if(metadata) VISIBLE else GONE; minLines=1; maxLines=1; ellipsize=TextUtils.TruncateAt.END }
-    private val description=label(13f,TvStyle.muted).apply { minLines=2; maxLines=2; ellipsize=TextUtils.TruncateAt.END }
+    private val meta=label(TvStyle.TEXT_META_SP,TvStyle.muted).apply { visibility=if(metadata) VISIBLE else GONE; minLines=1; maxLines=1; ellipsize=TextUtils.TruncateAt.END }
+    private val description=label(TvStyle.TEXT_META_SP,TvStyle.muted).apply { minLines=2; maxLines=2; ellipsize=TextUtils.TruncateAt.END }
     init {
         orientation=HORIZONTAL; gravity=Gravity.CENTER_VERTICAL
         val dp=resources.displayMetrics.density
@@ -58,11 +58,11 @@ class HomeScreen(
     private fun label(value: String,size: Float,color: Int=TvStyle.text)=TextView(context).apply { text=value; textSize=size; setTextColor(color); includeFontPadding=false }
     private val railScroll=ScrollView(context).apply { isVerticalScrollBarEnabled=false }
     private val rail=LinearLayout(context).apply { orientation=VERTICAL }
-    private val channelHeading=label("题材频道",13f,TvStyle.muted).apply { setPadding(dp(10),dp(4),0,dp(10)) }
+    private val channelHeading=label("题材频道",TvStyle.TEXT_META_SP,TvStyle.muted).apply { setPadding(dp(10),dp(4),0,dp(10)) }
     private val side=LinearLayout(context).apply { orientation=VERTICAL }
     private val pane=LinearLayout(context).apply { orientation=VERTICAL }
     private val heading=label("热门发现",20f).apply { typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL); maxLines=1; ellipsize=TextUtils.TruncateAt.END }
-    private val count=label("",12f,TvStyle.muted)
+    private val count=label("",TvStyle.TEXT_META_SP,TvStyle.muted)
     private val scroll=ScrollView(context).apply { isVerticalScrollBarEnabled=false; clipToPadding=false; setPadding(dp(2),dp(2),dp(2),dp(2)) }
     private val contents=LinearLayout(context).apply { orientation=VERTICAL }
     private val channels=linkedMapOf<String,TextView>()
@@ -75,16 +75,17 @@ class HomeScreen(
     private var revision=0
     private var footerMore: (() -> Unit)?=null
     private val footer=LinearLayout(context).apply { orientation=VERTICAL; setPadding(0,dp(6),0,0) }
-    val refresh=label("正在更新热门…",12f,TvStyle.muted).apply {
+    val refresh=label("正在更新热门…",TvStyle.TEXT_META_SP,TvStyle.muted).apply {
         id=View.generateViewId(); tag="home:refresh"; isFocusable=true; isFocusableInTouchMode=true
-        maxLines=3; ellipsize=TextUtils.TruncateAt.END; minHeight=dp(36); gravity=Gravity.CENTER_VERTICAL
-        setPadding(dp(10),dp(6),dp(10),dp(6)); background=TvStyle.card(context,false)
-        setOnFocusChangeListener { _,f -> background=TvStyle.card(context,f) }
+        maxLines=3; ellipsize=TextUtils.TruncateAt.END; minHeight=dp(TvStyle.MIN_TARGET_DP); gravity=Gravity.CENTER_VERTICAL
+        setPadding(dp(10),dp(6),dp(10),dp(6)); background=TvStyle.cardBackground(context)
+        setOnFocusChangeListener { _,f -> TvStyle.applyFocusElevation(this,f) }
     }
-    private val moreButton=label("更多热门 ›",13f).apply {
+    private val moreButton=label("更多热门 ›",TvStyle.TEXT_META_SP).apply {
         id=View.generateViewId(); tag="home:more"; isFocusable=true; isFocusableInTouchMode=true
-        setPadding(dp(10),dp(8),dp(10),dp(8)); background=TvStyle.card(context,false)
-        setOnFocusChangeListener { _,f -> background=TvStyle.card(context,f) }; setOnClickListener { footerMore?.invoke() }
+        minHeight=dp(TvStyle.MIN_TARGET_DP); gravity=Gravity.CENTER_VERTICAL
+        setPadding(dp(10),dp(8),dp(10),dp(8)); background=TvStyle.cardBackground(context)
+        setOnFocusChangeListener { _,f -> TvStyle.applyFocusElevation(this,f) }; setOnClickListener { footerMore?.invoke() }
     }
     init {
         orientation=HORIZONTAL; clipChildren=false
@@ -125,11 +126,13 @@ class HomeScreen(
         if(this.shelves.none { it.key==active }) active=this.shelves.firstOrNull()?.key ?: "hot"
         rail.removeAllViews(); channels.clear()
         this.shelves.forEach { shelf ->
-            val button=label(shelf.title,14f).apply {
+            val button=label(shelf.title,TvStyle.TEXT_META_SP).apply {
                 id=View.generateViewId(); tag="channel:${shelf.key}"; isFocusable=true; isFocusableInTouchMode=true
                 minHeight=dp(42); maxLines=2; gravity=Gravity.CENTER_VERTICAL; setPadding(dp(10),dp(8),dp(8),dp(8))
+                background=TvStyle.interactiveBackground(context,normalFill=TvStyle.background,selectedFill=TvStyle.selected,focusedFill=TvStyle.raised,radiusDp=8)
+                setTextColor(TvStyle.surfaceFocusTextColor())
                 contentDescription="${shelf.title}，${shelf.entries.size} 部，确认切换频道"
-                setOnFocusChangeListener { _,_ -> paintChannels() }
+                setOnFocusChangeListener { _,f -> TvStyle.applyFocusElevation(this,f); paintChannels() }
                 setOnClickListener { if(active!=shelf.key) { saveChannel(); active=shelf.key; showChannel(false) }; paintChannels() }
                 setOnKeyListener { _,key,event ->
                     if(key==KeyEvent.KEYCODE_DPAD_RIGHT) { if(event.action==KeyEvent.ACTION_DOWN) enterContent(); true } else false
@@ -156,8 +159,6 @@ class HomeScreen(
     private fun paintChannels() {
         channels.forEach { (key,v) ->
             v.isSelected=key==active
-            v.background=TvStyle.shape(context,if(v.hasFocus()) TvStyle.raised else if(key==active) 0xFF30201D.toInt() else TvStyle.background,if(v.hasFocus()) TvStyle.accent else android.graphics.Color.TRANSPARENT,8)
-            v.setTextColor(if(key==active) TvStyle.accent else TvStyle.text)
             v.setTypeface(null,if(key==active || v.hasFocus()) Typeface.BOLD else Typeface.NORMAL)
         }
     }
@@ -175,11 +176,11 @@ class HomeScreen(
             val line=LinearLayout(context).apply { orientation=HORIZONTAL; gravity=Gravity.TOP }
             items.forEachIndexed { column,entry ->
                 val key=if(entry!=null) "$active:${entry.series.id}" else "$active:more"
-                val view=LinearLayout(context).apply { orientation=VERTICAL; id=View.generateViewId(); tag=key; isFocusable=true; isFocusableInTouchMode=true; setPadding(dp(3),dp(3),dp(3),dp(6)); background=TvStyle.card(context,false) }
-                val image=entry?.let { ImageView(context).apply { scaleType=ImageView.ScaleType.FIT_CENTER; background=TvStyle.shape(context,TvStyle.surface,radius=6); clipToOutline=true; importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO } }
+                val view=LinearLayout(context).apply { orientation=VERTICAL; id=View.generateViewId(); tag=key; isFocusable=true; isFocusableInTouchMode=true; setPadding(dp(3),dp(3),dp(3),dp(6)); background=TvStyle.cardBackground(context) }
+                val image=entry?.let { ImageView(context).apply { scaleType=ImageView.ScaleType.FIT_CENTER; background=TvStyle.shape(context,TvStyle.surface,radius=TvStyle.RADIUS_SM,borderDp=0); clipToOutline=true; importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO } }
                 view.addView(image ?: label("›",36f).apply { gravity=Gravity.CENTER },LayoutParams(-1,((width-dp(6))/TvStyle.POSTER_ASPECT).toInt()))
                 view.addView(label(entry?.series?.title ?: "查看全部",14f).apply { minLines=2; maxLines=2; ellipsize=TextUtils.TruncateAt.END; setPadding(dp(2),dp(5),dp(2),0); typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL) })
-                view.addView(label(entry?.label ?: shelf?.title.orEmpty(),12f,TvStyle.muted).apply { minLines=1; maxLines=1; ellipsize=TextUtils.TruncateAt.END; setPadding(dp(2),dp(2),0,0) })
+                view.addView(label(entry?.label ?: shelf?.title.orEmpty(),TvStyle.TEXT_BADGE_SP,TvStyle.muted).apply { minLines=1; maxLines=1; ellipsize=TextUtils.TruncateAt.END; setPadding(dp(2),dp(2),0,0) })
                 if(entry?.progress!=null) view.addView(ProgressBar(context,null,android.R.attr.progressBarStyleHorizontal).apply { max=100; progress=entry.progress; progressTintList=android.content.res.ColorStateList.valueOf(TvStyle.accent) },LayoutParams(-1,dp(3)).apply { topMargin=dp(3) })
                 val card=Card(key,view,image,entry); cards+=card
                 view.contentDescription=entry?.let { "${shelf?.title}，${it.series.title}，${it.label}，${if(it.resume) "确认继续观看" else "确认查看剧集"}" } ?: "查看全部${shelf?.title}"
@@ -193,7 +194,7 @@ class HomeScreen(
                     }
                 }
                 view.setOnFocusChangeListener { _,f ->
-                    view.background=TvStyle.card(context,f)
+                    TvStyle.applyFocusElevation(view,f)
                     view.animate().cancel(); view.animate().alpha(if(f) 1f else .94f).setDuration(100).start()
                     if(f) {
                         lastFocus=key; remember(key); entry?.let { selected(it.series,it.label) }

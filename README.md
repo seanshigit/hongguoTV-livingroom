@@ -48,7 +48,7 @@
 
 ## 🚀 快速安装与升级
 
-> 当前源码版本：**`0.14.40-local`**（`versionCode 55`），默认包名 `com.hongguotv.nativeapp`，最低支持 **Android 8.0（API 26）**。
+> 当前源码版本：**`0.14.41-local`**（`versionCode 56`），默认包名 `com.hongguotv.nativeapp`，最低支持 **Android 8.0（API 26）**。
 
 ### 方式一：电视 / 盒子直接安装（推荐）
 1. 前往 [GitHub Releases 最新版本页面](https://github.com/seanshigit/hongguoTV-livingroom/releases/latest) 下载最新 `hongguotv-*-android8.apk`。

@@ -178,4 +178,47 @@ class MediaCryptoTest {
             MediaCrypto.prepare(withOffsetClear, key)
         }
     }
+
+    @Test fun bitwiseByteHelpersMatchByteBufferAndEnforceStrictBounds() {
+        val sampleInts = intArrayOf(0, 1, -1, Int.MIN_VALUE, Int.MAX_VALUE, 0x01234567, 0x89ABCDEF.toInt())
+        for (v in sampleInts) {
+            val expectedLe = ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(v).array()
+            val expectedBe = ByteBuffer.allocate(4).order(java.nio.ByteOrder.BIG_ENDIAN).putInt(v).array()
+            assertArrayEquals(expectedLe, le32(v))
+            assertArrayEquals(expectedBe, be32(v))
+            assertEquals(v, expectedLe.i32(0, little = true))
+            assertEquals(v, expectedBe.i32(0, little = false))
+            assertEquals(v.toLong() and 0xFFFFFFFFL, expectedBe.u32(0))
+        }
+        val sampleLongs = longArrayOf(0L, 1L, -1L, Long.MIN_VALUE, Long.MAX_VALUE, 0x0123456789ABCDEFL, -0x123456789ABCDEF0L)
+        for (v in sampleLongs) {
+            val expectedLe = ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN).putLong(v).array()
+            val expectedBe = ByteBuffer.allocate(8).order(java.nio.ByteOrder.BIG_ENDIAN).putLong(v).array()
+            assertArrayEquals(expectedLe, le64(v))
+            assertEquals(v, expectedLe.i64(0, little = true))
+            assertEquals(v, expectedBe.i64(0, little = false))
+        }
+        val small = ByteArray(7)
+        assertThrows(IndexOutOfBoundsException::class.java) { small.i32(-1) }
+        assertThrows(IndexOutOfBoundsException::class.java) { small.i32(4) }
+        assertThrows(IndexOutOfBoundsException::class.java) { small.i32(Int.MAX_VALUE) }
+        assertThrows(IndexOutOfBoundsException::class.java) { small.u32(4) }
+        assertThrows(IndexOutOfBoundsException::class.java) { small.i64(0) }
+        assertThrows(IndexOutOfBoundsException::class.java) { small.i64(-1) }
+
+        assertTrue(isNumericId("0"))
+        assertTrue(isNumericId("123456789012345678901234567890"))
+        assertFalse(isNumericId(""))
+        assertFalse(isNumericId("12345", minLen = 6))
+        assertFalse(isNumericId("12a45"))
+        assertTrue(isPositiveNumericId("1"))
+        assertFalse(isPositiveNumericId("0"))
+        assertFalse(isPositiveNumericId("0123"))
+
+        val data = ByteArray(100) { it.toByte() }
+        assertArrayEquals(data, readBoundedBytes(data.inputStream(), 100L, 1024))
+        assertArrayEquals(data, readBoundedBytes(data.inputStream(), 200L, 1024))
+        assertArrayEquals(data, readBoundedBytes(data.inputStream(), -1L, 1024))
+        assertEquals(65, readBoundedBytes(data.inputStream(), 64L, 64).size)
+    }
 }

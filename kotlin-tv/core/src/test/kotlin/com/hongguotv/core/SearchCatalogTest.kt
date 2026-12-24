@@ -139,4 +139,32 @@ class SearchCatalogTest {
         assertEquals(60,shelves.flatMap { it.items }.size)
         assertEquals(60,shelves.flatMap { it.items }.map { it.id }.distinct().size)
     }
+
+    @Test fun preparedQueryRankingPreservesRelevanceTiersAndTieOrder() {
+        val candidates = listOf(
+            Series("t4-a", "无关故事A", description = "无匹配"),
+            Series("t3", "其他标题", description = "包含神医无双第2季彩蛋"),
+            Series("t2", "前传之神医无双第2季特别篇"),
+            Series("t1-season", "神医无双之归来第二季"),
+            Series("t1-prefix", "神医无双第2季完结版"),
+            Series("t0", "Ｓｈｅｎ神医无双第２季".replace("Ｓｈｅｎ", "")),
+            Series("t4-b", "无关故事B", description = "无匹配"),
+        )
+        val keyword = "神医无双第2季"
+        assertEquals(0, SearchCatalog.relevance(candidates[5], keyword))
+        assertEquals(1, SearchCatalog.relevance(candidates[3], keyword))
+        assertEquals(1, SearchCatalog.relevance(candidates[4], keyword))
+        assertEquals(2, SearchCatalog.relevance(candidates[2], keyword))
+        assertEquals(3, SearchCatalog.relevance(candidates[1], keyword))
+        assertEquals(4, SearchCatalog.relevance(candidates[0], keyword))
+
+        val search = SearchCatalog({ q, _, _ ->
+            if (q == keyword) CatalogPage(candidates, false) else CatalogPage(emptyList(), false)
+        })
+        val page = search.page(keyword, 1, ContentType.SHORT)
+        assertEquals(
+            listOf("t0", "t1-season", "t1-prefix", "t2", "t3", "t4-a", "t4-b"),
+            page.items.map { it.id },
+        )
+    }
 }

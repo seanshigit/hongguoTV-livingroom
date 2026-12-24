@@ -90,6 +90,7 @@ class SearchCatalog(
             session.supplementMore=result.hasMore && session.supplementPage<=MAX_CATALOG_PAGES
             if(result.hasMore && !session.supplementMore) notice="已达到公开片库安全分页上限，可换更具体的剧名继续查找"
         }
+        val pq=prepareQuery(keyword)
         if(page==1) {
             fun expandRelated(expanded: String): List<Series> =
                 if (supplement != null) {
@@ -105,10 +106,10 @@ class SearchCatalog(
                 } else {
                     load(expanded, 1, type).items
                 }
-            val season=seasonQuery(keyword)
+            val season=pq.season
             if(season!=null) {
                 val expansions=session.pending.mapNotNull { expandSeason(it,season) }
-                    .filter { normalized(it)!=normalized(keyword) }.distinct().take(3)
+                    .filter { normalized(it)!=pq.query }.distinct().take(3)
                 for(expanded in expansions) {
                     RequestScope.ensureActive()
                     val related=try { expandRelated(expanded) } catch(e: Exception) {
@@ -118,20 +119,31 @@ class SearchCatalog(
                     session.pending+=related.filter { matchesSeason(it,season) && session.seen.add(it.id) }
                 }
             } else {
-                val root=normalized(keyword)
+                val root=pq.query
                 for((expanded,target) in nextSeasonQueries(session.pending,root)) {
                     RequestScope.ensureActive()
                     val related=try { expandRelated(expanded) } catch(e: Exception) {
                         RequestScope.ensureActive()
                         continue
                     }
+                    val normExpanded=normalized(expanded)
                     session.pending.addAll(0,related.filter {
-                        matchesSeason(it,target) && normalized(it.title)==normalized(expanded) && session.seen.add(it.id)
+                        val normTitle=normalized(it.title)
+                        matchesSeasonNormalized(normTitle,target) && normTitle==normExpanded && session.seen.add(it.id)
                     })
                 }
             }
         }
-        session.pending.sortBy { relevance(it,keyword) }
+        if(session.pending.size>1) {
+            val buckets=Array(5) { ArrayList<Series>() }
+            for(item in session.pending) {
+                buckets[relevance(item,pq).coerceIn(0,4)].add(item)
+            }
+            session.pending.clear()
+            for(bucket in buckets) {
+                session.pending.addAll(bucket)
+            }
+        }
         val items=session.pending.take(24)
         session.pending.subList(0,items.size).clear()
         if(items.isEmpty() && (session.more || session.supplementMore)) notice="接口本批未返回新剧，下一页继续查找"
@@ -146,9 +158,46 @@ class SearchCatalog(
     }
 
     companion object {
-        private fun normalized(value: String)=Normalizer.normalize(value,Normalizer.Form.NFKC).lowercase(java.util.Locale.ROOT).filter { it.isLetterOrDigit() }
+        private fun normalized(value: String): String {
+            if (value.isEmpty()) return ""
+            var needsNfkc = false
+            var hasNonAsciiUpper = false
+            for (i in 0 until value.length) {
+                val c = value[i]
+                if (c.code >= 128) {
+                    if (c !in '\u4E00'..'\u9FFF' && c != '\u00B7' && c != '\u3001' && c != '\u3002') {
+                        needsNfkc = true
+                        break
+                    }
+                }
+            }
+            val nfkc = if (!needsNfkc || Normalizer.isNormalized(value, Normalizer.Form.NFKC)) {
+                value
+            } else {
+                Normalizer.normalize(value, Normalizer.Form.NFKC)
+            }
+            if (needsNfkc) {
+                for (i in 0 until nfkc.length) {
+                    val c = nfkc[i]
+                    if (c.code >= 128 && (c.isUpperCase() || c.isTitleCase())) {
+                        hasNonAsciiUpper = true
+                        break
+                    }
+                }
+            }
+            val lowered = if (hasNonAsciiUpper) nfkc.lowercase(java.util.Locale.ROOT) else nfkc
+            val sb = StringBuilder(lowered.length)
+            for (i in 0 until lowered.length) {
+                val ch = lowered[i]
+                if (ch.isLetterOrDigit()) {
+                    sb.append(if (ch in 'A'..'Z') (ch.code + 32).toChar() else ch)
+                }
+            }
+            return sb.toString()
+        }
         private val seasonPattern=Regex("第?([0-9一二三四五六七八九十百零〇两]{1,4})季")
         private data class SeasonQuery(val root: String,val number: Int)
+        private data class PreparedQuery(val query: String,val season: SeasonQuery?)
         private fun seasonNumber(value: String): Int? {
             value.toIntOrNull()?.let { return it.takeIf { n -> n in 1..999 } }
             val digits="零一二三四五六七八九"
@@ -162,22 +211,35 @@ class SearchCatalog(
             }
             return (total+current).takeIf { it in 1..999 }
         }
-        private fun seasonQuery(keyword: String): SeasonQuery? {
-            val text=normalized(keyword)
+        private fun seasonQueryFromNormalized(text: String): SeasonQuery? {
+            if(text.length<5 || text[text.lastIndex]!='季') return null
             val match=seasonPattern.findAll(text).lastOrNull()?.takeIf { it.range.last==text.lastIndex } ?: return null
             val root=text.substring(0,match.range.first).takeIf { it.length>=3 } ?: return null
             return SeasonQuery(root,seasonNumber(match.groupValues[1]) ?: return null)
         }
-        private fun matchesRoot(title: String,root: String): Boolean {
-            val value=normalized(title)
+        private fun prepareQuery(keyword: String): PreparedQuery {
+            val query=normalized(keyword)
+            return PreparedQuery(query,seasonQueryFromNormalized(query))
+        }
+        private fun matchesRootNormalized(value: String,root: String): Boolean {
             if(value.startsWith(root)) return true
-            return root.length>=4 && value.length>=root.length && root.indices.count { root[it]!=value[it] }<=1
+            if(root.length<4 || value.length<root.length) return false
+            var diff=0
+            for(i in 0 until root.length) {
+                if(root[i]!=value[i] && ++diff>1) return false
+            }
+            return true
         }
-        private fun matchesSeason(series: Series,season: SeasonQuery): Boolean {
-            val title=normalized(series.title)
-            val found=seasonPattern.findAll(title).lastOrNull()?.takeIf { it.range.last==title.lastIndex }
-            return matchesRoot(title,season.root) && found!=null && seasonNumber(found.groupValues[1])==season.number
+        private fun matchesRoot(title: String,root: String): Boolean =
+            matchesRootNormalized(normalized(title),root)
+        private fun matchesSeasonNormalized(title: String,season: SeasonQuery): Boolean {
+            if(title.isEmpty() || title[title.lastIndex]!='季') return false
+            if(!matchesRootNormalized(title,season.root)) return false
+            val found=seasonPattern.findAll(title).lastOrNull()?.takeIf { it.range.last==title.lastIndex } ?: return false
+            return seasonNumber(found.groupValues[1])==season.number
         }
+        private fun matchesSeason(series: Series,season: SeasonQuery): Boolean =
+            matchesSeasonNormalized(normalized(series.title),season)
         private fun expandSeason(series: Series,season: SeasonQuery): String? {
             if(!matchesRoot(series.title,season.root)) return null
             val match=seasonPattern.findAll(series.title).lastOrNull()?.takeIf { it.range.last==series.title.lastIndex } ?: return null
@@ -207,17 +269,19 @@ class SearchCatalog(
                 expandSeason(series,target)?.let { it to target }
             }
         }
-        fun relevance(series: Series,keyword: String): Int {
-            val title=normalized(series.title); val query=normalized(keyword)
+        private fun relevance(series: Series,pq: PreparedQuery): Int {
+            val query=pq.query
             if(query.isEmpty()) return 4
+            val title=normalized(series.title)
             return when {
                 title==query -> 0
-                seasonQuery(keyword)?.let { matchesSeason(series,it) }==true -> 1
+                pq.season!=null && matchesSeasonNormalized(title,pq.season) -> 1
                 title.startsWith(query) -> 1
                 title.contains(query) -> 2
-                normalized(series.tags+series.description).contains(query) -> 3
+                normalized(if(series.tags.isEmpty()) series.description else if(series.description.isEmpty()) series.tags else series.tags+series.description).contains(query) -> 3
                 else -> 4
             }
         }
+        fun relevance(series: Series,keyword: String): Int = relevance(series,prepareQuery(keyword))
     }
 }

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.core
 
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
@@ -13,14 +12,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal fun readCommentBytes(input: InputStream, limit: Int): ByteArray {
-    val output = ByteArrayOutputStream()
+    val output = DirectByteArrayOutputStream(minOf(limit, 32768).coerceAtLeast(1024))
     val buffer = ByteArray(8192)
     while (output.size() <= limit) {
         val count = input.read(buffer, 0, minOf(buffer.size, limit + 1 - output.size()))
         if (count < 0) break
         output.write(buffer, 0, count)
     }
-    return output.toByteArray()
+    return output.toExactByteArray()
 }
 
 /** Shared anonymous transport for read-only timed danmaku lists. Never accepts account credentials. */
@@ -92,7 +91,7 @@ class TimedComments(
     fun clearCache() = synchronized(cache) { cache.clear() }
 
     fun read(series: String, episode: String, start: Long, duration: Long, cursor: String = ""): JSONObject {
-        require(series.matches(Regex("[0-9]{6,30}")) && episode.matches(Regex("[0-9]{6,30}")))
+        require(isNumericId(series, minLen = 6) && isNumericId(episode, minLen = 6))
         require(start >= 0 && duration > start && duration <= 86400000)
         require(cursor.length <= 16384)
         val key = "$series/$episode/$start/$duration/$cursor"
@@ -129,6 +128,8 @@ class TimedComments(
     }
 
     companion object {
+        private val CONTROL_CHARS = Regex("[\\p{Cc}\\u2028\\u2029]")
+
         fun parse(
             result: JSONObject,
             series: String,
@@ -142,8 +143,8 @@ class TimedComments(
             require(next > start && next <= 86400000) { "弹幕时间段无效" }
             val end = minOf(next, duration)
             val atEnd = next >= duration
-            val items = mutableListOf<JSONObject>()
-            val seen = mutableSetOf<String>()
+            val items = ArrayList<JSONObject>(90)
+            val seen = HashSet<String>(128)
             val rows = data.optJSONArray("data_list") ?: JSONArray()
             for (i in 0 until minOf(rows.length(), 300)) {
                 val comment = rows.optJSONObject(i)?.optJSONObject("comment") ?: continue
@@ -154,17 +155,23 @@ class TimedComments(
                 val time = expand.optLong("offset_time", -1)
                 if (time < start || time >= end) continue
                 val id = comment.optString("comment_id").take(120)
-                val text = common
-                    .optJSONObject("content")
-                    ?.optString("text")
-                    .orEmpty()
-                    .replace(Regex("[\\p{Cc}\\u2028\\u2029]"), " ")
+                val rawText = common.optJSONObject("content")?.optString("text").orEmpty()
+                var hasControl = false
+                for (j in 0 until rawText.length) {
+                    val c = rawText[j]
+                    if (c.isISOControl() || c == '\u2028' || c == '\u2029') {
+                        hasControl = true
+                        break
+                    }
+                }
+                val text = (if (hasControl) rawText.replace(CONTROL_CHARS, " ") else rawText)
                     .trim()
                     .take(180)
                 if (id.isBlank() || text.isBlank() || !seen.add(id)) continue
                 items.add(JSONObject().put("id", id).put("text", text).put("timeMS", time))
                 if (items.size >= 90) break
             }
+            if (items.size > 1) items.sortBy { it.getLong("timeMS") }
             val continuation = data.optJSONObject("common_list_info")
             return JSONObject()
                 .put("rawCount", rows.length())
@@ -174,7 +181,7 @@ class TimedComments(
                 .put("episodeID", episode)
                 .put("startMS", start)
                 .put("nextMS", end)
-                .put("items", JSONArray(items.sortedBy { it.getLong("timeMS") }))
+                .put("items", JSONArray(items))
         }
     }
 }

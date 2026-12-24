@@ -6,32 +6,39 @@ import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import org.bouncycastle.crypto.digests.SM3Digest
 
 internal class Signer(private val clock: () -> Long = System::currentTimeMillis, private val random: () -> Double = Math::random, private val nonce: String = java.util.UUID.randomUUID().toString(), private val started: Long = clock()) {
     data class Request(val url: String, val headers: Map<String, String>, val body: ByteArray?)
     private fun rand() = (random() * 4294967296.0).toLong().toInt()
     private fun unsigned(v: Int) = v.toLong() and 0xffffffffL
-    private fun varint(value: Long): ByteArray {
+    private fun ByteArrayOutputStream.writeVarint(value: Long) {
         var n = value
-        return ByteArrayOutputStream().apply { while (n > 127) { write(((n and 127) or 128).toInt()); n = n ushr 7 }; write(n.toInt()) }.toByteArray()
+        while (n > 127) { write(((n and 127) or 128).toInt()); n = n ushr 7 }
+        write(n.toInt())
     }
     private data class Field(val tag: Int, val value: Any, val type: String = "string")
     private fun f(tag: Int, value: Any, type: String = "string") = Field(tag, value, type)
-    private fun proto(vararg fields: Field): ByteArray = ByteArrayOutputStream().apply {
+    private fun proto(vararg fields: Field): ByteArray = DirectByteArrayOutputStream(256).apply {
         for ((tag, value, type) in fields) {
             when (type) {
-                "sint" -> { val n = (value as Number).toLong(); write(varint(tag.toLong() shl 3)); write(varint(if (n < 0) -n * 2 - 1 else n * 2)) }
-                "float" -> { write(varint((tag.toLong() shl 3) or 5)); write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat((value as Number).toFloat()).array()) }
-                else -> { val bytes = if (value is ByteArray) value else value.toString().toByteArray(); if (bytes.isNotEmpty()) { write(varint((tag.toLong() shl 3) or 2)); write(varint(bytes.size.toLong())); write(bytes) } }
+                "sint" -> { val n = (value as Number).toLong(); writeVarint(tag.toLong() shl 3); writeVarint(if (n < 0) -n * 2 - 1 else n * 2) }
+                "float" -> {
+                    writeVarint((tag.toLong() shl 3) or 5)
+                    val bits = java.lang.Float.floatToRawIntBits((value as Number).toFloat())
+                    write(bits and 0xFF); write((bits ushr 8) and 0xFF); write((bits ushr 16) and 0xFF); write((bits ushr 24) and 0xFF)
+                }
+                else -> { val bytes = if (value is ByteArray) value else value.toString().toByteArray(); if (bytes.isNotEmpty()) { writeVarint((tag.toLong() shl 3) or 2); writeVarint(bytes.size.toLong()); write(bytes) } }
             }
         }
-    }.toByteArray()
+    }.toExactByteArray()
     private fun getIv(initial: Int, data: ByteArray): Int {
         var value = initial
         for (i in data.indices) value = if (i and 1 == 0) (value ushr 4) xor value xor (value shl 6) xor data[i].u() else ((value ushr 7) xor value xor (data[i].u() or (value shl 12))).inv()
         return value
     }
-    private fun iv(query: ByteArray, body: ByteArray, ts: Int) = getIv(getIv(getIv(0x20230928, query), body), le32(ts))
+    private fun iv(query: ByteArray, body: ByteArray, tsLe: ByteArray) = getIv(getIv(getIv(0x20230928, query), body), tsLe)
+    private fun iv(query: ByteArray, body: ByteArray, ts: Int) = iv(query, body, le32(ts))
     fun branch(query: String, body: ByteArray?, ts: Int): Int = (iv(sm3(query.toByteArray()), body?.let { digest("MD5", it) } ?: ByteArray(16), ts) and 15) % 3
     private fun sumMd5(data: ByteArray): Int {
         var check = 0x20220420
@@ -73,8 +80,10 @@ internal class Signer(private val clock: () -> Long = System::currentTimeMillis,
         val folded = xor(ret.copyOfRange(0,16),ret.copyOfRange(16,32))
         return folded + le32(sumMd5(folded))
     }
-    fun gorgon(query: String, body: ByteArray?, ts: Int, random: Int): String {
-        val input = digest("MD5",query.toByteArray()).copyOf(4) + (body?.let { digest("MD5",it).copyOf(4) } ?: ByteArray(4)) + ByteArray(4) + le32(67503104) + be32(ts)
+    fun gorgon(query: String, body: ByteArray?, ts: Int, random: Int): String =
+        gorgonPrehashed(query.toByteArray(), body?.let { digest("MD5", it) }, ts, random)
+    private fun gorgonPrehashed(queryBytes: ByteArray, bodyMd5: ByteArray?, ts: Int, random: Int): String {
+        val input = digest("MD5",queryBytes).copyOf(4) + (bodyMd5?.copyOf(4) ?: ByteArray(4)) + ByteArray(4) + le32(67503104) + be32(ts)
         val key = intArrayOf(0x4a,0x40,0x16,(random shr 8) and 255,0x47,0x6c,1,random and 255)
         val s = IntArray(256) { it }; var j = 0
         for (i in 0..255) { j = (j + s[i] + key[i % 8]) and 255; s[i] = s[j] }
@@ -86,7 +95,7 @@ internal class Signer(private val clock: () -> Long = System::currentTimeMillis,
             val reversed = Integer.reverse((next xor value) and 255) ushr 24
             out[i] = (reversed xor 20).inv().toByte()
         }
-        return (hex("8404") + byteArrayOf(random.toByte(),(random shr 8).toByte(),0x40,1) + out).hex()
+        return (GORGON_PREFIX + byteArrayOf(random.toByte(),(random shr 8).toByte(),0x40,1) + out).hex()
     }
     private fun deviceProto(device: Map<String,String>) = proto(f(1,1,"sint"),f(2,2,"sint"),f(3,"8662"),f(4,device.getValue("device_id")),f(5,nonce),f(6,"!noperm!"),f(7,-888888,"sint"),f(8,-888888,"sint"),f(9,3,"sint"),f(10,-888888,"sint"),f(11,"!notset!"),f(12,"Asia/Shanghai,8"),f(13,"zh_CN"),f(14,4,"sint"),f(16,0,"float"),f(17,0,"float"),f(18,0,"float"),f(19,0,"float"),f(20,0,"float"),f(21,0,"float"),f(22,"16"),f(23,41,"sint"),f(24,36,"sint"),f(25,started,"sint"),f(26,started,"sint"),f(27,started,"sint"),f(28,started,"sint"),f(29,-1,"sint"),f(30,"25053RT47C"),f(31,"Redmi"),f(32,"25053RT47C"),f(33,"25053RT47C"),f(34,"Xiaomi"),f(35,"Redmi"),f(36,"Redmi"),f(38,31,"sint"))
     private fun xmxor(data: ByteArray, key: ByteArray): ByteArray {
@@ -106,29 +115,34 @@ internal class Signer(private val clock: () -> Long = System::currentTimeMillis,
             encoded[i+3] = (temp.inv() + encoded[i+3]) and 255
         }
         encoded[encoded.size-1] = encoded.last() xor encoded[encoded.size-2]
-        encoded[0] = ((encoded[0] xor encoded[1]) + encoded.drop(1).sum()) and 255
-        return encoded.map { it.toByte() }.toByteArray()
+        var tailSum = 0
+        for (i in 1 until encoded.size) tailSum += encoded[i]
+        encoded[0] = ((encoded[0] xor encoded[1]) + tailSum) and 255
+        return ByteArray(encoded.size) { encoded[it].toByte() }
     }
     fun medusa(url: String, body: ByteArray?, ts: Int, device: Map<String,String>): String {
         val bodyMd5 = body?.let { digest("MD5",it) } ?: ByteArray(16)
-        val query = url.substringAfter('?').toByteArray(); val querySm3 = sm3(query)
+        val query = url.substringAfter('?').toByteArray()
+        return medusaPrehashed(query, sm3(query), bodyMd5, ts, device)
+    }
+    private fun medusaPrehashed(query: ByteArray, querySm3: ByteArray, bodyMd5: ByteArray, ts: Int, device: Map<String,String>): String {
         val queryBodyTs = hashF13(querySm3,bodyMd5,ts)
         val nested = proto(f(1,111,"sint"),f(2,10,"sint"),f(3,694367,"sint"),f(5,586952199,"sint"))
         val messageRand = unsigned(rand()); val envLaunch = (random()*21).toInt()+100; val envPid = (random()*2000).toInt()+10001
         val version = device.getValue("version_name")
         val env = proto(f(1,envLaunch,"sint"),f(2,146331399,"sint"),f(3,146331396,"sint"),f(5,7,"sint"),f(6,"v04.06.04.03-bugfix"),f(7,envPid,"sint"),f(12,deviceProto(device)),f(13,proto(f(1,clock()/1000,"sint"),f(2,-2,"sint"),f(4,200,"sint"))),f(14,version))
         val queryHash = sm3(query+bodyMd5+"none".toByteArray())
-        val message = proto(f(1,hex("f7e85ffad7d7dc3bd62ac87057cf6118")),f(2,3,"sint"),f(3,messageRand,"sint"),f(4,"8662"),f(5,device.getValue("device_id")),f(6,"1588093228"),f(7,version),f(8,"v04.06.04-ml-android"),f(9,67503104,"sint"),f(10,hex("4001000000000000")),f(12,ts,"sint"),f(13,queryBodyTs),f(14,querySm3.copyOf(6)),f(15,nested),f(16,nonce),f(17,ts,"sint"),f(19,queryHash),f(20,"none"),f(21,312,"sint"),f(23,env),f(24,"""{"cmr":16777216,"cmr2":16777216,"un_h":1879194040,"vpn":0,"kd":0,"fkd":3672518972,"pd":-1872573247,"dyn":"","do":0,"tk":true}"""))
-        val r = rand(); val signKey = hex("8ebdfa3806ecc5cee79423e6029ed82540bc2218bb7eaef71cb691f7aa8aa2f5")
-        val hash = sm3(signKey+le32(r)+signKey); val d1 = (r shr 16) and 255
+        val message = proto(f(1,MEDUSA_MAGIC),f(2,3,"sint"),f(3,messageRand,"sint"),f(4,"8662"),f(5,device.getValue("device_id")),f(6,"1588093228"),f(7,version),f(8,"v04.06.04-ml-android"),f(9,67503104,"sint"),f(10,MEDUSA_FLAGS),f(12,ts,"sint"),f(13,queryBodyTs),f(14,querySm3.copyOf(6)),f(15,nested),f(16,nonce),f(17,ts,"sint"),f(19,queryHash),f(20,"none"),f(21,312,"sint"),f(23,env),f(24,"""{"cmr":16777216,"cmr2":16777216,"un_h":1879194040,"vpn":0,"kd":0,"fkd":3672518972,"pd":-1872573247,"dyn":"","do":0,"tk":true}"""))
+        val r = rand()
+        val hash = sm3(SIGN_KEY+le32(r)+SIGN_KEY); val d1 = (r shr 16) and 255
         val seed = le32((((d1 shl 11) or (r ushr 24)) xor (d1 shr 5) xor d1).inv())
-        val transformed = (hex("4001000000000000")+xmxor(message,hash)).reversedArray()
+        val transformed = (MEDUSA_FLAGS+xmxor(message,hash)).reversedArray()
         for (i in transformed.indices) transformed[i] = (transformed[i].u() xor seed[i.inv() and 3].u()).toByte()
         val check = ((querySm3[0].u() and 63) shl 14) or 0x18000001 or ((queryBodyTs[0].u() and 63) shl 8)
         val packed = byteArrayOf(0x35)+le32(rand())+le32(check)+transformed+byteArrayOf((r shr 16).toByte(),(r shr 24).toByte())
-        val encrypted = AesV3(hex("f1593376766ea98d34f31b057a9d5be4"),ts).encrypt(packed,hex("1fe109a4125283f418de9e051a969e12"))
-        val versionBytes = hex("03000000f7e85ffad7d7dc3bd62ac87057cf6118")
-        val prefix = (0 until 20 step 4).fold(byteArrayOf()) { a,i -> a+le32(versionBytes.i32(i,true) xor ts) }
+        val encrypted = AesV3(AES_KEY,ts).encrypt(packed,AES_IV)
+        val tsLe = le32(ts)
+        val prefix = ByteArray(20) { i -> (VERSION_BYTES[i].u() xor tsLe[i and 3].u()).toByte() }
         return (prefix+byteArrayOf(r.toByte(),(r shr 8).toByte(),0,1)+encrypted).base64()
     }
     fun helios(ts: Int): String {
@@ -153,23 +167,78 @@ internal class Signer(private val clock: () -> Long = System::currentTimeMillis,
     fun sign(base: String, values: Map<String,String>, body: ByteArray? = null): Request {
         val now = clock(); val ts = (now / 1000).toInt()
         val device = values + mapOf("iid" to (values["iid"] ?: visitorId()), "device_id" to (values["device_id"] ?: visitorId()))
-        var ticket = now; var query: String
+        val bodyMd5 = body?.let { digest("MD5", it) } ?: ByteArray(16)
+        val tsLe = le32(ts)
+        val sm3Digest = SM3Digest()
+        val sm3Out = ByteArray(32)
+        val fastPath = "ts" !in device && "_rticket" !in device
+        val basePrefix = if (fastPath) "${encode(device)}&ts=$ts&_rticket=" else null
+        val baseDigest = if (basePrefix != null) {
+            val prefixBytes = basePrefix.toByteArray(Charsets.UTF_8)
+            SM3Digest().apply { update(prefixBytes, 0, prefixBytes.size) }
+        } else null
+        val numBuf = ByteArray(24)
         for (offset in 0..127) {
-            ticket = now + offset; query = encode(device + mapOf("ts" to ts.toString(), "_rticket" to ticket.toString()))
-            if (branch(query,body,ts) == 0) {
+            val ticket = now + offset
+            var fallbackQuery: String? = null
+            if (baseDigest != null) {
+                sm3Digest.reset(baseDigest)
+                var v = ticket
+                var p = numBuf.size
+                do {
+                    numBuf[--p] = ('0'.code + (v % 10L).toInt()).toByte()
+                    v /= 10L
+                } while (v > 0L)
+                sm3Digest.update(numBuf, p, numBuf.size - p)
+                sm3Digest.doFinal(sm3Out, 0)
+            } else {
+                val q = encode(device + mapOf("ts" to ts.toString(), "_rticket" to ticket.toString()))
+                val qb = q.toByteArray(Charsets.UTF_8)
+                sm3Digest.reset()
+                sm3Digest.update(qb, 0, qb.size)
+                sm3Digest.doFinal(sm3Out, 0)
+                fallbackQuery = q
+            }
+            if ((iv(sm3Out, bodyMd5, tsLe) and 15) % 3 == 0) {
+                val query = fallbackQuery ?: "$basePrefix$ticket"
+                val queryBytes = query.toByteArray()
                 val url = "$base?$query"
                 val random = (random()*65536).toInt()
-                val headers = linkedMapOf("User-Agent" to (if (body != null) VendorConstants.VIDEO_UA else VendorConstants.APP_UA),"Accept" to "application/json; charset=utf-8,application/x-protobuf", "x-ss-req-ticket" to ticket.toString(),"x-tt-request-tag" to "t=0;n=0","sdk-version" to "2","passport-sdk-version" to "50561","x-xs-from-web" to "0","x-khronos" to ts.toString(),"x-ladon" to be32(ts).base64(),"x-argus" to le32(ts).base64(),"x-gorgon" to gorgon(query,body,ts,random),"x-helios" to helios(ts),"x-medusa" to medusa(url,body,ts,device),"x-tt-dt" to "")
-                if (body != null) { headers["Content-Type"]="application/json; charset=UTF-8"; headers["x-vc-bdturing-sdk-version"]="3.7.2.cn"; headers["x-ss-stub"]=digest("MD5",body).hex().uppercase() }
+                val headers = linkedMapOf("User-Agent" to (if (body != null) VendorConstants.VIDEO_UA else VendorConstants.APP_UA),"Accept" to "application/json; charset=utf-8,application/x-protobuf", "x-ss-req-ticket" to ticket.toString(),"x-tt-request-tag" to "t=0;n=0","sdk-version" to "2","passport-sdk-version" to "50561","x-xs-from-web" to "0","x-khronos" to ts.toString(),"x-ladon" to be32(ts).base64(),"x-argus" to tsLe.base64(),"x-gorgon" to gorgonPrehashed(queryBytes,if (body != null) bodyMd5 else null,ts,random),"x-helios" to helios(ts),"x-medusa" to medusaPrehashed(queryBytes,sm3Out,bodyMd5,ts,device),"x-tt-dt" to "")
+                if (body != null) { headers["Content-Type"]="application/json; charset=UTF-8"; headers["x-vc-bdturing-sdk-version"]="3.7.2.cn"; headers["x-ss-stub"]=bodyMd5.hex().uppercase() }
                 return Request(url,headers,body)
             }
         }
         error("无法生成请求签名")
     }
     companion object {
+        private val GORGON_PREFIX = hex("8404")
+        private val MEDUSA_MAGIC = hex("f7e85ffad7d7dc3bd62ac87057cf6118")
+        private val MEDUSA_FLAGS = hex("4001000000000000")
+        private val SIGN_KEY = hex("8ebdfa3806ecc5cee79423e6029ed82540bc2218bb7eaef71cb691f7aa8aa2f5")
+        private val AES_KEY = hex("f1593376766ea98d34f31b057a9d5be4")
+        private val AES_IV = hex("1fe109a4125283f418de9e051a969e12")
+        private val VERSION_BYTES = hex("03000000f7e85ffad7d7dc3bd62ac87057cf6118")
         private val visitorRandom=java.security.SecureRandom()
         private fun visitorId(): String = (1_000_000_000_000_000L + (visitorRandom.nextLong() and 0x0000ffffffffffffL)).toString()
-        fun encode(values: Map<String,String>) = values.entries.joinToString("&") { (k,v) -> "${encode(k)}=${encode(v)}" }
-        fun encode(value: String): String = URLEncoder.encode(value,"UTF-8").replace("+","%20").replace("%7E","~")
+        fun encode(values: Map<String,String>): String {
+            val sb = StringBuilder(values.size * 24)
+            var first = true
+            for ((k, v) in values) {
+                if (!first) sb.append('&') else first = false
+                sb.append(encode(k)).append('=').append(encode(v))
+            }
+            return sb.toString()
+        }
+        private fun isUnreservedAscii(value: String): Boolean {
+            for (i in 0 until value.length) {
+                val c = value[i]
+                val ok = (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') || c == '-' || c == '_' || c == '.' || c == '~'
+                if (!ok) return false
+            }
+            return true
+        }
+        fun encode(value: String): String =
+            if (isUnreservedAscii(value)) value else URLEncoder.encode(value,"UTF-8").replace("+","%20").replace("%7E","~")
     }
 }

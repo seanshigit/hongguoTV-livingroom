@@ -11,6 +11,7 @@ import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
+import org.bouncycastle.crypto.digests.SM3Digest
 
 /** Playback-only V5 signer. Catalog and account signing retain their existing protocol. */
 internal class PlaybackV5Signer(
@@ -24,17 +25,13 @@ internal class PlaybackV5Signer(
 
     private fun unsigned(v: Int) = v.toLong() and 0xffffffffL
 
-    private fun varint(value: Long): ByteArray {
+    private fun ByteArrayOutputStream.writeVarint(value: Long) {
         var n = value
-        return ByteArrayOutputStream()
-            .apply {
-                while (n > 127) {
-                    write(((n and 127) or 128).toInt())
-                    n = n ushr 7
-                }
-                write(n.toInt())
-            }
-            .toByteArray()
+        while (n > 127) {
+            write(((n and 127) or 128).toInt())
+            n = n ushr 7
+        }
+        write(n.toInt())
     }
 
     private data class Field(val tag: Int, val value: Any, val type: String = "string")
@@ -42,37 +39,36 @@ internal class PlaybackV5Signer(
     private fun f(tag: Int, value: Any, type: String = "string") = Field(tag, value, type)
 
     private fun proto(vararg fields: Field): ByteArray =
-        ByteArrayOutputStream()
+        DirectByteArrayOutputStream(256)
             .apply {
                 for ((tag, value, type) in fields) {
                     when (type) {
                         "sint" -> {
                             val n = (value as Number).toLong()
-                            write(varint(tag.toLong() shl 3))
-                            write(varint(if (n < 0) -n * 2 - 1 else n * 2))
+                            writeVarint(tag.toLong() shl 3)
+                            writeVarint(if (n < 0) -n * 2 - 1 else n * 2)
                         }
                         "float" -> {
-                            write(varint((tag.toLong() shl 3) or 5))
-                            write(
-                                ByteBuffer.allocate(4)
-                                    .order(ByteOrder.LITTLE_ENDIAN)
-                                    .putFloat((value as Number).toFloat())
-                                    .array()
-                            )
+                            writeVarint((tag.toLong() shl 3) or 5)
+                            val bits = java.lang.Float.floatToRawIntBits((value as Number).toFloat())
+                            write(bits and 0xFF)
+                            write((bits ushr 8) and 0xFF)
+                            write((bits ushr 16) and 0xFF)
+                            write((bits ushr 24) and 0xFF)
                         }
                         else -> {
                             val bytes =
                                 if (value is ByteArray) value else value.toString().toByteArray()
                             if (bytes.isNotEmpty()) {
-                                write(varint((tag.toLong() shl 3) or 2))
-                                write(varint(bytes.size.toLong()))
+                                writeVarint((tag.toLong() shl 3) or 2)
+                                writeVarint(bytes.size.toLong())
                                 write(bytes)
                             }
                         }
                     }
                 }
             }
-            .toByteArray()
+            .toExactByteArray()
 
     private fun getIv(initial: Int, data: ByteArray): Int {
         var value = initial
@@ -82,8 +78,11 @@ internal class PlaybackV5Signer(
         return value
     }
 
+    private fun iv(query: ByteArray, body: ByteArray, tsLe: ByteArray) =
+        getIv(getIv(getIv(0x20230928, query), body), tsLe)
+
     private fun iv(query: ByteArray, body: ByteArray, ts: Int) =
-        getIv(getIv(getIv(0x20230928, query), body), le32(ts))
+        iv(query, body, le32(ts))
 
     internal fun branch(query: String, ts: Int): Int =
         iv(sm3(query.toByteArray(Charsets.UTF_8)), digest("MD5", ByteArray(0)), ts) and 15
@@ -185,16 +184,17 @@ internal class PlaybackV5Signer(
             encoded[i + 3] = (temp.inv() + encoded[i + 3]) and 255
         }
         encoded[encoded.size - 1] = encoded.last() xor encoded[encoded.size - 2]
-        encoded[0] = ((encoded[0] xor encoded[1]) + encoded.drop(1).sum()) and 255
-        return encoded.map { it.toByte() }.toByteArray()
+        var tailSum = 0
+        for (i in 1 until encoded.size) tailSum += encoded[i]
+        encoded[0] = ((encoded[0] xor encoded[1]) + tailSum) and 255
+        return ByteArray(encoded.size) { encoded[it].toByte() }
     }
 
-    private fun medusa(url: String, bodyHash: ByteArray, ts: Int, who: Map<String, String>): String {
-        val query = sm3(url.substringAfter('?').toByteArray(Charsets.UTF_8))
+    private fun medusa(query: ByteArray, bodyHash: ByteArray, ts: Int, tsLe: ByteArray, who: Map<String, String>): String {
         val f13 = hashF13(query, bodyHash, ts)
         val version = who.getValue("version_name")
         val currentEnvelope = version == "7.4.7.32"
-        val flags = if (currentEnvelope) ByteArray(8) else hex("4480000000000000")
+        val flags = if (currentEnvelope) ZERO_FLAGS else LEGACY_FLAGS
         val envelopeMarker = if (currentEnvelope) 369 else 312
         // The full device envelope is required by the model endpoint (N3urda/hongguoTV#122).
         val deviceToken = "A$processNonce"
@@ -244,10 +244,10 @@ internal class PlaybackV5Signer(
         val check = 0x18000001 or ((query[0].u() and 63) shl 14) or ((f13[0].u() and 63) shl 8)
         val packed = byteArrayOf(0xca.toByte()) + le32(rand()) + le32(check) + transformed +
             byteArrayOf((nonce ushr 16).toByte(), (nonce ushr 24).toByte())
-        val encrypted = PlaybackV5Carrier(digest("MD5", key.copyOfRange(0, 16)), ts)
-            .encrypt(packed, digest("MD5", key.copyOfRange(16, 32)))
+        val encrypted = PlaybackV5Carrier(CARRIER_KEY, ts)
+            .encrypt(packed, CARRIER_IV)
         val prefix = le32(5) + PlaybackV5Constants.magic
-        for (i in prefix.indices) prefix[i] = (prefix[i].u() xor le32(ts)[i and 3].u()).toByte()
+        for (i in prefix.indices) prefix[i] = (prefix[i].u() xor tsLe[i and 3].u()).toByte()
         return (prefix + byteArrayOf(nonce.toByte(), (nonce ushr 8).toByte(), 0, 1) + encrypted).base64()
     }
 
@@ -324,27 +324,57 @@ internal class PlaybackV5Signer(
         val who = LinkedHashMap(values)
         require(who.size <= 128 && who.all { (key, value) ->
             key.isNotEmpty() && key.length <= 128 && value.length <= 8192 &&
-                (key + value).none { it.code < 32 || it.code in 127..159 }
+                key.none { it.code < 32 || it.code in 127..159 } &&
+                value.none { it.code < 32 || it.code in 127..159 }
         }) { "Invalid playback parameters" }
         for (key in listOf("device_id", "iid")) {
-            require(who[key]?.matches(Regex("[1-9][0-9]{0,29}")) == true) { "Invalid playback identity" }
+            require(who[key]?.let(::isPositiveNumericId) == true) { "Invalid playback identity" }
         }
         for (key in listOf("cdid", "version_name", "channel", "os_version", "device_type")) {
             require(who[key]?.let { it.isNotBlank() && it.length <= 128 } == true) { "Incomplete playback profile" }
         }
         require(who["aid"] == null || who["aid"] == "8662") { "Invalid playback application" }
         val ts = (now / 1000).toInt()
-        val bodyHash = digest("MD5", body ?: ByteArray(0))
+        val bodyHash = if (body == null) EMPTY_MD5 else digest("MD5", body)
         if ("ts" in who) who["ts"] = ts.toString()
+        val tsLe = le32(ts)
+        val sm3Digest = SM3Digest()
+        val sm3Out = ByteArray(32)
+        val baseQuery = if ("_rticket" !in who) Signer.encode(who) else null
+        val baseDigest = if (baseQuery != null) {
+            val prefixBytes = "$baseQuery&_rticket=".toByteArray(Charsets.UTF_8)
+            SM3Digest().apply { update(prefixBytes, 0, prefixBytes.size) }
+        } else null
+        val numBuf = ByteArray(24)
         for (offset in 0 until 1024) {
             RequestScope.ensureActive()
-            val query = Signer.encode(who + ("_rticket" to (now + offset).toString()))
-            if ((iv(sm3(query.toByteArray(Charsets.UTF_8)), bodyHash, ts) and 15) != 12) continue
+            val ticket = now + offset
+            var fallbackQuery: String? = null
+            if (baseDigest != null) {
+                sm3Digest.reset(baseDigest)
+                var v = ticket
+                var p = numBuf.size
+                do {
+                    numBuf[--p] = ('0'.code + (v % 10L).toInt()).toByte()
+                    v /= 10L
+                } while (v > 0L)
+                sm3Digest.update(numBuf, p, numBuf.size - p)
+                sm3Digest.doFinal(sm3Out, 0)
+            } else {
+                val q = Signer.encode(who + ("_rticket" to ticket.toString()))
+                val qb = q.toByteArray(Charsets.UTF_8)
+                sm3Digest.reset()
+                sm3Digest.update(qb, 0, qb.size)
+                sm3Digest.doFinal(sm3Out, 0)
+                fallbackQuery = q
+            }
+            if ((iv(sm3Out, bodyHash, tsLe) and 15) != 12) continue
+            val query = fallbackQuery ?: "$baseQuery&_rticket=$ticket"
             val url = "$base?$query"
             val headers = linkedMapOf(
                 "x-khronos" to ts.toString(),
                 "x-helios" to helios(ts),
-                "x-medusa" to medusa(url, bodyHash, ts, who),
+                "x-medusa" to medusa(sm3Out, bodyHash, ts, tsLe, who),
             )
             if (body != null) headers["x-ss-stub"] = bodyHash.hex().uppercase()
             return Signer.Request(url, headers, body)
@@ -354,6 +384,11 @@ internal class PlaybackV5Signer(
 
     companion object {
         private val entropy = SecureRandom()
+        private val ZERO_FLAGS = ByteArray(8)
+        private val LEGACY_FLAGS = hex("4480000000000000")
+        private val EMPTY_MD5 = digest("MD5", ByteArray(0))
+        private val CARRIER_KEY = digest("MD5", PlaybackV5Constants.signKey.copyOfRange(0, 16))
+        private val CARRIER_IV = digest("MD5", PlaybackV5Constants.signKey.copyOfRange(16, 32))
     }
 }
 

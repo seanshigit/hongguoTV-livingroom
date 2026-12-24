@@ -3,8 +3,6 @@ package com.hongguotv.nativeapp
 
 import android.app.Activity
 import android.app.Dialog
-import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
 import android.view.Window
@@ -24,8 +22,10 @@ class EpisodePanel(
     private fun label(value: String,size: Float=17f)=TextView(activity).apply { text=value; textSize=size; setTextColor(TvStyle.text); setPadding(dp(8),dp(6),dp(8),dp(6)) }
     private fun button(value: String,active: Boolean=false,action: ()->Unit)=label(value,16f).apply {
         id=View.generateViewId(); gravity=Gravity.CENTER; minHeight=dp(46); isFocusable=true; isFocusableInTouchMode=true
-        fun paint(focus: Boolean) { background=GradientDrawable().apply { setColor(if(focus) TvStyle.accent else if(active) Color.rgb(61,39,34) else TvStyle.surface); cornerRadius=dp(6).toFloat() } }
-        paint(false); setOnFocusChangeListener { _,hasFocus -> paint(hasFocus) }; setOnClickListener { action() }
+        isSelected=active
+        background=TvStyle.accentPillBackground(activity,normalFill=TvStyle.background,radiusDp=TvStyle.RADIUS_SM)
+        setTextColor(TvStyle.accentFocusTextColor())
+        setOnClickListener { action() }
     }
     fun show() {
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -40,7 +40,7 @@ class EpisodePanel(
     }
     fun dismiss()=dialog.dismiss()
     private fun render() {
-        val content=LinearLayout(activity).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(14),dp(12),dp(14),dp(12)); setBackgroundColor(TvStyle.background) }
+        val content=LinearLayout(activity).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(16),dp(14),dp(16),dp(14)); background=TvStyle.sheetBackground(activity) }
         content.addView(label("选集  /  正在看第 ${current+1} 集",20f))
         val actions=LinearLayout(activity)
         val close=button("关闭") { dismiss() }

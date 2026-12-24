@@ -927,7 +927,12 @@ class TvDanmaku(
                     allowOverlap = false,
                     density = curStyle.density,
                     pinned = pinned,
-                    measureText = { text -> workerWidthCache.getOrPut(text) { workerFillPaint.measureText(text) } },
+                    measureText = { text ->
+                        workerWidthCache[text] ?: run {
+                            if (workerWidthCache.size >= 2048) workerWidthCache.clear()
+                            workerFillPaint.measureText(text).also { workerWidthCache[text] = it }
+                        }
+                    },
                 )
                 val prewarmStart = approxNowMs - curStyle.travelMs
                 val prewarmEnd = approxNowMs + PREWARM_AHEAD_MS

@@ -300,4 +300,44 @@ class PlaybackCacheTest {
             directory.deleteRecursively()
         }
     }
+
+    @Test fun coldSeedUnlinksTruncatedSegmentsAndPreservesChronologicalLruOrder() {
+        val directory = Files.createTempDirectory("hongguotv-playback-cache-seed-trunc").toFile()
+        val hash = digest("SHA-256", "episode:seed".toByteArray(Charsets.UTF_8)).hex()
+        try {
+            val segOld = java.io.File(directory, "$hash-0-8.seg").apply {
+                writeBytes(ByteArray(8) { 1 })
+                setLastModified(1_700_000_001_000L)
+            }
+            val segNew = java.io.File(directory, "$hash-8-8.seg").apply {
+                writeBytes(ByteArray(8) { 2 })
+                setLastModified(1_700_000_005_000L)
+            }
+            val truncated = java.io.File(directory, "$hash-16-64.seg").apply {
+                writeBytes(ByteArray(12) { 9 })
+            }
+            val orphanTmp = java.io.File(directory, ".leftover.tmp").apply {
+                writeBytes(ByteArray(4))
+            }
+
+            val cache = PlaybackCache(directory, 64)
+            try {
+                assertEquals(2, cache.stats().files)
+                assertEquals(16L, cache.stats().bytes)
+                assertFalse("Truncated .seg must be unlinked during cold seed", truncated.exists())
+                assertFalse("Orphan .tmp must be unlinked during cold seed", orphanTmp.exists())
+                assertTrue(segOld.exists())
+                assertTrue(segNew.exists())
+
+                // Shrinking to 8 bytes must evict segOld (older mtime) and keep segNew.
+                cache.setMaxBytes(8)
+                assertNull(cache.read("episode:seed", 0, 8))
+                assertArrayEquals(ByteArray(8) { 2 }, cache.read("episode:seed", 8, 8))
+            } finally {
+                cache.close()
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
 }

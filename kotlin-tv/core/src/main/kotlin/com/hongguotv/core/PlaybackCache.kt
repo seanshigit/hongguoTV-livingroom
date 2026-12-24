@@ -452,46 +452,77 @@ class PlaybackCache internal constructor(
         pendingBytes = 0L
     }
 
+    private class LoadedSegment(val mtime: Long, val entry: SegmentEntry)
+
+    private fun parseNonNegLong(value: String, start: Int, end: Int): Long {
+        if (start >= end || end - start > 19) return -1L
+        var acc = 0L
+        for (i in start until end) {
+            val d = value[i] - '0'
+            if (d !in 0..9) return -1L
+            if (acc > (Long.MAX_VALUE - d) / 10L) return -1L
+            acc = acc * 10L + d
+        }
+        return acc
+    }
+
     private fun seedIndexLocked() {
         byName.clear()
         byHash.clear()
         totalBytes = 0L
-        val files = root.listFiles() ?: return
-        val existing = files.filter { it.isFile }
-            .sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
-        for (file in existing) {
-            if (file.name.endsWith(".tmp")) {
+        val names = root.list() ?: return
+        val loaded = ArrayList<LoadedSegment>(names.size)
+        var lastHash = ""
+        for (i in names.indices) {
+            val name = names[i]
+            if (name.endsWith(".tmp")) {
+                File(root, name).delete()
+                continue
+            }
+            // Format: "<64-hex-hash>-<start>-<length>.seg" — parse before any filesystem stat().
+            if (name.length <= 70 || !name.endsWith(".seg") || name[64] != '-') continue
+            val dash2 = name.indexOf('-', 65)
+            val stemEnd = name.length - 4
+            if (dash2 <= 65 || dash2 + 1 >= stemEnd) continue
+            val start = parseNonNegLong(name, 65, dash2)
+            val length = parseNonNegLong(name, dash2 + 1, stemEnd)
+            if (start < 0L || length <= 0L || start > Long.MAX_VALUE - length) continue
+
+            val file = File(root, name)
+            if (!file.isFile) continue
+            val actualBytes = file.length()
+            if (actualBytes < length) {
                 file.delete()
                 continue
             }
-            val parsed = parseDiskFile(file) ?: continue
-            byName[parsed.name] = parsed
-            byHash.getOrPut(parsed.hash) { ArrayList(8) }.add(parsed)
-            totalBytes += parsed.sizeBytes
+            val mtime = file.lastModified()
+            val hash = if (lastHash.length == 64 && name.regionMatches(0, lastHash, 0, 64)) {
+                lastHash
+            } else {
+                name.substring(0, 64).also { lastHash = it }
+            }
+            loaded += LoadedSegment(
+                mtime = mtime,
+                entry = SegmentEntry(
+                    name = name,
+                    hash = hash,
+                    start = start,
+                    end = start + length,
+                    sizeBytes = actualBytes,
+                    file = file,
+                ),
+            )
         }
-    }
-
-    private fun parseDiskFile(file: File): SegmentEntry? {
-        val name = file.name
-        if (!name.endsWith(".seg")) return null
-        val stem = name.removeSuffix(".seg")
-        val parts = stem.split('-')
-        if (parts.size != 3) return null
-        val hash = parts[0]
-        if (hash.length != 64) return null
-        val start = parts[1].toLongOrNull() ?: return null
-        val length = parts[2].toLongOrNull() ?: return null
-        if (start < 0 || length <= 0 || start > Long.MAX_VALUE - length) return null
-        val actualBytes = file.length()
-        if (actualBytes < length) return null
-        return SegmentEntry(
-            name = name,
-            hash = hash,
-            start = start,
-            end = start + length,
-            sizeBytes = actualBytes,
-            file = file,
-        )
+        loaded.sortWith { a, b ->
+            val cmp = a.mtime.compareTo(b.mtime)
+            if (cmp != 0) cmp else a.entry.name.compareTo(b.entry.name)
+        }
+        for (i in loaded.indices) {
+            val entry = loaded[i].entry
+            byName[entry.name] = entry
+            byHash.getOrPut(entry.hash) { ArrayList(8) }.add(entry)
+            totalBytes += entry.sizeBytes
+        }
     }
 
     private fun removeEntryLocked(name: String, expected: SegmentEntry? = null): SegmentEntry? {

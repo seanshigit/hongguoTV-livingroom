@@ -763,4 +763,54 @@ class ContentRepositoryTest {
         repo.related("2", force = false)
         assertEquals("force=true on existing ID must not evict unrelated cached entry", related2Before, relatedCalls["2"])
     }
+
+    @Test fun comicRankFastScannerHandlesEntitiesSingleQuotesAndRenderedFallback() {
+        val payload = rankPayload(2, 4)
+        payload.getJSONArray("rankList").getJSONObject(0)
+            .put("title", "仙尊 & 魔王 \"重逢\"")
+            .put("rank", 15)
+            .put("heatText", "999万热度")
+        val inner = JSONObject()
+            .put("key", "content")
+            .put("routerDataFnName", "p")
+            .put("routerDataFnArgs", JSONArray().put(payload.toString()))
+        val args = JSONArray().put("rank_hot-comic-drama/page").put(JSONArray().put(inner)).toString()
+        val escapedSingle = args.replace("&", "&amp;").replace("'", "&#39;")
+        val html = """
+            <html><body>
+            <script>window._ROUTER_DATA={"loaderData":{"rank_hot-comic-drama/page":{"rankKey":"comic","pageNum":2,"updatedText":"刚刚更新"}}};</script>
+            <SCRIPT type="text/plain" data-fn-name='mergeLoaderData' data-fn-args='$escapedSingle'></SCRIPT>
+            </body></html>
+        """.trimIndent()
+        val fastParsed = ComicRank.parse(html, 2)
+        assertEquals("仙尊 & 魔王 \"重逢\"", fastParsed.items.single().title)
+        assertEquals(RankPosition(15, "999万热度"), fastParsed.ranking!!.positions["123"])
+        assertEquals("刚刚更新", fastParsed.ranking.updatedText)
+        assertTrue(fastParsed.hasMore)
+
+        // When no hydration script matches, falls back cleanly to renderedPage DOM parsing.
+        val renderedHtml = """
+            <script>_ROUTER_DATA={"loaderData":{"rank_hot-comic-drama/page":{"rankKey":"comic","pageNum":2,"updatedText":"回退更新"}}};</script>
+            <script data-fn-name="other" data-fn-args="[]"></script>
+            <article aria-labelledby="rank-title-456"><span class="badge-number-1">22</span>
+            <h2 id="rank-title-456">渲染 &amp; 回退漫剧</h2><p class="metrics-1">88万热度</p></article>
+            <nav aria-label="榜单分页"><a href="/rank/hot-comic-drama?page=1">1</a><span aria-current="page">2</span><a href="/rank/hot-comic-drama?page=3">3</a></nav>
+        """.trimIndent()
+        val fallback = ComicRank.parse(renderedHtml, 2)
+        assertEquals("456", fallback.items.single().id)
+        assertEquals("渲染 & 回退漫剧", fallback.items.single().title)
+        assertEquals(RankPosition(22, "88万热度"), fallback.ranking!!.positions["456"])
+        assertEquals("回退更新", fallback.ranking.updatedText)
+        assertTrue(fallback.hasMore)
+
+        // Malformed <script> tags containing bare '/' or '=' must never loop infinitely.
+        val legacyArgs = JSONArray().put("rank_hot-comic-drama/page").put("content").put(rankPayload(1, 2)).toString()
+        val bareSlashHtml = """
+            <script async/defer = / ></script>
+            <script / data-fn-name="r" data-fn-args="${legacyArgs.replace("&", "&amp;").replace("\"", "&quot;")}"></script>
+        """.trimIndent()
+        val bareSlashParsed = ComicRank.parse(bareSlashHtml, 1)
+        assertEquals("123", bareSlashParsed.items.single().id)
+        assertTrue(bareSlashParsed.hasMore)
+    }
 }
