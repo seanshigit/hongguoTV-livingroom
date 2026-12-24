@@ -7,21 +7,30 @@ import java.io.IOException
 
 /** Cancels only the work owned by one navigation/playback intent, including body reads. */
 class RequestScope {
-    private var cancelled = false
+    @Volatile private var cancelled = false
     private val calls = mutableSetOf<Call>()
 
-    @Synchronized fun cancel() {
-        cancelled = true
-        calls.forEach { it.cancel() }
-        calls.clear()
+    fun cancel() {
+        val active = synchronized(this) {
+            cancelled = true
+            calls.toList().also { calls.clear() }
+        }
+        active.forEach { it.cancel() }
     }
 
-    @Synchronized private fun attach(call: Call) {
-        if (cancelled || Thread.currentThread().isInterrupted) {
+    private fun attach(call: Call) {
+        val shouldCancel = synchronized(this) {
+            if (cancelled || Thread.currentThread().isInterrupted) {
+                true
+            } else {
+                calls += call
+                false
+            }
+        }
+        if (shouldCancel) {
             call.cancel()
             throw IOException("请求已取消")
         }
-        calls += call
     }
 
     @Synchronized private fun detach(call: Call) { calls -= call }
@@ -30,7 +39,7 @@ class RequestScope {
         val previous = current.get()
         current.set(this)
         try {
-            synchronized(this) { if (cancelled) throw IOException("请求已取消") }
+            if (cancelled) throw IOException("请求已取消")
             return action()
         } finally {
             if (previous == null) current.remove() else current.set(previous)
@@ -41,12 +50,17 @@ class RequestScope {
         private val current = ThreadLocal<RequestScope>()
         fun current(): RequestScope? = current.get()
         fun ensureActive() {
-            val owner=current.get()
-            if(Thread.currentThread().isInterrupted || (owner!=null && synchronized(owner) { owner.cancelled })) throw IOException("请求已取消")
+            val owner = current.get()
+            if (Thread.currentThread().isInterrupted || (owner != null && owner.cancelled)) throw IOException("请求已取消")
         }
         fun <T> execute(call: Call, consume: (Response) -> T): T {
             val owner = current.get()
-            owner?.attach(call)
+            if (owner != null) {
+                owner.attach(call)
+            } else if (Thread.currentThread().isInterrupted) {
+                call.cancel()
+                throw IOException("请求已取消")
+            }
             try { return call.execute().use(consume) }
             finally { owner?.detach(call) }
         }

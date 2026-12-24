@@ -209,4 +209,29 @@ class RelatedWorksTest {
         // Finishing Season 18 must NOT skip unreleased Season 19 (upcoming=true) to jump to Season 20!
         assertNull(col.nextPlayableAfter("718"))
     }
+
+    @Test fun parseSeriesSeasonsFallsBackToEpisodeTotalCntWhenEpisodeCntIsZero() {
+        val raw = """
+        {
+          "code": 0,
+          "data": [{
+            "show_type": 547,
+            "cell_name": "系列剧",
+            "video_data": [
+              {"series_id":"801","title":"修仙奇谈第一季","content_type":1004,"episode_cnt":0,"episode_total_cnt":60,"season_index":1,"tag_info":{"text":"第1季"}}
+            ]
+          }]
+        }
+        """.trimIndent()
+        val parsed = RelatedWorks.parseSeriesSeasons(raw)
+        assertEquals(1, parsed.size)
+        assertEquals("801", parsed.single().series.id)
+        assertEquals(60, parsed.single().episodeCount)
+        assertEquals("全60集", parsed.single().series.badge)
+
+        val relatedRaw = raw.replace("系列剧", "相关作品")
+        val relatedParsed = RelatedWorks.parse(relatedRaw, "999")
+        assertEquals(1, relatedParsed.size)
+        assertEquals(60, relatedParsed.single().episodeCount)
+    }
 }

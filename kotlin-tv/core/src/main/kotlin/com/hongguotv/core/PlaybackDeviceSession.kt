@@ -52,10 +52,10 @@ class PlaybackDeviceSession(
      * so the next episode's [freshProfile] returns in 0ms without reusing any prior identity.
      */
     fun prewarmFreshProfile(http: OkHttpClient) {
-        val now = clockNanos()
         synchronized(prewarmLock) {
             if (prewarming) return
             val existing = prewarmed
+            val now = clockNanos()
             if (existing != null && now - existing.first in 0..java.util.concurrent.TimeUnit.SECONDS.toNanos(90)) return
             prewarmed = null
             prewarming = true
@@ -96,7 +96,6 @@ class PlaybackDeviceSession(
     }
 
     // Playback identities may be consumed by one model request; account sessions keep profile().
-    @Synchronized
     internal fun freshProfile(http: OkHttpClient): Profile {
         if (Thread.currentThread().isInterrupted) throw InterruptedIOException("播放请求已取消")
         val cached = synchronized(prewarmLock) {

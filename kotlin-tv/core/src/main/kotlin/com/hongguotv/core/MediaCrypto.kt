@@ -7,21 +7,11 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 object MediaCrypto {
-    private const val MAX_RETAINED_BUFFER = 2 * 1024 * 1024
+    private const val CHUNK_SIZE = 16 * 1024
+    private val ZERO_16 = ByteArray(16)
     private class WorkBuffers {
         val ivBuf = ByteArray(16)
-        var inBuf = ByteArray(0)
-        var outBuf = ByteArray(0)
-        fun acquireIn(size: Int): ByteArray {
-            if (size > MAX_RETAINED_BUFFER) return ByteArray(size)
-            if (inBuf.size < size) inBuf = ByteArray(size)
-            return inBuf
-        }
-        fun acquireOut(size: Int): ByteArray {
-            if (size > MAX_RETAINED_BUFFER) return ByteArray(size)
-            if (outBuf.size < size) outBuf = ByteArray(size)
-            return outBuf
-        }
+        val chunkBuf = ByteArray(CHUNK_SIZE)
     }
     private val ctrCipher = ThreadLocal.withInitial { Cipher.getInstance("AES/CTR/NoPadding") }
     private val workBuffers = ThreadLocal.withInitial { WorkBuffers() }
@@ -162,18 +152,19 @@ object MediaCrypto {
             val entryFirstChunk=LongArray(entryCount) { data.u32(stsc.body+8+it*12) }
             val entrySamplesPerChunk=LongArray(entryCount) { data.u32(stsc.body+12+it*12) }
             // ISO BMFF auxiliary-info flags may insert an eight-byte type/parameter pair.
+            if(saiz.body+4>saiz.end) throw IOException("辅助索引截断")
             val sizeBase=saiz.body+4+(if(data.i32(saiz.body) and 1 != 0) 8 else 0)
             if(sizeBase+5>saiz.end) throw IOException("辅助索引截断")
             val auxDefault=data[sizeBase].u(); val auxCount=count(sizeBase+1,saiz.end)
             if(auxCount!=n || (auxDefault==0 && sizeBase+5+n>saiz.end)) throw IOException("辅助索引数量不一致")
             val auxSizes=IntArray(n) { if(auxDefault>0) auxDefault else data[sizeBase+5+it].u() }
+            if(saio.body+4>saio.end) throw IOException("不支持的辅助索引布局")
             val offsetBase=saio.body+4+(if(data.i32(saio.body) and 1 != 0) 8 else 0)
             val offsetWidth=if(data[saio.body].u()==1) 8 else 4
             if(count(offsetBase,saio.end)!=1 || offsetBase+4+offsetWidth>saio.end) throw IOException("不支持的辅助索引布局")
             var aux=if(offsetWidth==8) data.i64(offsetBase+4) else data.u32(offsetBase+4)
             var auxTotal=0L; for(v in auxSizes) auxTotal+=v.toLong()
-            val auxEnd=aux+auxTotal
-            if(aux<0 || auxEnd>data.size) throw IOException("辅助数据超出索引范围")
+            if(aux<0 || aux>data.size || auxTotal>data.size-aux) throw IOException("辅助数据超出索引范围")
             samples.ensureCapacity(samples.size+n)
             var sampleIndex=0; var entry=0
             for(chunk in offsets.indices) {
@@ -191,15 +182,16 @@ object MediaCrypto {
                         if(auxSize<10) throw IOException("不支持的加密样本格式")
                         val subs=(data[auxInt+8].u() shl 8) or data[auxInt+9].u()
                         if(auxSize!=10+subs*6) throw IOException("加密子样本索引异常")
-                        var offset=position; var encrypted=0L
+                        var offset=position; var encrypted=0L; val limitEnd=position+length
                         for(sub in 0 until subs) {
                             val at=auxInt+10+sub*6; val clear=(data[at].u() shl 8) or data[at+1].u(); val size=data.u32(at+2)
+                            if(clear>limitEnd-offset) throw IOException("加密子样本越界")
                             offset+=clear
-                            if(offset+size>position+length) throw IOException("加密子样本越界")
+                            if(size>limitEnd-offset) throw IOException("加密子样本越界")
                             if(size>0) samples+=Sample(offset,offset+size,iv,encrypted)
                             encrypted+=size; offset+=size
                         }
-                        if(offset!=position+length) throw IOException("加密子样本长度异常")
+                        if(offset!=limitEnd) throw IOException("加密子样本长度异常")
                     }
                     position+=length; aux+=auxSize; sampleIndex++
                 }
@@ -239,23 +231,11 @@ object MediaCrypto {
         while(low<high) { val middle=(low+high) ushr 1; if(samples[middle].end<=start) low=middle+1 else high=middle }
         if(low>=samples.size || samples[low].start>=end) return result
 
-        var maxSpan=0
-        for(i in low until samples.size) {
-            val sample=samples[i]; if(sample.start>=end) break
-            val begin=maxOf(start,sample.start); val stop=minOf(end,sample.end)
-            if(stop>begin) {
-                val span=(stop-begin).toInt()+16
-                if(span>maxSpan) maxSpan=span
-            }
-        }
-        if(maxSpan==0) return result
-
         val cipher=ctrCipher.get()
         val secretKey=SecretKeySpec(key,"AES")
         val buffers=workBuffers.get()
         val ivBuf=buffers.ivBuf
-        val inBuf=buffers.acquireIn(maxSpan)
-        val outBuf=buffers.acquireOut(maxSpan)
+        val chunkBuf=buffers.chunkBuf
         for(i in low until samples.size) {
             val sample=samples[i]; if(sample.start>=end) break
             val begin=maxOf(start,sample.start); val stop=minOf(end,sample.end); if(begin>=stop) continue
@@ -263,11 +243,17 @@ object MediaCrypto {
             addCounter128(sample.iv,relative/16,ivBuf)
             val offset=(begin-start).toInt()
             val len=(stop-begin).toInt()
-            for(z in 0 until skip) inBuf[z]=0
-            result.copyInto(inBuf,skip,offset,offset+len)
             cipher.init(Cipher.DECRYPT_MODE,secretKey,IvParameterSpec(ivBuf))
-            cipher.doFinal(inBuf,0,skip+len,outBuf,0)
-            outBuf.copyInto(result,offset,skip,skip+len)
+            if(skip>0) cipher.update(ZERO_16,0,skip,chunkBuf,0)
+            val endOffset=offset+len
+            var pos=offset
+            while(pos<endOffset) {
+                val n=minOf(CHUNK_SIZE,endOffset-pos)
+                if(pos+n<endOffset) cipher.update(result,pos,n,chunkBuf,0)
+                else cipher.doFinal(result,pos,n,chunkBuf,0)
+                chunkBuf.copyInto(result,pos,0,n)
+                pos+=n
+            }
         }
         return result
     }

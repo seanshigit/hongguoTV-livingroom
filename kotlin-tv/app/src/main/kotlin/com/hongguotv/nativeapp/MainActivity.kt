@@ -31,6 +31,15 @@ import java.util.concurrent.Executors
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class MainActivity: Activity() {
+    companion object {
+        @Volatile private var sharedPlaybackCache: PlaybackCache? = null
+        private fun sharedPlaybackCache(context: Context): PlaybackCache =
+            sharedPlaybackCache ?: synchronized(this) {
+                sharedPlaybackCache ?: PlaybackCache(File(context.applicationContext.cacheDir,"playback-v1")).also {
+                    sharedPlaybackCache=it
+                }
+            }
+    }
     private val bg=TvStyle.background; private val surface=TvStyle.surface
     private val accent=TvStyle.accent; private val white=TvStyle.text; private val muted=TvStyle.muted
     private val main=Handler(Looper.getMainLooper())
@@ -71,10 +80,13 @@ class MainActivity: Activity() {
     private data class PreloadOwner(val key: String,val ticket: Long)
     private var prefetchMediaItem: MediaItem?=null
     private var prefetchJob: java.util.concurrent.Future<*>?=null
+    private var profilePrewarmJob: java.util.concurrent.Future<*>?=null
     private var cachePrefetchJob: java.util.concurrent.Future<*>?=null
     private var prefetchScope: RequestScope?=null
+    private var profilePrewarmScope: RequestScope?=null
     private var cachePrefetchScope: RequestScope?=null
     private var prefetchedFor=""
+    private var prewarmedProfileKey=""
     private var cachePrefetchKey=""
     @Volatile private var cacheCompleteKey=""
     private var readySince=0L
@@ -116,8 +128,10 @@ class MainActivity: Activity() {
     private lateinit var account: OfficialAccountManager
     private var accountRestoreStarted=false
     private var accountReady=false
+    private var pendingAccountRefresh=false
     private var accountButton: TextView?=null
     private lateinit var playbackCache: PlaybackCache
+    private var cacheUiSerial=0L
     private lateinit var tvTools: TvTools
     private lateinit var updater: AppUpdater
     private lateinit var mediaSession: TvMediaSession
@@ -163,7 +177,7 @@ class MainActivity: Activity() {
     private val networkCallback=object: ConnectivityManager.NetworkCallback() {
         private fun changed(caps: NetworkCapabilities?=null) {
             refreshNetworkSnapshot(caps)
-            main.post { if(networkMetered() || !networkAvailable()) cancelPrefetch(); if(foreground && screen=="player" && playError && autoRecovery) scheduleRecovery() }
+            main.post { if(networkMetered() || !networkAvailable()) { cancelPrefetch(); cancelCachePrefetch(resetCompleted=false) }; if(foreground && screen=="player" && playError && autoRecovery) scheduleRecovery() }
         }
         override fun onAvailable(network: Network) { changed() }
         override fun onLost(network: Network) { changed() }
@@ -281,7 +295,7 @@ class MainActivity: Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.decorView.systemUiVisibility=View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-        library=Library(this); playbackCache=PlaybackCache(File(cacheDir,"playback-v1")); artwork=ArtworkLoader(this); tvTools=TvTools(this); root=FrameLayout(this).apply { setBackgroundColor(bg) }; setContentView(root)
+        library=Library(this); playbackCache=sharedPlaybackCache(this); artwork=ArtworkLoader(this); tvTools=TvTools(this); root=FrameLayout(this).apply { setBackgroundColor(bg) }; setContentView(root)
         account=OfficialAccountManager(this,library,{
             tvTools.refreshAccount()
             val status=account.status()
@@ -297,7 +311,7 @@ class MainActivity: Activity() {
         runCatching { connectivity.registerDefaultNetworkCallback(networkCallback); networkRegistered=true }
         io.execute { refreshNetworkSnapshot() }
         favoriteMonitor=FavoriteMonitor(library,repository) { refreshFavoriteLabels() }
-        danmaku=TvDanmaku(this,repository.http,{ player },{ val d=detail; val ep=d?.episodes?.getOrNull(episodeIndex); if(d!=null && ep!=null) d.series.id to ep else null })
+        danmaku=TvDanmaku(this,repository.http,{ player?.takeIf { playbackReady } },{ val d=detail; val ep=d?.episodes?.getOrNull(episodeIndex); if(d!=null && ep!=null) d.series.id to ep else null })
         mediaSession=TvMediaSession(this,{ if(foreground && screen=="player") requestPlayback(true) },{ if(foreground && screen=="player") requestPlayback(false) },{ position -> if(foreground && screen=="player") seekTo(position) },{ direction -> skipEpisode(direction) },{ if(foreground && screen=="player") returnToDetail() })
         message(base(),"正在读取本机记录…")
         loadLibrary()
@@ -317,18 +331,38 @@ class MainActivity: Activity() {
             if(!accountRestoreStarted) {
                 accountRestoreStarted=true
                 account.restore {
-                    accountReady=true
-                    if(!isDestroyed && foreground) {
-                        applyPlaybackCacheLimit()
-                        if(initialCatalogPending) showCatalog(load=true)
-                        favoriteMonitor.check()
-                    }
+                    reconcileForegroundAfterReady(fromAccountRestore=true)
                 }
-            } else if(accountReady && !isDestroyed && foreground) {
-                applyPlaybackCacheLimit()
-                if(initialCatalogPending) showCatalog(load=true)
-                favoriteMonitor.check()
+            } else if(accountReady) {
+                reconcileForegroundAfterReady(fromAccountRestore=false)
             }
+        }
+    }
+    private fun reconcileForegroundAfterReady(fromAccountRestore: Boolean) {
+        accountReady=true
+        if(fromAccountRestore) pendingAccountRefresh=true
+        if(isDestroyed || !foreground || !library.isLoaded) return
+        val needAccountRefresh=pendingAccountRefresh
+        pendingAccountRefresh=false
+        applyPlaybackCacheLimit()
+        var rebuiltCatalog=false
+        if(initialCatalogPending) {
+            showCatalog(load=true)
+            rebuiltCatalog=true
+        } else if(restoreStoppedPage) {
+            restoreStoppedPage=false
+            when(screen) {
+                "player" -> playEpisode(episodeIndex,startPosition,autoplay=false)
+                "detail" -> if(detail!=null) showDetail(false) else pendingDetail?.let { openDetail(it,directPlayback,autoplay=false) } ?: showCatalog()
+                else -> { showCatalog(load=!localCatalog() && catalog.isEmpty() && (tab==0 || tab==2 || (tab==1 && query.isNotBlank()))); rebuiltCatalog=true }
+            }
+        } else {
+            val waiting=deferredWork; deferredWork=null; waiting?.apply?.invoke()
+        }
+        if(needAccountRefresh && !rebuiltCatalog) refreshAccountHistory()
+        if(screen=="catalog") {
+            if(needAccountRefresh) favoriteMonitor.stop()
+            favoriteMonitor.check()
         }
     }
     private fun accountLabel(): String = "红果账号  ·  " + if(account.status().signedIn) "已登录" else "扫码登录"
@@ -339,7 +373,10 @@ class MainActivity: Activity() {
     }
     private fun applyPlaybackCacheLimit() {
         if(::playbackCache.isInitialized && ::library.isInitialized && library.isLoaded) {
-            playbackCache.setMaxBytes(library.playbackCacheMb*1024*1024)
+            val targetBytes=library.playbackCacheMb*1024L*1024L
+            if(playbackCache.maxBytes()!=targetBytes) {
+                io.execute { playbackCache.setMaxBytes(targetBytes) }
+            }
         }
     }
     private fun base(title: String?=null): LinearLayout {
@@ -461,7 +498,7 @@ class MainActivity: Activity() {
             loadedPages=cached?.loadedPages ?: 1; catalogNotice=""; foundCount=0
         }
         invalidatePage(); cancelPrefetch(); screen="catalog"; releaseCatalogViews(); val container=base()
-        if(foreground && library.isLoaded && !favoriteMonitor.running) main.post { if(foreground && screen=="catalog") favoriteMonitor.check() }
+        if(foreground && library.isLoaded && accountReady && !favoriteMonitor.running) main.post { if(foreground && accountReady && screen=="catalog") favoriteMonitor.check() }
         val top=row().apply { setPadding(0,0,0,dp(8)) }
         val brand=row()
         brand.addView(ImageView(this).apply { setImageResource(com.hongguotv.nativeapp.R.drawable.app_icon) },lp(dp(28),dp(28)).apply { rightMargin=dp(9) })
@@ -660,7 +697,7 @@ class MainActivity: Activity() {
                 val card=column(); card.setPadding(dp(4),dp(4),dp(4),dp(9)); focusStyle(card); card.contentDescription=item.title; card.tag=item.id; catalogCards[item.id]=card
                 val position=if(tab==2) ranking?.positions?.get(item.id) else null
                 val artwork=FrameLayout(this); card.addView(artwork,lp(-1,((width-dp(8))/TvStyle.POSTER_ASPECT).toInt()))
-                val image=ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO }; artwork.addView(image,FrameLayout.LayoutParams(-1,-1)); loadCover(image,item.cover); cardImages[item.id]=image to item.cover
+                val image=ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO }; artwork.addView(image,FrameLayout.LayoutParams(-1,-1)); cardImages[item.id]=image to item.cover
                 if(tab==2) {
                     val rankLabel=position?.rank?.let { "第 $it 名" } ?: "名次暂无"
                     artwork.addView(text(rankLabel,15f).apply { setTypeface(null,Typeface.BOLD); setPadding(dp(8),dp(5),dp(8),dp(5)); background=rounded(if((position?.rank ?: Int.MAX_VALUE)<=3) accent else Color.rgb(28,31,39)) },FrameLayout.LayoutParams(-2,-2,Gravity.TOP or Gravity.START))
@@ -679,7 +716,7 @@ class MainActivity: Activity() {
                         if(target!=null && target!==card && target.isFocusable) { if(event.action==KeyEvent.ACTION_DOWN) target.requestFocus(); true } else false
                     } else false
                 }
-                card.setOnFocusChangeListener { _,focused -> card.background=TvStyle.card(this,focused); if(focused) { catalogFocus=item.id; loadCover(image,item.cover); preview.show(item,selectionStatus(item)); if(!restoringScroll) scroll.post { scroll.smoothScrollTo(0,when { line.top<scroll.scrollY -> line.top; line.bottom>scroll.scrollY+scroll.height -> (line.bottom-scroll.height).coerceAtLeast(0); else -> scroll.scrollY }) } } }
+                card.setOnFocusChangeListener { _,focused -> card.background=TvStyle.card(this,focused); if(focused) { catalogFocus=item.id; if(!restoringScroll) loadCover(image,item.cover); preview.show(item,selectionStatus(item)); if(!restoringScroll) scroll.post { scroll.smoothScrollTo(0,when { line.top<scroll.scrollY -> line.top; line.bottom>scroll.scrollY+scroll.height -> (line.bottom-scroll.height).coerceAtLeast(0); else -> scroll.scrollY }) } } }
                 // The row measures its tallest card, then stretches siblings to keep badges aligned.
                 line.addView(card,lp(width,-1).apply { if(columnIndex<count-1) rightMargin=gap }); cards+=card
             }
@@ -735,7 +772,7 @@ class MainActivity: Activity() {
                     } }
                 }
                 if(changed) return
-                scroll.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                if(scroll.viewTreeObserver.isAlive) scroll.viewTreeObserver.removeOnGlobalLayoutListener(this)
                 savedScroll?.let { scroll.scrollTo(0,it) }
                 (cards.firstOrNull { it.hasFocus() }?.parent as? View)?.let { line ->
                     val y=when {
@@ -746,6 +783,7 @@ class MainActivity: Activity() {
                     scroll.scrollTo(0,y.coerceAtLeast(0))
                 }
                 restoringScroll=false
+                cardImages.values.forEach { (img,url) -> loadCover(img,url) }
             }
         })
     }
@@ -864,21 +902,45 @@ class MainActivity: Activity() {
             }
         }
     }
-    private fun playbackCacheLabel(): String {
-        val stats=playbackCache.stats()
-        val used=if(stats.bytes==0L) "0" else if(stats.bytes<1024*1024) "<1" else (stats.bytes/(1024*1024)).toString()
+    private fun playbackCacheLabel(stats: PlaybackCache.Stats?): String {
+        val used=stats?.let { if(it.bytes==0L) "0" else if(it.bytes<1024*1024) "<1" else (it.bytes/(1024*1024)).toString() } ?: "计算中…"
         return "播放缓存  ·  ${used} / ${library.playbackCacheMb} MB"
+    }
+    private fun refreshPlaybackCacheButton(button: TextView,action: (()->Unit)?=null,toast: String?=null) {
+        val ticket=generation; val serial=++cacheUiSerial
+        button.text=playbackCacheLabel(null)
+        io.execute {
+            runCatching { action?.invoke() }
+            val stats=runCatching { playbackCache.stats() }.getOrNull()
+            main.post {
+                if(isDestroyed) return@post
+                if(serial==cacheUiSerial && generation==ticket && screen=="catalog" && tab==5 && button.isAttachedToWindow) {
+                    button.text=playbackCacheLabel(stats)
+                }
+                if(toast!=null && foreground) Toast.makeText(this,toast,Toast.LENGTH_SHORT).show()
+            }
+        }
     }
     private fun showPlaybackCachePicker(anchor: TextView) {
         val options=PlaybackCacheSize.options
-        tvTools.choose("播放缓存大小 · 已用 ${playbackCacheLabel().substringAfter("·").trim()}",options.map { "${it} MB" },anchor,{ index ->
+        val summary=anchor.text.toString().substringAfter("·").trim()
+        tvTools.choose("播放缓存大小 · 已用 $summary",options.map { "${it} MB" },anchor,{ index ->
             val target=options[index]
-            library.playbackCacheMb=target; applyPlaybackCacheLimit(); anchor.text=playbackCacheLabel()
-            Toast.makeText(this,"播放缓存上限已设为 ${target} MB",Toast.LENGTH_SHORT).show()
+            library.playbackCacheMb=target
+            val targetBytes=target*1024L*1024L
+            refreshPlaybackCacheButton(
+                anchor,
+                action={ playbackCache.setMaxBytes(targetBytes) },
+                toast="播放缓存上限已设为 ${target} MB",
+            )
         },"清空缓存") {
             tvTools.confirm("清空播放缓存","删除已缓存的视频片段？不会影响收藏、观看进度和搜索记录。",anchor) {
-                cancelCachePrefetch(); playbackCache.clear(); anchor.text=playbackCacheLabel()
-                Toast.makeText(this,"播放缓存已清空",Toast.LENGTH_SHORT).show()
+                cancelCachePrefetch()
+                refreshPlaybackCacheButton(
+                    anchor,
+                    action={ playbackCache.clear() },
+                    toast="播放缓存已清空",
+                )
             }
         }
     }
@@ -925,7 +987,8 @@ class MainActivity: Activity() {
             }
         }
         lateinit var playbackCacheButton: TextView
-        playbackCacheButton=setting(device,playbackCacheLabel()) { showPlaybackCachePicker(playbackCacheButton) }
+        playbackCacheButton=setting(device,playbackCacheLabel(null)) { showPlaybackCachePicker(playbackCacheButton) }
+        refreshPlaybackCacheButton(playbackCacheButton)
         lateinit var accountSetting: TextView
         accountSetting=setting(device,accountLabel()) { tvTools.account(account,accountSetting) }
         accountButton=accountSetting
@@ -1174,6 +1237,7 @@ class MainActivity: Activity() {
             saveProgress()
             releasePlayer()
         }
+        cancelPrefetch()
         cancelRelatedLoad()
         nextSeasonDetail=null
         currentCollection=library.seasonCollection(series.id)
@@ -1233,15 +1297,16 @@ class MainActivity: Activity() {
         loadSeasonCollection(data.series,data.episodes.size)
         val episodeSection=column()
         content.addView(episodeSection)
-        fun renderEpisodeSection(shouldFocus: Boolean) {
+        fun renderEpisodeSection(focusMode: String) {
             episodeSection.removeAllViews()
+            if(data.episodes.isEmpty()) return
             val groupRow=row(); groupRow.setPadding(0,dp(3),0,dp(5))
             val maxGroup=data.episodes.lastIndex/20; group=group.coerceIn(0,maxGroup)
-            addButton(groupRow,"‹ 上一组") { if(group>0) { group--; renderEpisodeSection(true) } }.apply { isEnabled=group>0; isFocusable=group>0; alpha=if(group>0) 1f else .4f }
+            val prevBtn=addButton(groupRow,"‹ 上一组") { if(group>0) { group--; renderEpisodeSection("prev") } }.apply { isEnabled=group>0; isFocusable=group>0; alpha=if(group>0) 1f else .4f }
             groupRow.addView(text("第 ${group*20+1}—${minOf((group+1)*20,data.episodes.size)} 集",16f).apply { gravity=Gravity.CENTER },lp(dp(190),dp(42)))
-            addButton(groupRow,"下一组 ›") { if(group<maxGroup) { group++; renderEpisodeSection(true) } }.apply { isEnabled=group<maxGroup; isFocusable=group<maxGroup; alpha=if(group<maxGroup) 1f else .4f }
+            val nextBtn=addButton(groupRow,"下一组 ›") { if(group<maxGroup) { group++; renderEpisodeSection("next") } }.apply { isEnabled=group<maxGroup; isFocusable=group<maxGroup; alpha=if(group<maxGroup) 1f else .4f }
             lateinit var jump: TextView
-            jump=addButton(groupRow,"跳转集数") { tvTools.episodePicker(data.episodes.size,episodeIndex,jump) { target -> episodeIndex=target; group=target/20; renderEpisodeSection(true) } }
+            jump=addButton(groupRow,"跳转集数") { tvTools.episodePicker(data.episodes.size,episodeIndex,jump) { target -> episodeIndex=target; group=target/20; renderEpisodeSection("episode") } }
             episodeSection.addView(groupRow)
             val episodes=mutableListOf<View>()
             (group*20 until minOf((group+1)*20,data.episodes.size)).toList().chunked(10).forEach { numbers ->
@@ -1250,11 +1315,37 @@ class MainActivity: Activity() {
                 repeat(10-numbers.size) { line.addView(Space(this),lp(0,dp(42)).apply { weight=1f; rightMargin=dp(6) }) }
                 episodeSection.addView(line,lp(-1,dp(49)))
             }
-            episodes.forEachIndexed { i,v -> v.nextFocusLeftId=if(i%10==0) v.id else episodes[i-1].id; v.nextFocusRightId=if(i%10==9 || i==episodes.lastIndex) v.id else episodes[i+1].id; if(i>=10) v.nextFocusUpId=episodes[i-10].id; v.nextFocusDownId=if(i+10<episodes.size) episodes[i+10].id else v.id }
-            if(shouldFocus) episodes.getOrNull((episodeIndex-group*20).coerceIn(0,episodes.lastIndex))?.requestFocus()
+            if(episodes.isEmpty()) return
+            prevBtn.nextFocusDownId=episodes.first().id
+            nextBtn.nextFocusDownId=episodes[minOf(4,episodes.lastIndex)].id
+            jump.nextFocusDownId=episodes[minOf(7,episodes.lastIndex)].id
+            episodes.forEachIndexed { i,v ->
+                v.nextFocusLeftId=if(i%10==0) v.id else episodes[i-1].id
+                v.nextFocusRightId=if(i%10==9 || i==episodes.lastIndex) v.id else episodes[i+1].id
+                v.nextFocusUpId=if(i>=10) episodes[i-10].id else when {
+                    i<4 && prevBtn.isFocusable -> prevBtn.id
+                    i<7 && nextBtn.isFocusable -> nextBtn.id
+                    else -> jump.id
+                }
+                v.nextFocusDownId=if(i+10<episodes.size) episodes[i+10].id else if(i/10<episodes.lastIndex/10) episodes.last().id else v.id
+            }
+            val targetFocus: View?=when(focusMode) {
+                "prev" -> prevBtn.takeIf { it.isFocusable } ?: episodes.firstOrNull()
+                "next" -> nextBtn.takeIf { it.isFocusable } ?: episodes.firstOrNull()
+                "episode" -> episodes.getOrNull((episodeIndex-group*20).coerceIn(0,episodes.lastIndex))
+                else -> null
+            }
+            targetFocus?.let { target ->
+                target.requestFocus()
+                target.post {
+                    if(target.isAttachedToWindow) {
+                        target.requestRectangleOnScreen(android.graphics.Rect(0,0,target.width,target.height),false)
+                    }
+                }
+            }
         }
-        renderEpisodeSection(focusEpisode)
-        if(!focusEpisode) play.requestFocus()
+        renderEpisodeSection(if(focusEpisode) "episode" else "none")
+        if(!focusEpisode || data.episodes.isEmpty()) play.requestFocus()
         prewarmDetailEpisode(data,if(watched) 0 else resumeIndex)
     }
     private fun prewarmDetailEpisode(data: Detail,targetIndex: Int) {
@@ -1275,7 +1366,7 @@ class MainActivity: Activity() {
                         prefetchRepository.stream(id,maxQuality),
                         playbackCache,
                         cacheKey,
-                        refreshStream={ prefetchRepository.stream(id,maxQuality) },
+                        refreshStream={ repository.stream(id,maxQuality) },
                     ).also { remote=it; it.prepare() }
                 }
                 if(!preparedNext.complete(ticket,key,prepared)) prepared.close()
@@ -1286,6 +1377,7 @@ class MainActivity: Activity() {
         updater.interrupt()
         cancelCachePrefetch()
         val data=detail ?: return
+        if(data.episodes.isEmpty()) return
         val playbackStarted=android.os.SystemClock.elapsedRealtime()
         val reuse=screen=="player" && player!=null && playerView!=null && !recovering && !playError
         library.setWatched(data.series.id,false)
@@ -1293,25 +1385,25 @@ class MainActivity: Activity() {
         val prefetched=if(!recovering) preparedNext.take("${data.episodes[selectedIndex]}:${library.maxQuality}") else null
         val prefetchedSource=if(reuse && position==0L && prefetched!=null && prefetchMediaItem?.mediaId==data.episodes[selectedIndex]) prefetchMediaItem?.let { preloadManager?.getMediaSource(it) } else null
         saveProgress(); library.flush(); invalidatePage(); favoriteMonitor.stop(); releaseCatalogViews()
+        val outgoingVideo: RemoteVideo?
         if(reuse) {
             cancelRecovery(); cancelPrefetch(keepMediaSource=prefetchedSource!=null); tvTools.close(); dismissModals()
             episodePanel?.dismiss(); episodePanel=null
             playerListener?.let { player?.removeListener(it) }; playerListener=null
-            // Keep MediaCodec decoders warm across episode switches instead of tearing them down via stop().
-            if(prefetched==null) player?.pause()
-            video?.close(); video=null
+            outgoingVideo=video; video=null
             main.removeCallbacks(hideHud); cancelPendingSeek()
-        } else releasePlayer()
+        } else {
+            outgoingVideo=null
+            releasePlayer()
+        }
         switchingSeason=false
+        prewarmedProfileKey=""
         artwork.cancelPage(clearMemory=true)
-        video=prefetched
-        var firstReady=true; var firstFrame=true
         if(!recovering) recovery.reset()
         autoRecovery=false; readySince=0; startPosition=position.coerceAtLeast(0); requestedAutoplay=autoplay
         if(autoplay) sleepStopped=false
         screen="player"; episodeIndex=selectedIndex; group=episodeIndex/20
         panel=false; playError=false; playbackReady=false; quality=""; pausedForLifecycle=!autoplay
-        player?.playWhenReady=requestedAutoplay
         prefetchAttempts=0; prefetchAttemptAt=0
         if(autoplay) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1333,22 +1425,70 @@ class MainActivity: Activity() {
         }
         playbackTitle.text="${data.series.title}  ·  第 ${episodeIndex+1} 集"
         danmaku.foreground(true)
-        playbackText.text="正在获取播放地址…"; progressBar.progress=0; progressBar.visibility=View.VISIBLE
+        playbackText.text=if(prefetched!=null) "正在缓冲…" else "正在获取播放地址…"; progressBar.progress=0; progressBar.visibility=View.VISIBLE
         if(autoplay) hidePlaybackOverlay() else showHud()
         controls.removeAllViews(); controls.visibility=View.GONE; transportPlay=null; sleepButton=null
         syncMediaSession()
         val requestedId=data.episodes[episodeIndex]; val maxQuality=library.maxQuality; val ticket=generation
         val cacheKey=playbackCacheKey(requestedId,maxQuality)
-        work({
-            prefetched ?: RemoteVideo(
-                repository.http,
-                repository.stream(requestedId,maxQuality),
-                playbackCache,
-                cacheKey,
-                refreshStream={ repository.stream(requestedId,maxQuality) },
-            ).prepare()
-        }, { remote ->
+        if(prefetched!=null) {
+            attachPreparedVideo(
+                remote=prefetched,
+                prefetchedSource=prefetchedSource,
+                requestedId=requestedId,
+                position=position,
+                ticket=ticket,
+                data=data,
+                reuse=reuse,
+                prefetched=true,
+                playbackStarted=playbackStarted,
+                outgoingVideo=outgoingVideo,
+            )
+        } else {
+            if(reuse) {
+                player?.stop()
+                outgoingVideo?.close()
+            }
+            work({
+                RemoteVideo(
+                    repository.http,
+                    repository.stream(requestedId,maxQuality),
+                    playbackCache,
+                    cacheKey,
+                    refreshStream={ repository.stream(requestedId,maxQuality) },
+                ).prepare()
+            }, { remote ->
+                attachPreparedVideo(
+                    remote=remote,
+                    prefetchedSource=null,
+                    requestedId=requestedId,
+                    position=position,
+                    ticket=ticket,
+                    data=data,
+                    reuse=reuse,
+                    prefetched=false,
+                    playbackStarted=playbackStarted,
+                    outgoingVideo=null,
+                )
+            }, { problem -> playerFailure(problem) })
+        }
+    }
+    private fun attachPreparedVideo(
+        remote: RemoteVideo,
+        prefetchedSource: androidx.media3.exoplayer.source.MediaSource?,
+        requestedId: String,
+        position: Long,
+        ticket: Int,
+        data: Detail,
+        reuse: Boolean,
+        prefetched: Boolean,
+        playbackStarted: Long,
+        outgoingVideo: RemoteVideo?,
+    ) {
+        var firstReady=true; var firstFrame=true
+        try {
             video=remote; quality=remote.info.quality
+            if(hud.visibility==View.VISIBLE) updatePlaybackText()
             val p=player ?: run {
                 val load=DefaultLoadControl.Builder().setBufferDurationsMs(15000,45000,500,1500).setTargetBufferBytes(16*1024*1024).build()
                 val renderers=androidx.media3.exoplayer.DefaultRenderersFactory(this).setEnableDecoderFallback(true)
@@ -1393,11 +1533,8 @@ class MainActivity: Activity() {
                         if(firstReady) {
                             firstReady=false
                             readySince=android.os.SystemClock.elapsedRealtime()
-                            android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=${prefetched!=null} reused=$reuse elapsedMs=${readySince-playbackStarted}")
+                            android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=$prefetched reused=$reuse elapsedMs=${readySince-playbackStarted}")
                             if(!p.playWhenReady) showHud()
-                            if(!networkMetered() && networkAvailable()) {
-                                io.execute { PlaybackDeviceSession.shared.prewarmFreshProfile(prefetchHttp) }
-                            }
                         }
                         if(hud.visibility==View.VISIBLE) updatePlaybackText()
                     }
@@ -1423,7 +1560,7 @@ class MainActivity: Activity() {
                 override fun onRenderedFirstFrame() {
                     if(active() && firstFrame) {
                         firstFrame=false
-                        android.util.Log.i("HongguoTV","Playback first frame episode=${episodeIndex+1} preloaded=${prefetched!=null} media3Source=${prefetchedSource!=null} reused=$reuse elapsedMs=${android.os.SystemClock.elapsedRealtime()-playbackStarted}")
+                        android.util.Log.i("HongguoTV","Playback first frame episode=${episodeIndex+1} preloaded=$prefetched media3Source=${prefetchedSource!=null} reused=$reuse elapsedMs=${android.os.SystemClock.elapsedRealtime()-playbackStarted}")
                     }
                 }
                 override fun onIsPlayingChanged(playing: Boolean) { if(active()) { if(hud.visibility==View.VISIBLE) showHud(); syncMediaSession(); danmaku.notifyPlayerStateChanged() } }
@@ -1433,8 +1570,12 @@ class MainActivity: Activity() {
             }
             playerListener=listener; p.addListener(listener)
             val source=prefetchedSource ?: videoSource(remote,requestedId)
-            p.setMediaSource(source,position.coerceAtLeast(0)); p.prepare(); p.playWhenReady=foreground && requestedAutoplay && !pausedForLifecycle && episodePanel==null
-        }, { problem -> playerFailure(problem) })
+            p.setMediaSource(source,position.coerceAtLeast(0))
+            p.prepare()
+            p.playWhenReady=foreground && requestedAutoplay && !pausedForLifecycle && episodePanel==null
+        } finally {
+            if(outgoingVideo!==remote) outgoingVideo?.close()
+        }
     }
     private fun playbackCacheKey(id: String,quality: Int)="$id:$quality"
     private fun videoItem(id: String)=MediaItem.Builder().setMediaId(id).setUri("hongguotv://episode/$id").setMimeType(MimeTypes.VIDEO_MP4).build()
@@ -1477,7 +1618,9 @@ class MainActivity: Activity() {
     private fun cancelPrefetch(keepMediaSource: Boolean=false) {
         if(!keepMediaSource) preloadManager?.reset()
         prefetchScope?.cancel(); prefetchScope=null
+        profilePrewarmScope?.cancel(); profilePrewarmScope=null
         preparedNext.clear(); prefetchJob?.cancel(true); prefetchJob=null
+        profilePrewarmJob?.cancel(true); profilePrewarmJob=null
         prefetchedFor=""; prefetchMediaItem=null
     }
     private fun maybePrefetch() {
@@ -1496,12 +1639,29 @@ class MainActivity: Activity() {
             if(nextDet.episodes.isEmpty()) return
             nextDet.episodes[0]
         } else return
-        if(!PrefetchPolicy.nearEnd(p.currentPosition,p.duration,p.playbackParameters.speed)) return
         val quality=library.maxQuality; val key="$id:$quality"
-        if(preparedNext.isFresh(key) || prefetchJob?.isDone==false) return
+        val speed=p.playbackParameters.speed
+        val nearPrewarm=p.duration>0 && p.currentPosition in 0L until p.duration &&
+            speed.isFinite() && speed>0f && (p.duration-p.currentPosition)/speed<=55_000f
+        val nearEnd=PrefetchPolicy.nearEnd(p.currentPosition,p.duration,speed)
         val now=android.os.SystemClock.elapsedRealtime()
-        if(readySince==0L || now-readySince<3000 || p.bufferedPosition-p.currentPosition<5000) return
-        if(prefetchAttempts>=3 || (prefetchAttempts>0 && now-prefetchAttemptAt<15_000) || networkMetered() || !networkAvailable()) return
+        val canStartPrefetch=nearEnd &&
+            !preparedNext.isFresh(key) && prefetchJob?.isDone!=false &&
+            readySince!=0L && now-readySince>=3000 && p.bufferedPosition-p.currentPosition>=5000 &&
+            prefetchAttempts<3 && (prefetchAttempts==0 || now-prefetchAttemptAt>=15_000) &&
+            !networkMetered() && networkAvailable()
+        if(nearPrewarm && !canStartPrefetch && prewarmedProfileKey!=key &&
+            !preparedNext.isFresh(key) && prefetchJob?.isDone!=false &&
+            !networkMetered() && networkAvailable()
+        ) {
+            prewarmedProfileKey=key
+            profilePrewarmScope?.cancel(); profilePrewarmJob?.cancel(true)
+            val scope=RequestScope(); profilePrewarmScope=scope
+            profilePrewarmJob=prefetchWorker.submit {
+                runCatching { scope.run { PlaybackDeviceSession.shared.prewarmFreshProfile(prefetchHttp) } }
+            }
+        }
+        if(!canStartPrefetch) return
         cancelPrefetch(); prefetchedFor=key; prefetchAttemptAt=now; prefetchAttempts++
         val ticket=preparedNext.begin(key)
         val playbackTicket=generation
@@ -1515,7 +1675,7 @@ class MainActivity: Activity() {
                         prefetchRepository.stream(id,quality),
                         playbackCache,
                         playbackCacheKey(id,quality),
-                        refreshStream={ prefetchRepository.stream(id,quality) },
+                        refreshStream={ repository.stream(id,quality) },
                     ).also { remote=it; it.warm() }
                 }
                 if(preparedNext.complete(ticket,key,prepared)) main.post {
@@ -1781,11 +1941,11 @@ class MainActivity: Activity() {
     }
     private fun releasePlayer() {
         switchingSeason=false
+        prewarmedProfileKey=""
         if(::danmaku.isInitialized) danmaku.foreground(false)
         cancelRecovery(); cancelPrefetch(); cancelCachePrefetch(); mediaSession.deactivate(); tvTools.close(); dismissModals()
         preloadManager?.release(); preloadManager=null
-        val wasForeground=foreground; foreground=false
-        val oldPanel=episodePanel; episodePanel=null; oldPanel?.dismiss(); foreground=wasForeground
+        val oldPanel=episodePanel; episodePanel=null; oldPanel?.dismiss()
         main.removeCallbacks(hideHud); cancelPendingSeek()
         playerListener?.let { player?.removeListener(it) }; playerListener=null
         video?.close(); video=null; playerView?.player=null; playerView=null; player?.release(); player=null; playbackReady=false; transportPlay=null; sleepButton=null
@@ -1842,7 +2002,7 @@ class MainActivity: Activity() {
         super.onConfigurationChanged(newConfig)
         if(!library.isLoaded) return
         when(screen) {
-            "player" -> { val position=currentPosition(); val autoplay=player?.playWhenReady==true && !pausedForLifecycle; playEpisode(episodeIndex,position,autoplay) }
+            "player" -> if(!switchingSeason) { val position=currentPosition(); val autoplay=player?.playWhenReady==true && !pausedForLifecycle; playEpisode(episodeIndex,position,autoplay) }
             "detail" -> if(detail!=null) showDetail(false)
             else -> showCatalog()
         }
@@ -1850,25 +2010,13 @@ class MainActivity: Activity() {
     override fun onResume() {
         super.onResume(); foreground=true; main.removeCallbacks(tick); main.post(tick)
         if(library.isLoaded && accountReady) {
-            applyPlaybackCacheLimit()
-            if(initialCatalogPending) showCatalog(load=true)
-            else if(restoreStoppedPage) {
-                restoreStoppedPage=false
-                when(screen) {
-                    "player" -> playEpisode(episodeIndex,startPosition,autoplay=false)
-                    "detail" -> if(detail!=null) showDetail(false) else pendingDetail?.let { openDetail(it,directPlayback,autoplay=false) } ?: showCatalog()
-                    else -> showCatalog(load=!localCatalog() && catalog.isEmpty() && (tab==0 || tab==2 || (tab==1 && query.isNotBlank())))
-                }
-            } else {
-                val waiting=deferredWork; deferredWork=null; waiting?.apply?.invoke()
-            }
-            if(screen=="catalog") favoriteMonitor.check()
-            if(screen=="player") {
-                if(!requestedAutoplay) showHud()
-                syncMediaSession()
-                if(::danmaku.isInitialized) danmaku.foreground(true)
-            }
+            reconcileForegroundAfterReady(fromAccountRestore=false)
         } else libraryLoadError?.let(::showLibraryError)
+        if(library.isLoaded && screen=="player" && !restoreStoppedPage) {
+            if(!requestedAutoplay) showHud()
+            syncMediaSession()
+            if(::danmaku.isInitialized) danmaku.foreground(true)
+        }
         // Resume updater AFTER view restoration so any permission-return dialog binds to the live view tree.
         updater.resume()
     }

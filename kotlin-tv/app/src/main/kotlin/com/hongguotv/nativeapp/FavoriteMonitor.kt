@@ -34,7 +34,10 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
     var lastChangedId: String? = null; private set
 
     fun check(force: Boolean = false) {
-        if (running || destroyed || !library.isLoaded) return
+        if (destroyed || !library.isLoaded) return
+        if (running) {
+            if (force) stop() else return
+        }
         val now = System.currentTimeMillis()
         val favorites = library.favorites()
         val items = favorites.filter { force || library.favoriteUpdate(it.id)?.let { now - it.checkedAt !in 0 until 3_600_000L } != false }
@@ -63,14 +66,14 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
             }
         }
 
-        fun pump() {
+        fun pump(notify: Boolean = false) {
             if (ticket != epoch) return
+            var startedAny = false
             while (!aborted && inFlight < CONCURRENCY && dispatched < items.size) {
                 val item = items[dispatched++]
                 val started = System.currentTimeMillis()
                 inFlight++
-                status = "检查更新 ${minOf(completed + 1, items.size)}/${items.size}…"
-                changed()
+                startedAny = true
                 var futureRef: Future<*>? = null
                 val submitted = worker.submit {
                     if (ticket != epoch) return@submit
@@ -85,7 +88,13 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
                         if (ticket != epoch) return@post
                         futureRef?.let { activeJobs.remove(it) }
                         inFlight--
+                        if (aborted) {
+                            finishIfDone()
+                            return@post
+                        }
                         result.onSuccess { (currentCount, resolved) ->
+                            consecutiveFailures = 0
+                            if (!library.favorite(item.id)) return@onSuccess
                             val freshCollection = resolved?.collection
                             val authoritativeStandalone = resolved?.authoritative == true && freshCollection == null
                             val previousCollection = library.seasonCollection(item.id)
@@ -111,7 +120,6 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
                             freshCollection?.let { library.saveSeasonCollection(it) }
                             library.observeFavorite(item.id, totalTracked, started, acknowledge = upgradingSingleBaseline || authoritativeStandalone)
                             lastChangedId = item.id
-                            consecutiveFailures = 0
                         }.onFailure {
                             failures++
                             consecutiveFailures++
@@ -121,16 +129,15 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
                             }
                         }
                         completed++
-                        if (completed < items.size && !aborted) {
-                            status = "检查更新 ${completed + 1}/${items.size}…"
-                            changed()
-                        }
-                        pump()
-                        finishIfDone()
+                        pump(notify = true)
                     }
                 }
                 futureRef = submitted
                 activeJobs += submitted
+            }
+            if ((notify || startedAny) && !aborted && completed < items.size) {
+                status = "检查更新 ${minOf(completed + 1, items.size)}/${items.size}…"
+                changed()
             }
             finishIfDone()
         }
@@ -139,11 +146,13 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
 
     fun stop() {
         epoch++
-        if (running) status = "更新检查已暂停，返回目录后继续"
+        val wasRunning = running
+        if (wasRunning) status = "更新检查已暂停，返回目录后继续"
         running = false
         scope?.cancel(); scope = null
         activeJobs.toList().forEach { it.cancel(true) }
         activeJobs.clear()
+        if (wasRunning && !destroyed) changed()
     }
 
     fun destroy() { destroyed = true; stop(); worker.shutdownNow() }

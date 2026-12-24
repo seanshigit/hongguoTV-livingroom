@@ -26,8 +26,11 @@ class RemoteVideo(
     @Volatile private var resolvedCacheKey: String?=null
     @Volatile var info: StreamInfo=initialInfo
         private set
+    companion object {
+        private val CONTENT_RANGE = Regex("bytes (\\d+)-(\\d+)/(\\d+)")
+    }
     data class Range(val bytes: ByteArray,val total: Long)
-    var total: Long=0; private set
+    @Volatile var total: Long=0; private set
     @Volatile private var prefix=byteArrayOf()
     private fun currentCandidate() = candidates[candidateIndex]
     private fun resetPrepared() { preparedState=null; resolvedCacheKey=null; total=0; prefix=byteArrayOf() }
@@ -68,19 +71,7 @@ class RemoteVideo(
                 if (offset >= end) break
             }
             val len = minOf(512 * 1024L, end - offset).toInt()
-            val req = Request.Builder()
-                .url(snap.candidate.url)
-                .header("User-Agent", VendorConstants.VIDEO_UA)
-                .header("Referer", "https://novel.snssdk.com/")
-                .header("Range", "bytes=$offset-${offset + len - 1}")
-                .header("Accept-Encoding", "identity")
-                .build()
-            val raw = RequestScope.execute(warmHttp.newCall(req)) { response ->
-                if (response.code != 206) throw HttpStatusException(response.code, response.header("Retry-After"), "预缓存分段异常（HTTP ${response.code}）")
-                val body = response.body ?: throw IOException("预缓存分段为空")
-                body.source().readByteArray(len.toLong())
-            }
-            if (raw.size != len) throw IOException("预缓存分段长度不匹配")
+            val raw = executeRange(warmHttp, snap.candidate.url, offset, offset + len - 1, snap.total).bytes
             val decrypted = MediaCrypto.decrypt(raw, offset, snap.candidate.key, snap.prepared, inPlace = true)
             targetCache.write(snap.resolvedKey, offset, decrypted)
             offset += len
@@ -100,28 +91,54 @@ class RemoteVideo(
         val candidate=currentCandidate()
         info=StreamInfo(candidate.url,candidate.key,candidate.quality,candidates.drop(candidateIndex+1))
     }
+    private fun rangeRequest(url: String, start: Long, end: Long): Request =
+        Request.Builder()
+            .url(url)
+            .header("User-Agent", VendorConstants.VIDEO_UA)
+            .header("Referer", "https://novel.snssdk.com/")
+            .header("Range", "bytes=$start-$end")
+            .header("Accept-Encoding", "identity")
+            .build()
+    private fun executeRange(
+        client: OkHttpClient,
+        url: String,
+        start: Long,
+        end: Long,
+        expectedTotal: Long,
+        request: Request = rangeRequest(url, start, end),
+    ): Range {
+        if (closed) throw IOException("播放请求已取消")
+        val call = client.newCall(request)
+        synchronized(calls) {
+            if (closed) throw IOException("播放请求已取消")
+            calls += call
+        }
+        try {
+            return RequestScope.execute(call) { response ->
+                if (response.code != 206) throw HttpStatusException(response.code, response.header("Retry-After"), "视频服务器不支持分段读取（HTTP ${response.code}）")
+                val match = CONTENT_RANGE.matchEntire(response.header("Content-Range").orEmpty()) ?: throw IOException("视频分段响应异常")
+                val (beginStr, finishStr, sizeStr) = match.destructured
+                val begin = beginStr.toLongOrNull() ?: throw IOException("视频分段响应异常")
+                val finish = finishStr.toLongOrNull() ?: throw IOException("视频分段响应异常")
+                val full = sizeStr.toLongOrNull() ?: throw IOException("视频分段响应异常")
+                val last = minOf(end, full - 1)
+                if (begin != start || finish != last || full <= 0) throw IOException("视频分段范围不匹配")
+                if (expectedTotal != 0L && full != expectedTotal) throw IOException("视频资源已变化，请重试")
+                val n = (last - start + 1).toInt()
+                val body = response.body ?: throw IOException("视频分段为空")
+                val bytes = body.source().readByteArray(n.toLong())
+                Range(bytes, full)
+            }
+        } finally {
+            synchronized(calls) { calls -= call }
+        }
+    }
     private fun range(start: Long,end: Long): Range {
         if(closed) throw IOException("播放请求已取消")
         require(start>=0 && end>=start && end-start<8*1024*1024)
-        val request=Request.Builder().url(currentCandidate().url).header("User-Agent",VendorConstants.VIDEO_UA).header("Referer","https://novel.snssdk.com/").header("Range","bytes=$start-$end").header("Accept-Encoding","identity").build()
-        return NetworkRetry.execute(request) {
-            if(closed) throw IOException("播放请求已取消")
-            val call=http.newCall(request)
-            synchronized(calls) { if(closed) throw IOException("播放请求已取消"); calls+=call }
-            try {
-                RequestScope.execute(call) { response ->
-                    if(response.code!=206) throw HttpStatusException(response.code,response.header("Retry-After"),"视频服务器不支持分段读取（HTTP ${response.code}）")
-                    val match=Regex("bytes (\\d+)-(\\d+)/(\\d+)").matchEntire(response.header("Content-Range").orEmpty()) ?: throw IOException("视频分段响应异常")
-                    val (begin,finish,size)=match.destructured
-                    val full=size.toLong(); val last=minOf(end,full-1)
-                    if(begin.toLong()!=start || finish.toLong()!=last || full<=0) throw IOException("视频分段范围不匹配")
-                    if(total!=0L && full!=total) throw IOException("视频资源已变化，请重试")
-                    val n=(last-start+1).toInt(); val body=response.body ?: throw IOException("视频分段为空")
-                    val bytes=body.source().readByteArray(n.toLong())
-                    Range(bytes,full)
-                }
-            } finally { synchronized(calls) { calls-=call } }
-        }
+        val url=currentCandidate().url
+        val request=rangeRequest(url,start,end)
+        return NetworkRetry.execute(request) { executeRange(http,url,start,end,total,request) }
     }
     @Synchronized fun prepare(): RemoteVideo {
         preparedState?.let { return this }
@@ -144,6 +161,7 @@ class RemoteVideo(
                 return this
             } catch(e: Exception) {
                 if(closed) throw IOException("播放请求已取消",e)
+                RequestScope.ensureActive()
                 failure=if(e is IOException) e else IOException("视频候选地址校验失败",e)
                 if(candidateIndex+1>=candidates.size) break
                 candidateIndex++
@@ -186,7 +204,7 @@ class RemoteVideo(
         if(refreshedOn403 || refreshStream==null) return false
         if(error !is HttpStatusException || error.status!=403) return false
         refreshedOn403=true
-        val fresh=try { refreshStream.invoke() } catch(_: Exception) { return false }
+        val fresh=try { refreshStream.invoke() } catch(_: Exception) { RequestScope.ensureActive(); return false }
         val nextCandidates=fresh.candidates()
         if(nextCandidates.isEmpty()) return false
         candidates=nextCandidates
@@ -200,8 +218,8 @@ class RemoteVideo(
         if(closed) throw IOException("播放请求已取消")
         while(true) {
             RequestScope.ensureActive()
-            if(preparedState==null) prepare()
             try {
+                if(preparedState==null) prepare()
                 return readCurrent(start,length).also { refreshedOn403=false }
             } catch(error: IOException) {
                 RequestScope.ensureActive()
@@ -210,13 +228,26 @@ class RemoteVideo(
                     resetPrepared(); publishCandidate()
                     // Rebuild and match the resource on the replacement CDN before
                     // retrying the exact range. prepare() rejects different MP4s.
-                    prepare()
-                    continue
+                    try {
+                        prepare()
+                        continue
+                    } catch(switchError: IOException) {
+                        RequestScope.ensureActive()
+                        val cause=if(error is HttpStatusException && error.status==403) error else switchError
+                        if(tryRefreshExpiredStream(cause)) continue
+                        throw switchError
+                    }
                 }
                 if(tryRefreshExpiredStream(error)) continue
                 throw error
             }
         }
     }
-    override fun close() { synchronized(calls) { closed=true; calls.toList().forEach { it.cancel() }; calls.clear() } }
+    override fun close() {
+        val active=synchronized(calls) {
+            closed=true
+            calls.toList().also { calls.clear() }
+        }
+        active.forEach { it.cancel() }
+    }
 }

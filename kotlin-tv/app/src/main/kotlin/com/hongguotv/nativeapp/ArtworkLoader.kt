@@ -31,7 +31,7 @@ class ArtworkLoader(context: Context) {
         const val PRIORITY_FOCUSED = 0
         const val PRIORITY_VISIBLE = 1
         const val PRIORITY_PREFETCH = 2
-        private const val MAX_PENDING = 24
+        private const val MAX_PENDING = 32
         private const val MAX_BYTES = 4 * 1024 * 1024
     }
 
@@ -71,6 +71,7 @@ class ArtworkLoader(context: Context) {
     private val bindings = WeakHashMap<ImageView, Binding>()
     private var owner = 0L
     private var order = 0L
+    private var hasDroppedPending = false
     @Volatile private var closed = false
 
     init { repeat(workerCount) { workers.execute(::work) } }
@@ -125,9 +126,13 @@ class ArtworkLoader(context: Context) {
             }
             if (pending.size >= MAX_PENDING) {
                 val worst = pending.maxWithOrNull(compareBy<Job> { it.priority }.thenBy { -it.order })!!
-                if (worst.priority < binding.priority) return
+                if (worst.priority < binding.priority) {
+                    hasDroppedPending = true
+                    return
+                }
                 cancelLocked(worst)
                 cancelled = worst
+                hasDroppedPending = true
             }
             val job = Job(key, owner, binding.priority, ++order)
             job.listeners += binding
@@ -169,6 +174,7 @@ class ArtworkLoader(context: Context) {
     /** Release every old-page listener and bitmap binding, including queued and in-flight requests. */
     fun cancelPage(clearMemory: Boolean = false) {
         owner++
+        hasDroppedPending = false
         val old = bindings.values.toList()
         old.forEach { binding -> binding.view.get()?.setImageDrawable(null); unbind(binding) }
         val cancelled = synchronized(signal) {
@@ -227,7 +233,7 @@ class ArtworkLoader(context: Context) {
                             else binding.failed = job.key
                         }
                     }
-                    refillVisible()
+                    if (hasDroppedPending) refillVisible()
                 }
             }
         }
@@ -235,10 +241,27 @@ class ArtworkLoader(context: Context) {
 
     // Dropped preloads must not leave a visible card blank when a queue slot becomes free.
     private fun refillVisible() {
+        if (!hasDroppedPending) return
+        val activeKeys: Set<Key>
+        val pendingBefore: Int
+        synchronized(signal) {
+            activeKeys = jobs.keys.toHashSet()
+            pendingBefore = pending.size
+        }
+        val headroom = MAX_PENDING - pendingBefore
+        if (headroom <= 0) return
         val visible = Rect()
-        bindings.values.toList().filter { binding ->
-            binding.applied != binding.key && binding.failed != binding.key && binding.view.get()?.getGlobalVisibleRect(visible) == true
-        }.sortedBy { it.priority }.take(MAX_PENDING).forEach(::request)
+        val candidates = bindings.values.toList().filter { binding ->
+            val key = binding.key
+            key != null &&
+                binding.applied != key &&
+                binding.failed != key &&
+                key !in activeKeys &&
+                binding.view.get()?.getGlobalVisibleRect(visible) == true
+        }.sortedBy { it.priority }
+        hasDroppedPending = false
+        candidates.take(headroom).forEach(::request)
+        if (candidates.size > headroom) hasDroppedPending = true
     }
 
     private fun fetch(job: Job): Bitmap? {
@@ -279,9 +302,9 @@ class ArtworkLoader(context: Context) {
         val options = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888 }
         val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
         if (job.cancelled) { decoded.recycle(); return null }
-        // Let HWUI GPU scale posters that are already within 2x of target bounds, avoiding a second
-        // full-size ARGB_8888 allocation and CPU bilinear filter pass on every poster.
-        if (decoded.width <= width * 2 && decoded.height <= height * 2) return decoded
+        // Let HWUI GPU scale posters within 2x of target pixel area, keeping LruCache memory bounded
+        // while avoiding redundant CPU downscaling for near-target decodes.
+        if (decoded.width.toLong() * decoded.height <= width.toLong() * height * 2L) return decoded
         val result = try { Bitmap.createScaledBitmap(decoded, width, height, true) }
         catch (problem: Throwable) { decoded.recycle(); throw problem }
         if (result !== decoded) decoded.recycle()

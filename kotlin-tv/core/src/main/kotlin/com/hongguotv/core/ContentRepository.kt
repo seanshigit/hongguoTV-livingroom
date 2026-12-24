@@ -71,9 +71,9 @@ class ContentRepository(
         var complete=false
     }
     private val titleCatalogs=mutableMapOf<ContentType,TitleCatalog>()
-    private val categorySlugs=mutableMapOf<ContentType,List<String>>()
-    private val relatedCache=linkedMapOf<String,List<RelatedWork>>()
-    private val seriesSeasonsCache=linkedMapOf<String,List<RelatedWork>>()
+    private val categorySlugs=java.util.concurrent.ConcurrentHashMap<ContentType,List<String>>()
+    private val relatedCache=linkedMapOf<String,Pair<Long,List<RelatedWork>>>()
+    private val seriesSeasonsCache=linkedMapOf<String,Pair<Long,List<RelatedWork>>>()
     private val supplementHttp by lazy { http.newBuilder().connectTimeout(3,TimeUnit.SECONDS).readTimeout(3,TimeUnit.SECONDS).callTimeout(4,TimeUnit.SECONDS).build() }
     private val playbackModelHttp by lazy {
         http.newBuilder().connectTimeout(5,TimeUnit.SECONDS).readTimeout(8,TimeUnit.SECONDS)
@@ -143,23 +143,41 @@ class ContentRepository(
         val items=first.items.toMutableList()
         var more=first.hasMore; var loaded=1; var notice=""
         if(more) {
+            val wantPage3=first.totalPages==null || first.totalPages>=3
             val scope=RequestScope.current()
-            val pool=java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
-                Thread(r,"hongguotv-discover").apply { isDaemon=true }
-            }
+            var pool: java.util.concurrent.ExecutorService?=null
+            var f3: java.util.concurrent.Future<Result<CatalogPage>>?=null
             try {
-                val f2=pool.submit<Result<CatalogPage>> { runCatching { if(scope!=null) scope.run { home(2,type) } else home(2,type) } }
-                val f3=pool.submit<Result<CatalogPage>> { runCatching { if(scope!=null) scope.run { home(3,type) } else home(3,type) } }
-                val r2=try { f2.get() } catch(e: Exception) { Result.failure(e) }
+                if(wantPage3) {
+                    pool=java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                        Thread(r,"hongguotv-discover").apply { isDaemon=true }
+                    }
+                    f3=pool.submit<Result<CatalogPage>> { runCatching { if(scope!=null) scope.run { home(3,type) } else home(3,type) } }
+                }
+                val r2=try {
+                    Result.success(home(2,type))
+                } catch(e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("请求已取消",e)
+                } catch(e: Exception) {
+                    Result.failure(e)
+                }
                 if(r2.isFailure) {
-                    f3.cancel(true)
+                    f3?.cancel(true)
                     RequestScope.ensureActive()
                     notice="部分内容未加载，刷新可重试"
                 } else {
                     val p2=r2.getOrThrow()
                     items+=p2.items; more=p2.hasMore; loaded=2
-                    if(more) {
-                        val r3=try { f3.get() } catch(e: Exception) { Result.failure(e) }
+                    if(more && f3!=null) {
+                        val r3=try {
+                            f3.get()
+                        } catch(e: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            throw IOException("请求已取消",e)
+                        } catch(e: Exception) {
+                            Result.failure(e)
+                        }
                         if(r3.isFailure) {
                             RequestScope.ensureActive()
                             notice="部分内容未加载，刷新可重试"
@@ -168,11 +186,12 @@ class ContentRepository(
                             items+=p3.items; more=p3.hasMore; loaded=3
                         }
                     } else {
-                        f3.cancel(true)
+                        f3?.cancel(true)
                     }
                 }
             } finally {
-                pool.shutdownNow()
+                f3?.cancel(true)
+                pool?.shutdownNow()
             }
         }
         return CatalogPage(valid(items).take(90),more,loadedPages=loaded,notice=notice)
@@ -483,7 +502,11 @@ class ContentRepository(
      */
     fun seriesSeasons(id: String, force: Boolean = false): List<RelatedWork> {
         require(id.matches(Regex("[0-9]{1,30}")))
-        if (!force) synchronized(seriesSeasonsCache) { seriesSeasonsCache[id]?.let { return it } }
+        if (!force) {
+            synchronized(seriesSeasonsCache) {
+                seriesSeasonsCache[id]?.takeIf { clock() - it.first in 0..1_800_000L }?.second
+            }?.let { return it }
+        }
         var failure: Exception? = null
         val values = VendorConstants.device.toMutableMap().apply {
             for (key in listOf("version_code", "manifest_version_code", "update_version_code", "pv_player")) {
@@ -522,8 +545,9 @@ class ContentRepository(
                 }
                 val rows = RelatedWorks.parseSeriesSeasons(raw)
                 synchronized(seriesSeasonsCache) {
-                    if (seriesSeasonsCache.size >= 32) seriesSeasonsCache.remove(seriesSeasonsCache.keys.first())
-                    seriesSeasonsCache[id] = rows
+                    seriesSeasonsCache.remove(id)
+                    while (seriesSeasonsCache.size >= 32) seriesSeasonsCache.remove(seriesSeasonsCache.keys.first())
+                    seriesSeasonsCache[id] = clock() to rows
                 }
                 return rows
             } catch (problem: Exception) {
@@ -563,7 +587,11 @@ class ContentRepository(
 
     fun related(id: String, force: Boolean = false): List<RelatedWork> {
         require(id.matches(Regex("[0-9]{1,30}")))
-        if (!force) synchronized(relatedCache) { relatedCache[id]?.let { return it } }
+        if (!force) {
+            synchronized(relatedCache) {
+                relatedCache[id]?.takeIf { clock() - it.first in 0..1_800_000L }?.second
+            }?.let { return it }
+        }
         var failure: Exception? = null
         val values = VendorConstants.device.toMutableMap().apply {
             for (key in listOf("version_code", "manifest_version_code", "update_version_code", "pv_player")) {
@@ -604,8 +632,9 @@ class ContentRepository(
                 }
                 val rows = RelatedWorks.parse(raw, id)
                 synchronized(relatedCache) {
-                    if (relatedCache.size >= 16) relatedCache.remove(relatedCache.keys.first())
-                    relatedCache[id] = rows
+                    relatedCache.remove(id)
+                    while (relatedCache.size >= 16) relatedCache.remove(relatedCache.keys.first())
+                    relatedCache[id] = clock() to rows
                 }
                 return rows
             } catch (problem: Exception) {

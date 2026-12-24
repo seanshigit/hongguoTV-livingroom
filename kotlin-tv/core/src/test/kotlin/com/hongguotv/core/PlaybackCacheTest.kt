@@ -2,7 +2,13 @@ package com.hongguotv.core
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.RandomAccessFile
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class PlaybackCacheTest {
     @Test fun cacheSizeSettingRoundTripsAndNormalizesUnsupportedValues() {
@@ -117,6 +123,180 @@ class PlaybackCacheTest {
             val reloaded = PlaybackCache(directory, 1024)
             assertArrayEquals(first + second, reloaded.read("episode:1080", 0, 32))
         } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun externallyDeletedOrTruncatedSegmentIsEvictedFromIndexAndContiguousEnd() {
+        val directory = Files.createTempDirectory("hongguotv-playback-cache-evict-stale").toFile()
+        val cache = PlaybackCache(directory, 1024)
+        try {
+            val payload = ByteArray(16) { (it + 10).toByte() }
+            cache.write("episode:720", 0, payload)
+            assertEquals(16L, cache.contiguousEnd("episode:720"))
+            assertEquals(16L, cache.stats().bytes)
+
+            val segFile = directory.listFiles()!!.single { it.name.endsWith(".seg") }
+            assertTrue(segFile.delete())
+            assertNull(cache.read("episode:720", 0, 16))
+            assertEquals(0L, cache.contiguousEnd("episode:720"))
+            assertEquals(0L, cache.stats().bytes)
+            assertEquals(0, cache.stats().files)
+
+            cache.write("episode:720", 0, payload)
+            assertEquals(16L, cache.contiguousEnd("episode:720"))
+            val segFile2 = directory.listFiles()!!.single { it.name.endsWith(".seg") }
+            segFile2.writeBytes(ByteArray(4))
+            assertNull(cache.read("episode:720", 0, 16))
+            assertEquals(0L, cache.contiguousEnd("episode:720"))
+            assertEquals(0L, cache.stats().bytes)
+            assertEquals(0, cache.stats().files)
+        } finally {
+            cache.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun readFailureDoesNotEvictConcurrentlyReplacedSegment() {
+        val directory = Files.createTempDirectory("hongguotv-playback-cache-identity").toFile()
+        val original = ByteArray(16) { (it + 1).toByte() }
+        val replacement = ByteArray(16) { (it + 80).toByte() }
+        val replaced = AtomicBoolean(false)
+        val cacheRef = AtomicReference<PlaybackCache>()
+        val executor = Executors.newSingleThreadExecutor()
+        val cache = PlaybackCache(
+            directory = directory,
+            initialMaxBytes = 1024,
+            writeExecutor = executor,
+            readSliceFile = { file, fileOffset, dest, destOffset, byteCount, expectedSize ->
+                if (replaced.compareAndSet(false, true)) {
+                    // Simulate another writer publishing a fresh segment while this stale read fails.
+                    cacheRef.get().write("episode:1080", 0, replacement)
+                    false
+                } else {
+                    if (file.length() < expectedSize) false
+                    else {
+                        RandomAccessFile(file, "r").use { raf ->
+                            raf.seek(fileOffset)
+                            raf.readFully(dest, destOffset, byteCount)
+                        }
+                        true
+                    }
+                }
+            },
+        )
+        cacheRef.set(cache)
+        try {
+            cache.write("episode:1080", 0, original)
+            assertNull(cache.read("episode:1080", 0, 16))
+            assertEquals(16L, cache.stats().bytes)
+            assertEquals(1, cache.stats().files)
+            assertEquals(16L, cache.contiguousEnd("episode:1080"))
+            assertArrayEquals(replacement, cache.read("episode:1080", 0, 16))
+        } finally {
+            cache.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun writeAsyncBackpressureStrictlyCapsPendingBytesAndNeverPersistsDroppedEntries() {
+        val directory = Files.createTempDirectory("hongguotv-playback-cache-backpressure").toFile()
+        val writerPaused = CountDownLatch(1)
+        val releaseWriter = CountDownLatch(1)
+        val executor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "test-cache-writer").apply { isDaemon = true }
+        }
+        executor.execute {
+            writerPaused.countDown()
+            releaseWriter.await(10, TimeUnit.SECONDS)
+        }
+        assertTrue(writerPaused.await(5, TimeUnit.SECONDS))
+        val cache = PlaybackCache(directory, 32L * 1024 * 1024, executor)
+        try {
+            val oneMb = 1024 * 1024
+            for (i in 0 until 10) {
+                cache.writeAsync("episode:1080", i.toLong() * oneMb, ByteArray(oneMb) { i.toByte() })
+            }
+            // Segments 0 and 1 must be evicted from pending to enforce the 8 MB cap.
+            assertNull(cache.read("episode:1080", 0, 16))
+            assertNull(cache.read("episode:1080", oneMb.toLong(), 16))
+            assertArrayEquals(ByteArray(16) { 2.toByte() }, cache.read("episode:1080", 2L * oneMb, 16))
+            assertArrayEquals(ByteArray(16) { 9.toByte() }, cache.read("episode:1080", 9L * oneMb, 16))
+
+            // Resume writer and wait for drainPending() to complete via an executor barrier.
+            releaseWriter.countDown()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(8, cache.stats().files)
+            assertEquals(8L * oneMb, cache.stats().bytes)
+            assertNull(cache.read("episode:1080", 0, 16))
+            assertNull(cache.read("episode:1080", oneMb.toLong(), 16))
+            for (i in 2 until 10) {
+                assertArrayEquals(ByteArray(16) { i.toByte() }, cache.read("episode:1080", i.toLong() * oneMb, 16))
+            }
+            val reloaded = PlaybackCache(directory, 32L * 1024 * 1024)
+            try {
+                assertEquals(8, reloaded.stats().files)
+                assertNull(reloaded.read("episode:1080", 0, 16))
+                assertNull(reloaded.read("episode:1080", oneMb.toLong(), 16))
+            } finally {
+                reloaded.close()
+            }
+        } finally {
+            releaseWriter.countDown()
+            cache.close()
+            assertTrue(executor.isShutdown)
+            directory.deleteRecursively()
+        }
+
+        // Verify close() on default PlaybackCache shuts down writer cleanly and drops future writes.
+        val defaultDir = Files.createTempDirectory("hongguotv-playback-cache-close").toFile()
+        val defaultCache = PlaybackCache(defaultDir, 1024)
+        try {
+            defaultCache.writeAsync("ep", 0, ByteArray(8) { 1 })
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (System.currentTimeMillis() < deadline && defaultCache.stats().bytes < 8L) {
+                Thread.sleep(10)
+            }
+            defaultCache.close()
+            defaultCache.writeAsync("ep2", 0, ByteArray(8) { 2 })
+            defaultCache.write("ep3", 0, ByteArray(8) { 3 })
+            assertNull(defaultCache.read("ep2", 0, 8))
+            assertNull(defaultCache.read("ep3", 0, 8))
+        } finally {
+            defaultCache.close()
+            defaultDir.deleteRecursively()
+        }
+    }
+
+    @Test fun linkedHashMapLruPreservesAccessOrderEviction() {
+        val directory = Files.createTempDirectory("hongguotv-playback-cache-lru").toFile()
+        val cache = PlaybackCache(directory, 24)
+        try {
+            val a = ByteArray(8) { 1 }
+            val b = ByteArray(8) { 2 }
+            val c = ByteArray(8) { 3 }
+            val d = ByteArray(8) { 4 }
+            cache.write("ep", 0, a)
+            cache.write("ep", 8, b)
+            cache.write("ep", 16, c)
+            // Touch A -> order becomes B, C, A.
+            assertArrayEquals(a, cache.read("ep", 0, 8))
+            // Write D -> evicts oldest (B).
+            cache.write("ep", 24, d)
+            assertNull(cache.read("ep", 8, 8))
+            assertArrayEquals(a, cache.read("ep", 0, 8))
+            assertArrayEquals(c, cache.read("ep", 16, 8))
+            assertArrayEquals(d, cache.read("ep", 24, 8))
+            // Touch C -> order becomes A, D, C; shrinking to 16 evicts A.
+            assertArrayEquals(c, cache.read("ep", 16, 8))
+            cache.setMaxBytes(16)
+            assertNull(cache.read("ep", 0, 8))
+            assertArrayEquals(d, cache.read("ep", 24, 8))
+            assertArrayEquals(c, cache.read("ep", 16, 8))
+            assertEquals(16L, cache.stats().bytes)
+        } finally {
+            cache.close()
             directory.deleteRecursively()
         }
     }

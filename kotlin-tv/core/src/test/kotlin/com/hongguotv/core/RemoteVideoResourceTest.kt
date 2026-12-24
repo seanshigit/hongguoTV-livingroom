@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.core
 
+import com.sun.net.httpserver.HttpServer
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -9,7 +10,11 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
+import java.net.InetSocketAddress
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class RemoteVideoResourceTest {
     // These real AVC MP4s have identical sizes and moov indexes, but different
@@ -155,6 +160,170 @@ class RemoteVideoResourceTest {
             assertArrayEquals(red.copyOfRange(300000, 300128), it.read(300000, 128))
             assertEquals(1, refreshes)
             assertTrue(it.info.url.endsWith("/fresh"))
+        }
+    }
+
+    @Test fun expired403WithBackupAndLowerQualityCandidatesRefreshesSeamlessly() {
+        val red = video("red")
+        val blue = video("blue")
+        var refreshes = 0
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val range = requireNotNull(request.header("Range")).removePrefix("bytes=").split('-').map(String::toInt)
+            val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("test")
+            when {
+                request.url.encodedPath == "/expired-1080-main" && range[0] > 0 ->
+                    response.code(403).body(byteArrayOf().toResponseBody()).build()
+                request.url.encodedPath == "/expired-1080-backup" ->
+                    response.code(403).body(byteArrayOf().toResponseBody()).build()
+                request.url.encodedPath == "/different-720" -> {
+                    val end = minOf(range[1], blue.lastIndex)
+                    response.code(206).header("Content-Range", "bytes ${range[0]}-$end/${blue.size}")
+                        .body(blue.copyOfRange(range[0], end + 1).toResponseBody()).build()
+                }
+                else -> {
+                    val end = minOf(range[1], red.lastIndex)
+                    response.code(206).header("Content-Range", "bytes ${range[0]}-$end/${red.size}")
+                        .body(red.copyOfRange(range[0], end + 1).toResponseBody()).build()
+                }
+            }
+        }.build()
+        val stream = StreamInfo(
+            "https://example.test/expired-1080-main",
+            null,
+            "1080P",
+            listOf(
+                StreamCandidate("https://example.test/expired-1080-backup", null, "1080P"),
+                StreamCandidate("https://example.test/different-720", null, "720P"),
+            ),
+        )
+        RemoteVideo(
+            http,
+            stream,
+            refreshStream = {
+                refreshes++
+                StreamInfo("https://example.test/fresh-1080", null, "1080P")
+            },
+        ).use {
+            it.prepare()
+            assertArrayEquals(red.copyOf(4096), it.read(0, 4096))
+            assertArrayEquals(red.copyOfRange(300000, 300128), it.read(300000, 128))
+            assertEquals(1, refreshes)
+            assertTrue(it.info.url.endsWith("/fresh-1080"))
+        }
+    }
+
+    @Test fun warmAheadRejectsMismatchedContentRangeWithoutPoisoningCache() {
+        val red = video("red")
+        val http = client({ red })
+        val badWarmHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val range = requireNotNull(request.header("Range")).removePrefix("bytes=").split('-').map(String::toInt)
+            val len = range[1] - range[0] + 1
+            // Shift Content-Range by +64 bytes while still returning 206 with poisoned bytes.
+            Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(206)
+                .message("shifted")
+                .header("Content-Range", "bytes ${range[0] + 64}-${range[1] + 64}/${red.size}")
+                .body(ByteArray(len) { 0x55 }.toResponseBody())
+                .build()
+        }.build()
+        val directory = Files.createTempDirectory("hongguotv-warm-range-test").toFile()
+        val cache = PlaybackCache(directory)
+        try {
+            RemoteVideo(http, StreamInfo("https://example.test/red", null, "1080P"), cache, "ep:1080").use {
+                it.prepare()
+                assertThrows(IOException::class.java) {
+                    it.warmAhead(badWarmHttp, maxBytes = 64 * 1024L, paceMs = 0L)
+                }
+                assertEquals(0L, it.cachedPrefixEnd())
+                assertEquals(0L, cache.stats().bytes)
+                assertEquals(0, cache.stats().files)
+            }
+        } finally {
+            cache.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun closeAbortsInFlightWarmAheadAndPrepareStopsOnCancelledScope() {
+        val red = video("red")
+        val warmEntered = CountDownLatch(1)
+        val releaseServer = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        var requestCount = 0
+        server.createContext("/video") { exchange ->
+            val count = synchronized(server) { ++requestCount }
+            val range = exchange.requestHeaders.getFirst("Range").removePrefix("bytes=").split('-').map(String::toInt)
+            if (count == 1) {
+                val end = minOf(range[1], red.lastIndex)
+                val body = red.copyOfRange(range[0], end + 1)
+                exchange.responseHeaders.add("Content-Range", "bytes ${range[0]}-$end/${red.size}")
+                exchange.sendResponseHeaders(206, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            } else {
+                warmEntered.countDown()
+                releaseServer.await(5, TimeUnit.SECONDS)
+                runCatching { exchange.close() }
+            }
+        }
+        server.start()
+        val http = OkHttpClient()
+        val directory = Files.createTempDirectory("hongguotv-warm-abort-test").toFile()
+        val cache = PlaybackCache(directory)
+        try {
+            val remote = RemoteVideo(
+                http,
+                StreamInfo("http://127.0.0.1:${server.address.port}/video", null, "1080P"),
+                cache,
+                "ep:1080",
+            )
+            remote.prepare()
+            val error = AtomicReference<Throwable?>()
+            val worker = Thread {
+                try {
+                    remote.warmAhead(http, maxBytes = 512 * 1024L, paceMs = 0L)
+                } catch (t: Throwable) {
+                    error.set(t)
+                }
+            }
+            worker.start()
+            assertTrue(warmEntered.await(5, TimeUnit.SECONDS))
+            remote.close()
+            worker.join(3_000L)
+            assertFalse("warmAhead worker should abort promptly on close()", worker.isAlive)
+            assertTrue("Expected IOException from cancelled warmAhead, got ${error.get()}", error.get() is IOException)
+            assertEquals(0L, cache.stats().bytes)
+        } finally {
+            releaseServer.countDown()
+            cache.close()
+            directory.deleteRecursively()
+            server.stop(0)
+            http.connectionPool.evictAll()
+            http.dispatcher.executorService.shutdownNow()
+        }
+
+        // prepare() must stop immediately at candidate 0 when RequestScope is cancelled.
+        val scope = RequestScope()
+        val requestedPaths = mutableListOf<String>()
+        val scopeHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            requestedPaths += chain.request().url.encodedPath
+            scope.cancel()
+            throw IOException("cancelled")
+        }.build()
+        val multiStream = StreamInfo(
+            "https://example.test/cand0",
+            null,
+            "1080P",
+            listOf(StreamCandidate("https://example.test/cand1", null, "720P")),
+        )
+        RemoteVideo(scopeHttp, multiStream).use { video ->
+            assertThrows(IOException::class.java) {
+                scope.run { video.prepare() }
+            }
+            assertEquals(listOf("/cand0"), requestedPaths)
         }
     }
 }

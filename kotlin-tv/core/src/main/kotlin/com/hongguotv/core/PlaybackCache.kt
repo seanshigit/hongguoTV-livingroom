@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.core
 
+import java.io.Closeable
 import java.io.File
 import java.io.RandomAccessFile
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
@@ -13,7 +15,15 @@ import java.util.concurrent.atomic.AtomicLong
  * contiguous-prefix checks and range planning never scan the directory or wait
  * behind 512 KB flash disk writes.
  */
-class PlaybackCache(directory: File, initialMaxBytes: Long = DEFAULT_MAX_BYTES) {
+class PlaybackCache internal constructor(
+    directory: File,
+    initialMaxBytes: Long = DEFAULT_MAX_BYTES,
+    private val writeExecutor: ExecutorService,
+    private val readSliceFile: (File, Long, ByteArray, Int, Int, Long) -> Boolean = ::defaultReadSliceFile,
+) : Closeable {
+    constructor(directory: File, initialMaxBytes: Long = DEFAULT_MAX_BYTES) :
+        this(directory, initialMaxBytes, defaultWriteExecutor(), ::defaultReadSliceFile)
+
     companion object {
         const val DEFAULT_MAX_BYTES = 256L * 1024 * 1024
         const val MAX_CONFIGURED_BYTES = 2L * 1024 * 1024 * 1024
@@ -21,6 +31,30 @@ class PlaybackCache(directory: File, initialMaxBytes: Long = DEFAULT_MAX_BYTES) 
         private val tempCounter = AtomicLong()
 
         fun megabytes(value: Long): Long = value / (1024 * 1024)
+
+        private fun defaultWriteExecutor(): ExecutorService =
+            Executors.newSingleThreadExecutor { r ->
+                Thread(r, "hongguotv-cache-writer").apply {
+                    isDaemon = true
+                    priority = Thread.MIN_PRIORITY
+                }
+            }
+
+        private fun defaultReadSliceFile(
+            file: File,
+            fileOffset: Long,
+            dest: ByteArray,
+            destOffset: Int,
+            byteCount: Int,
+            expectedSize: Long,
+        ): Boolean = runCatching {
+            if (file.length() < expectedSize) return@runCatching false
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(fileOffset)
+                raf.readFully(dest, destOffset, byteCount)
+            }
+            true
+        }.getOrDefault(false)
     }
 
     data class Stats(val files: Int, val bytes: Long, val maxBytes: Long)
@@ -32,7 +66,6 @@ class PlaybackCache(directory: File, initialMaxBytes: Long = DEFAULT_MAX_BYTES) 
         val end: Long,
         val sizeBytes: Long,
         val file: File,
-        var accessOrder: Long,
     )
 
     private data class PendingSegment(
@@ -54,28 +87,32 @@ class PlaybackCache(directory: File, initialMaxBytes: Long = DEFAULT_MAX_BYTES) 
 
     private val root = directory
     private val lock = Any()
+    @Volatile private var closed = false
     @Volatile private var limit = initialMaxBytes.coerceIn(0, MAX_CONFIGURED_BYTES)
-    private val byName = HashMap<String, SegmentEntry>()
+    private val byName = LinkedHashMap<String, SegmentEntry>(64, 0.75f, true)
     private val byHash = HashMap<String, MutableList<SegmentEntry>>()
     private val pendingByName = LinkedHashMap<String, PendingSegment>()
     private val pendingByHash = HashMap<String, MutableList<PendingSegment>>()
     private var pendingBytes = 0L
     private var totalBytes = 0L
-    private var accessClock = 0L
     private var generation = 0L
     private var seeded = false
+    private var drainScheduled = false
     private val hashCache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 64
-    }
-    private val writeExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "hongguotv-cache-writer").apply {
-            isDaemon = true
-            priority = Thread.MIN_PRIORITY
-        }
     }
 
     init {
         root.mkdirs()
+    }
+
+    override fun close() {
+        synchronized(lock) {
+            closed = true
+            generation++
+            clearPendingLocked()
+        }
+        writeExecutor.shutdownNow()
     }
 
     private fun ensureSeededLocked(): List<File> {
@@ -110,67 +147,67 @@ class PlaybackCache(directory: File, initialMaxBytes: Long = DEFAULT_MAX_BYTES) 
         val plan = ArrayList<ReadSlice>(4)
 
         var initEvicted: List<File> = emptyList()
-        synchronized(lock) {
-            initEvicted = ensureSeededLocked()
-            val pending = pendingByHash[hash]
-            val segments = byHash[hash]
-            if (pending.isNullOrEmpty() && segments.isNullOrEmpty()) {
-                initEvicted.forEach { it.delete() }
-                return null
-            }
-            var cursor = start
-            var outputOffset = 0
-            while (cursor < requestedEnd) {
-                var bestPending: PendingSegment? = null
-                if (pending != null) {
-                    for (i in pending.indices) {
-                        val candidate = pending[i]
-                        if (candidate.start <= cursor && candidate.end > cursor) {
-                            if (bestPending == null || candidate.end > bestPending.end) bestPending = candidate
+        try {
+            synchronized(lock) {
+                initEvicted = ensureSeededLocked()
+                val pending = pendingByHash[hash]
+                val segments = byHash[hash]
+                if (pending.isNullOrEmpty() && segments.isNullOrEmpty()) return null
+                var cursor = start
+                var outputOffset = 0
+                while (cursor < requestedEnd) {
+                    var bestPending: PendingSegment? = null
+                    if (pending != null) {
+                        for (i in pending.indices) {
+                            val candidate = pending[i]
+                            if (candidate.start <= cursor && candidate.end > cursor) {
+                                if (bestPending == null || candidate.end > bestPending.end) bestPending = candidate
+                            }
                         }
                     }
-                }
-                var bestDisk: SegmentEntry? = null
-                if (segments != null) {
-                    for (i in segments.indices) {
-                        val candidate = segments[i]
-                        if (candidate.start <= cursor && candidate.end > cursor) {
-                            if (bestDisk == null || candidate.end > bestDisk.end) bestDisk = candidate
+                    var bestDisk: SegmentEntry? = null
+                    if (segments != null) {
+                        for (i in segments.indices) {
+                            val candidate = segments[i]
+                            if (candidate.start <= cursor && candidate.end > cursor) {
+                                if (bestDisk == null || candidate.end > bestDisk.end) bestDisk = candidate
+                            }
                         }
                     }
+                    if (bestPending != null && (bestDisk == null || bestPending.end >= bestDisk.end)) {
+                        val chunk = minOf(requestedEnd, bestPending.end) - cursor
+                        if (chunk <= 0 || chunk > Int.MAX_VALUE) return null
+                        plan += ReadSlice(
+                            entry = null,
+                            pendingBytes = bestPending.bytes,
+                            fileOffset = cursor - bestPending.start,
+                            outputOffset = outputOffset,
+                            byteCount = chunk.toInt(),
+                        )
+                        cursor += chunk
+                        outputOffset += chunk.toInt()
+                    } else {
+                        val chosen = bestDisk ?: return null
+                        val chunk = minOf(requestedEnd, chosen.end) - cursor
+                        if (chunk <= 0 || chunk > Int.MAX_VALUE || chosen.end - chosen.start > chosen.sizeBytes) return null
+                        plan += ReadSlice(
+                            entry = chosen,
+                            pendingBytes = null,
+                            fileOffset = cursor - chosen.start,
+                            outputOffset = outputOffset,
+                            byteCount = chunk.toInt(),
+                        )
+                        cursor += chunk
+                        outputOffset += chunk.toInt()
+                    }
                 }
-                if (bestPending != null && (bestDisk == null || bestPending.end >= bestDisk.end)) {
-                    val chunk = minOf(requestedEnd, bestPending.end) - cursor
-                    if (chunk <= 0 || chunk > Int.MAX_VALUE) return null
-                    plan += ReadSlice(
-                        entry = null,
-                        pendingBytes = bestPending.bytes,
-                        fileOffset = cursor - bestPending.start,
-                        outputOffset = outputOffset,
-                        byteCount = chunk.toInt(),
-                    )
-                    cursor += chunk
-                    outputOffset += chunk.toInt()
-                } else {
-                    val chosen = bestDisk ?: return null
-                    val chunk = minOf(requestedEnd, chosen.end) - cursor
-                    if (chunk <= 0 || chunk > Int.MAX_VALUE || chosen.end - chosen.start > chosen.sizeBytes) return null
-                    plan += ReadSlice(
-                        entry = chosen,
-                        pendingBytes = null,
-                        fileOffset = cursor - chosen.start,
-                        outputOffset = outputOffset,
-                        byteCount = chunk.toInt(),
-                    )
-                    cursor += chunk
-                    outputOffset += chunk.toInt()
+                for (i in plan.indices) {
+                    plan[i].entry?.let { byName[it.name] }
                 }
             }
-            for (i in plan.indices) {
-                plan[i].entry?.accessOrder = ++accessClock
-            }
+        } finally {
+            initEvicted.forEach { it.delete() }
         }
-        initEvicted.forEach { it.delete() }
 
         val result = ByteArray(length)
         for (i in plan.indices) {
@@ -182,17 +219,17 @@ class PlaybackCache(directory: File, initialMaxBytes: Long = DEFAULT_MAX_BYTES) 
                 continue
             }
             val entry = slice.entry ?: return null
-            val ok = runCatching {
-                if (entry.file.length() < entry.end - entry.start) return null
-                RandomAccessFile(entry.file, "r").use { raf ->
-                    raf.seek(slice.fileOffset)
-                    raf.readFully(result, slice.outputOffset, slice.byteCount)
-                }
-                true
-            }.getOrDefault(false)
+            val ok = readSliceFile(
+                entry.file,
+                slice.fileOffset,
+                result,
+                slice.outputOffset,
+                slice.byteCount,
+                entry.end - entry.start,
+            )
             if (!ok) {
                 // Drop stale index entry if external storage cleanup removed or truncated the file.
-                synchronized(lock) { removeEntryLocked(entry.name) }
+                synchronized(lock) { removeEntryLocked(entry.name, expected = entry) }
                 return null
             }
         }
@@ -204,19 +241,19 @@ class PlaybackCache(directory: File, initialMaxBytes: Long = DEFAULT_MAX_BYTES) 
      * (immediately readable via [read] and [contiguousEnd]) and persists to flash asynchronously.
      */
     fun writeAsync(key: String, start: Long, bytes: ByteArray) {
-        if (bytes.isEmpty() || start < 0 || start > Long.MAX_VALUE - bytes.size) return
-        if (limit == 0L) return
+        if (closed || bytes.isEmpty() || start < 0 || start > Long.MAX_VALUE - bytes.size) return
+        if (limit == 0L || bytes.size > MAX_PENDING_BYTES) return
         val hash = keyHash(key)
         val targetName = "$hash-$start-${bytes.size}.seg"
-        val pending: PendingSegment
+        var shouldSchedule = false
         synchronized(lock) {
-            if (limit == 0L) return
+            if (closed || limit == 0L) return
             removePendingLocked(targetName)
             while (pendingBytes + bytes.size > MAX_PENDING_BYTES && pendingByName.isNotEmpty()) {
                 val oldestKey = pendingByName.keys.first()
                 removePendingLocked(oldestKey)
             }
-            pending = PendingSegment(
+            val pending = PendingSegment(
                 name = targetName,
                 hash = hash,
                 start = start,
@@ -227,24 +264,51 @@ class PlaybackCache(directory: File, initialMaxBytes: Long = DEFAULT_MAX_BYTES) 
             pendingByName[targetName] = pending
             pendingByHash.getOrPut(hash) { ArrayList(4) }.add(pending)
             pendingBytes += bytes.size
-        }
-        runCatching {
-            writeExecutor.execute {
-                persistSegment(pending.hash, pending.start, pending.bytes, pending.expectedGen, pending)
+            if (!drainScheduled) {
+                drainScheduled = true
+                shouldSchedule = true
             }
-        }.onFailure {
-            synchronized(lock) {
-                if (pendingByName[targetName] === pending) removePendingLocked(targetName)
+        }
+        if (shouldSchedule) {
+            runCatching {
+                writeExecutor.execute(::drainPending)
+            }.onFailure {
+                synchronized(lock) {
+                    drainScheduled = false
+                }
+            }
+        }
+    }
+
+    private fun drainPending() {
+        var finished = false
+        try {
+            while (true) {
+                val next = synchronized(lock) {
+                    if (closed || pendingByName.isEmpty()) {
+                        drainScheduled = false
+                        finished = true
+                        return
+                    }
+                    pendingByName.values.first()
+                }
+                persistSegment(next.hash, next.start, next.bytes, next.expectedGen, next)
+            }
+        } finally {
+            if (!finished) {
+                synchronized(lock) {
+                    drainScheduled = false
+                }
             }
         }
     }
 
     fun write(key: String, start: Long, bytes: ByteArray) {
-        if (bytes.isEmpty() || start < 0 || start > Long.MAX_VALUE - bytes.size) return
+        if (closed || bytes.isEmpty() || start < 0 || start > Long.MAX_VALUE - bytes.size) return
         if (limit == 0L) return
         val hash = keyHash(key)
         val expectedGen = synchronized(lock) {
-            if (limit == 0L) return
+            if (closed || limit == 0L) return
             generation
         }
         persistSegment(hash, start, bytes, expectedGen, staged = null)
@@ -259,7 +323,7 @@ class PlaybackCache(directory: File, initialMaxBytes: Long = DEFAULT_MAX_BYTES) 
     ) {
         var initEvicted: List<File> = emptyList()
         val active = synchronized(lock) {
-            if (limit == 0L || generation != expectedGen) return@synchronized false
+            if (closed || limit == 0L || generation != expectedGen) return@synchronized false
             initEvicted = ensureSeededLocked()
             root.mkdirs()
             true
@@ -286,10 +350,11 @@ class PlaybackCache(directory: File, initialMaxBytes: Long = DEFAULT_MAX_BYTES) 
         var evicted: List<File> = emptyList()
         var discardTemp = false
         synchronized(lock) {
+            val stillStaged = staged == null || pendingByName[targetName] === staged
             if (staged != null && pendingByName[targetName] === staged) {
                 removePendingLocked(targetName)
             }
-            if (limit == 0L || generation != expectedGen) {
+            if (closed || limit == 0L || generation != expectedGen || !stillStaged) {
                 discardTemp = true
             } else {
                 root.mkdirs()
@@ -311,7 +376,6 @@ class PlaybackCache(directory: File, initialMaxBytes: Long = DEFAULT_MAX_BYTES) 
                         end = start + bytes.size,
                         sizeBytes = bytes.size.toLong(),
                         file = target,
-                        accessOrder = ++accessClock,
                     )
                     byName[targetName] = entry
                     byHash.getOrPut(hash) { ArrayList(8) }.add(entry)
@@ -427,30 +491,36 @@ class PlaybackCache(directory: File, initialMaxBytes: Long = DEFAULT_MAX_BYTES) 
             end = start + length,
             sizeBytes = actualBytes,
             file = file,
-            accessOrder = ++accessClock,
         )
     }
 
-    private fun removeEntryLocked(name: String): SegmentEntry? {
-        val old = byName.remove(name) ?: return null
-        totalBytes = (totalBytes - old.sizeBytes).coerceAtLeast(0L)
-        val bucket = byHash[old.hash]
+    private fun removeEntryLocked(name: String, expected: SegmentEntry? = null): SegmentEntry? {
+        val current = byName[name] ?: return null
+        if (expected != null && current !== expected) return null
+        byName.remove(name)
+        totalBytes = (totalBytes - current.sizeBytes).coerceAtLeast(0L)
+        val bucket = byHash[current.hash]
         if (bucket != null) {
-            bucket.remove(old)
-            if (bucket.isEmpty()) byHash.remove(old.hash)
+            bucket.remove(current)
+            if (bucket.isEmpty()) byHash.remove(current.hash)
         }
-        return old
+        return current
     }
 
     private fun collectEvictionsLocked(): List<File> {
         if (totalBytes <= limit || byName.isEmpty()) return emptyList()
-        val ordered = byName.values.sortedWith(compareBy<SegmentEntry> { it.accessOrder }.thenBy { it.name })
         val evicted = ArrayList<File>()
-        for (entry in ordered) {
-            if (totalBytes <= limit) break
-            if (removeEntryLocked(entry.name) != null) {
-                evicted += entry.file
+        val iter = byName.values.iterator()
+        while (totalBytes > limit && iter.hasNext()) {
+            val entry = iter.next()
+            iter.remove()
+            totalBytes = (totalBytes - entry.sizeBytes).coerceAtLeast(0L)
+            val bucket = byHash[entry.hash]
+            if (bucket != null) {
+                bucket.remove(entry)
+                if (bucket.isEmpty()) byHash.remove(entry.hash)
             }
+            evicted += entry.file
         }
         return evicted
     }

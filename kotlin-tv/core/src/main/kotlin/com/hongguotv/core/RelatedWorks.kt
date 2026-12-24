@@ -351,7 +351,7 @@ object RelatedWorks {
                 )
                     return@mapNotNull null
                 val upcoming = type == 1007
-                val episodeCnt = row.optInt("episode_cnt", row.optInt("episode_total_cnt", 0)).coerceAtLeast(0)
+                val episodeCnt = row.optInt("episode_cnt").takeIf { it > 0 } ?: row.optInt("episode_total_cnt").coerceAtLeast(0)
                 if (!upcoming && (row.optBoolean("disable_play") || episodeCnt <= 0))
                     return@mapNotNull null
                 val rawTag = row.optJSONObject("tag_info")?.str("text").orEmpty().trim()

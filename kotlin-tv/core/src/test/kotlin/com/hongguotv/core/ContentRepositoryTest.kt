@@ -641,4 +641,126 @@ class ContentRepositoryTest {
         assertEquals(2,repo.search("修仙",1,ContentType.COMIC).items.size)
         assertEquals(1,firstReads)
     }
+
+    @Test fun discoverRespectsTotalPages2PropagatesInterruptAndHandlesConcurrentCategorySlugs() {
+        // 1. totalPages == 2 never requests page 3.
+        val requestedPages = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        val repo2 = repository { request ->
+            val page = request.url.queryParameter("page")?.toInt() ?: 1
+            requestedPages += page
+            """<script>_ROUTER_DATA={"loaderData":{"category_${'$'}":{"recommendList":[{"series_id":"$page","series_name":"剧$page"}],"pagination":{"pageNum":$page,"totalPages":2}}}};</script>"""
+        }
+        val twoPage = repo2.discover(ContentType.SHORT)
+        assertEquals(listOf("1", "2"), twoPage.items.map { it.id })
+        assertEquals(2, twoPage.loadedPages)
+        assertFalse(twoPage.hasMore)
+        assertEquals(listOf(1, 2), requestedPages.toList())
+
+        // 2. Interrupted discover() throws IOException with interrupt flag restored.
+        val page3Entered = java.util.concurrent.CountDownLatch(1)
+        val releasePage3 = java.util.concurrent.CountDownLatch(1)
+        val repoInterrupt = repository { request ->
+            val page = request.url.queryParameter("page")?.toInt() ?: 1
+            if (page == 3) {
+                page3Entered.countDown()
+                releasePage3.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            """<script>_ROUTER_DATA={"loaderData":{"category_${'$'}":{"recommendList":[{"series_id":"$page","series_name":"剧$page"}],"pagination":{"pageNum":$page,"totalPages":5}}}};</script>"""
+        }
+        var caught: Throwable? = null
+        var interruptPreserved = false
+        val worker = Thread {
+            try {
+                repoInterrupt.discover(ContentType.SHORT)
+            } catch (t: Throwable) {
+                caught = t
+                interruptPreserved = Thread.currentThread().isInterrupted
+                Thread.interrupted()
+            }
+        }
+        worker.start()
+        try {
+            assertTrue(page3Entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            worker.interrupt()
+            worker.join(5_000)
+            assertFalse(worker.isAlive)
+            assertTrue("Expected IOException, got $caught", caught is IOException)
+            assertTrue("Interrupt flag must be preserved after InterruptedException", interruptPreserved)
+        } finally {
+            releasePage3.countDown()
+        }
+
+        // 3. Concurrent categorySlugs writes from multiple threads do not corrupt map.
+        val repoConcurrent = repository { request ->
+            val page = request.url.queryParameter("page")?.toInt() ?: 1
+            """<script>_ROUTER_DATA={"loaderData":{"category_${'$'}":{"selectorList":[{"items":[{"selector_item_id":"slug-$page","show_name":"分类$page"}]}],"recommendList":[{"series_id":"$page","series_name":"剧$page"}],"pagination":{"pageNum":$page,"totalPages":10}}}};</script>"""
+        }
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+        try {
+            val futures = (1..16).map { idx ->
+                pool.submit {
+                    val page = (idx % 5) + 1
+                    val res = repoConcurrent.home(page, ContentType.SHORT)
+                    assertEquals(page.toString(), res.items.single().id)
+                }
+            }
+            futures.forEach { it.get(5, java.util.concurrent.TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun seriesSeasonsAndRelatedCacheExpireAfterTtlAndKeepOtherEntriesOnForceRefresh() {
+        var now = 1_000L
+        val seasonCalls = mutableMapOf<String, Int>()
+        val relatedCalls = mutableMapOf<String, Int>()
+        val repo = repository(clock = { now }) { request ->
+            val bookId = request.url.queryParameter("book_id") ?: ""
+            val from = request.url.queryParameter("from") ?: ""
+            if (from == "single_col_same_ip_series") {
+                seasonCalls[bookId] = (seasonCalls[bookId] ?: 0) + 1
+                """{"code":0,"data":[{"show_type":547,"cell_name":"系列剧","video_data":[{"series_id":"$bookId","title":"剧${bookId}第一季","content_type":1004,"episode_cnt":20,"season_index":1,"tag_info":{"text":"第1季"}}]}]}"""
+            } else {
+                relatedCalls[bookId] = (relatedCalls[bookId] ?: 0) + 1
+                """{"code":0,"data":[{"show_type":547,"cell_name":"相关作品","video_data":[{"series_id":"9${bookId}","title":"剧${bookId}第二季","content_type":1004,"episode_cnt":20,"season_index":2,"tag_info":{"text":"第2季"}}]}]}"""
+            }
+        }
+
+        // seriesSeasons: cached within 30 min, expires after 1_800_000L ms.
+        assertEquals(1, repo.seriesSeasons("1").size)
+        assertEquals(1, seasonCalls["1"])
+        now = 1_000L + 1_800_000L
+        assertEquals(1, repo.seriesSeasons("1").size)
+        assertEquals(1, seasonCalls["1"])
+        now = 1_000L + 1_800_001L
+        assertEquals(1, repo.seriesSeasons("1").size)
+        assertEquals(2, seasonCalls["1"])
+
+        // Fill seriesSeasonsCache to capacity (32); force=true on "1" must NOT evict "2".
+        now = 2_000_000L
+        for (i in 1..32) repo.seriesSeasons(i.toString())
+        val callsFor2Before = seasonCalls["2"] ?: 0
+        repo.seriesSeasons("1", force = true)
+        repo.seriesSeasons("2", force = false)
+        assertEquals("force=true on existing ID must not evict unrelated cached entry", callsFor2Before, seasonCalls["2"])
+
+        // related: cached within 30 min, expires after 1_800_000L ms.
+        now = 1_000L
+        assertEquals(1, repo.related("1").size)
+        assertEquals(1, relatedCalls["1"])
+        now = 1_000L + 1_800_000L
+        assertEquals(1, repo.related("1").size)
+        assertEquals(1, relatedCalls["1"])
+        now = 1_000L + 1_800_001L
+        assertEquals(1, repo.related("1").size)
+        assertEquals(2, relatedCalls["1"])
+
+        // Fill relatedCache to capacity (16); force=true on "1" must NOT evict "2".
+        now = 2_000_000L
+        for (i in 1..16) repo.related(i.toString())
+        val related2Before = relatedCalls["2"] ?: 0
+        repo.related("1", force = true)
+        repo.related("2", force = false)
+        assertEquals("force=true on existing ID must not evict unrelated cached entry", related2Before, relatedCalls["2"])
+    }
 }

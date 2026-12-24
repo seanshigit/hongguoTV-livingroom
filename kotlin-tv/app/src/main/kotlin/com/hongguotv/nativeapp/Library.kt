@@ -81,9 +81,9 @@ class Library(context: Context) {
                     val key = "home-${type.storedValue}"
                     val legacy = values[key] as? String
                     val raw = homePrefs.getString(key, null) ?: legacy.orEmpty()
-                    CatalogSnapshot.decode(raw, now)?.let { page ->
+                    CatalogSnapshot.decodeWithSavedAt(raw, now)?.let { (savedAt, page) ->
                         cached[type] = page
-                        stamps[type] = org.json.JSONObject(raw).getLong("savedAt")
+                        stamps[type] = savedAt
                         if (!homePrefs.contains(key)) migration.putString(key, raw)
                     }
                     if (legacy != null) oldKeys += key
@@ -180,6 +180,7 @@ class Library(context: Context) {
         return collectionCache[stem]?.takeIf { it.containsSeries(seriesId) }
     }
     fun saveSeasonCollection(collection: SeasonCollection) {
+        if (closed) return
         collectionCache[collection.stem]?.seasons?.forEach { oldMember ->
             if (seriesToCollectionStem[oldMember.series.id] == collection.stem) {
                 seriesToCollectionStem.remove(oldMember.series.id)
@@ -191,6 +192,7 @@ class Library(context: Context) {
         collectionPrefs.edit().putString("col:${collection.stem}", encoded).apply()
     }
     fun removeSeasonCollectionFor(seriesId: String) {
+        if (closed) return
         val stem = seriesToCollectionStem.remove(seriesId) ?: return
         val existing = collectionCache[stem] ?: return
         if (existing.seasons.count { it.series.id != seriesId } < 2) {

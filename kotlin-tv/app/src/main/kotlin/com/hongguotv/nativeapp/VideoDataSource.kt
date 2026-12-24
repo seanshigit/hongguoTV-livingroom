@@ -11,12 +11,14 @@ import com.hongguotv.core.RemoteVideo
 class VideoDataSource(private val video: RemoteVideo): BaseDataSource(true) {
     private var position=0L
     private var remaining=0L
+    private var openedAt=0L
+    private var readIndex=0
     private var buffer=byteArrayOf()
     private var offset=0
     private var opened=false
     private var uri: Uri?=null
     override fun open(spec: DataSpec): Long {
-        transferInitializing(spec); uri=spec.uri; position=spec.position
+        transferInitializing(spec); uri=spec.uri; position=spec.position; openedAt=spec.position; readIndex=0
         if(position>video.total) throw java.io.IOException("读取位置超出视频长度")
         remaining=if(spec.length==C.LENGTH_UNSET.toLong()) video.total-position else minOf(spec.length,video.total-position)
         buffer=byteArrayOf(); offset=0; opened=true; transferStarted(spec); return remaining
@@ -25,14 +27,19 @@ class VideoDataSource(private val video: RemoteVideo): BaseDataSource(true) {
         if(length==0) return 0
         if(remaining==0L) return C.RESULT_END_OF_INPUT
         if(offset>=buffer.size) {
-            // Align the initial read at offset 0 with RemoteVideo.prepare()'s 256 KB in-memory prefix
-            // so ExoPlayer parses moov and decodes the first frame in 0ms without blocking on a second Range request.
-            // Subsequent sequential reads use 1 MB chunks to halve HTTP Range round-trips on high-bitrate 1080P streams.
-            val chunk=if(position==0L && remaining>256*1024L) 256*1024L else 1024*1024L
-            buffer=video.read(position,minOf(chunk,remaining).toInt()); offset=0
+            // Preserve RemoteVideo.warm()'s 256 KB + 1 MB alignment from byte 0; on seek/resume,
+            // ramp 256 KB -> 512 KB -> 1 MB so scrub previews do not fetch 1 MB before displaying a frame.
+            val chunk=if(openedAt==0L) {
+                if(readIndex==0 && remaining>256*1024L) 256*1024L else 1024*1024L
+            } else when(readIndex) {
+                0 -> 256*1024L
+                1 -> 512*1024L
+                else -> 1024*1024L
+            }
+            buffer=video.read(position,minOf(chunk,remaining).toInt()); offset=0; readIndex++
         }
         if(buffer.isEmpty()) throw java.io.EOFException("视频分段意外结束")
-        val count=minOf(length,buffer.size-offset,remaining.toInt())
+        val count=minOf(length.toLong(),(buffer.size-offset).toLong(),remaining).toInt()
         buffer.copyInto(target,targetOffset,offset,offset+count); offset+=count; position+=count; remaining-=count; bytesTransferred(count); return count
     }
     override fun getUri()=uri

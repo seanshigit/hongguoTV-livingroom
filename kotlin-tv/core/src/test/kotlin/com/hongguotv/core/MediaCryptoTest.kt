@@ -2,6 +2,11 @@ package com.hongguotv.core
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.IOException
+import java.nio.ByteBuffer
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 class MediaCryptoTest {
     private val key=hex("2b7e151628aed2a6abf7158809cf4f3c")
@@ -66,6 +71,111 @@ class MediaCryptoTest {
             val expected = ByteArray(16)
             big.copyInto(expected, maxOf(0, 16 - big.size), maxOf(0, big.size - 16), big.size)
             assertArrayEquals("${base.hex()}+$add", expected, out)
+        }
+    }
+
+    private fun be64(n: Long) = ByteBuffer.allocate(8).putLong(n).array()
+
+    @Test fun streaming16KbDecryptMatchesAcrossMultiChunkAndUnalignedBoundaries() {
+        val totalSize = 55_000
+        val plainLarge = ByteArray(totalSize) { ((it * 31 + 17) and 0xFF).toByte() }
+        val refCipher = Cipher.getInstance("AES/CTR/NoPadding")
+        refCipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+        val cipherLarge = refCipher.doFinal(plainLarge)
+
+        // Full >48 KB sample across multiple 16 KB chunks (both copy and inPlace).
+        val singlePrepared = MediaCrypto.Prepared(byteArrayOf(), listOf(MediaCrypto.Sample(0, totalSize.toLong(), iv)))
+        assertArrayEquals(plainLarge, MediaCrypto.decrypt(cipherLarge, 0, key, singlePrepared, inPlace = false))
+        assertArrayEquals(plainLarge, MediaCrypto.decrypt(cipherLarge.copyOf(), 0, key, singlePrepared, inPlace = true))
+
+        // Unaligned start (skip = 13) crossing 3 x 16 KB boundaries + unaligned tail.
+        val sliceStart = 13
+        val sliceLen = 49_165
+        assertArrayEquals(
+            plainLarge.copyOfRange(sliceStart, sliceStart + sliceLen),
+            MediaCrypto.decrypt(cipherLarge.copyOfRange(sliceStart, sliceStart + sliceLen), sliceStart.toLong(), key, singlePrepared),
+        )
+
+        // Multi-subsample layout with clear prefixes and non-zero encryptedOffset across >48 KB.
+        val clear1 = ByteArray(11) { 0x11 }
+        val clear2 = ByteArray(7) { 0x22 }
+        val encPart1Len = 20_005
+        val encPart2Len = totalSize - encPart1Len
+        val subSource = clear1 + cipherLarge.copyOfRange(0, encPart1Len) + clear2 + cipherLarge.copyOfRange(encPart1Len, totalSize)
+        val subExpected = clear1 + plainLarge.copyOfRange(0, encPart1Len) + clear2 + plainLarge.copyOfRange(encPart1Len, totalSize)
+        val s1Start = clear1.size.toLong()
+        val s1End = s1Start + encPart1Len
+        val s2Start = s1End + clear2.size
+        val s2End = s2Start + encPart2Len
+        val subPrepared = MediaCrypto.Prepared(
+            byteArrayOf(),
+            listOf(
+                MediaCrypto.Sample(s1Start, s1End, iv, 0L),
+                MediaCrypto.Sample(s2Start, s2End, iv, encPart1Len.toLong()),
+            ),
+        )
+        assertArrayEquals(subExpected, MediaCrypto.decrypt(subSource, 0, key, subPrepared))
+        val subSliceStart = 16_389
+        val subSliceLen = 33_000
+        assertArrayEquals(
+            subExpected.copyOfRange(subSliceStart, subSliceStart + subSliceLen),
+            MediaCrypto.decrypt(subSource.copyOfRange(subSliceStart, subSliceStart + subSliceLen), subSliceStart.toLong(), key, subPrepared, inPlace = true),
+        )
+    }
+
+    @Test fun malformedSaizSaioAnd64BitAuxOverflowFailClosedWithIOException() {
+        val ftyp = box("ftyp", "isom0000".toByteArray())
+        fun buildHeader(
+            stsz: ByteArray,
+            chunks: ByteArray,
+            saiz: ByteArray,
+            saio: ByteArray,
+            trailingAux: ByteArray = iv.copyOf(8),
+        ): ByteArray {
+            val entry = box("encv", ByteArray(78) + box("sinf", box("frma", "avc1".toByteArray())))
+            val stsd = box("stsd", ByteArray(4) + be32(1) + entry)
+            val stsc = box("stsc", ByteArray(4) + be32(1) + be32(1) + be32(1) + be32(1))
+            val moov = box("moov", box("trak", box("mdia", box("minf", box("stbl", stsd + stsz + stsc + chunks + saiz + saio)))) + box("free", trailingAux))
+            return ftyp + moov
+        }
+
+        val stsz16 = box("stsz", ByteArray(4) + be32(16) + be32(1))
+        val stco = box("stco", ByteArray(4) + be32(1) + be32(4096))
+
+        // 0-byte saiz body
+        assertThrows(IOException::class.java) {
+            MediaCrypto.prepare(
+                buildHeader(stsz16, stco, box("saiz", byteArrayOf()), box("saio", ByteArray(4) + be32(1) + be32(0))),
+                key,
+            )
+        }
+        // 0-byte saio body
+        assertThrows(IOException::class.java) {
+            MediaCrypto.prepare(
+                buildHeader(stsz16, stco, box("saiz", ByteArray(4) + byteArrayOf(8) + be32(1)), box("saio", byteArrayOf())),
+                key,
+            )
+        }
+        // saio v1 64-bit aux = Long.MAX_VALUE - 4 with auxTotal = 16 (64-bit addition overflow)
+        val saiz16 = box("saiz", ByteArray(4) + byteArrayOf(16) + be32(1))
+        val saioV1Overflow = box("saio", byteArrayOf(1, 0, 0, 0) + be32(1) + be64(Long.MAX_VALUE - 4))
+        assertThrows(IOException::class.java) {
+            MediaCrypto.prepare(buildHeader(stsz16, stco, saiz16, saioV1Overflow), key)
+        }
+        // Overflowing subsample size (position = Long.MAX_VALUE - 16, length = 16, clear = 0, size = 0xFFFFFFFF)
+        val co64Max = box("co64", ByteArray(4) + be32(1) + be64(Long.MAX_VALUE - 16))
+        val auxOverflowSub = iv.copyOf(8) + byteArrayOf(0, 1) + byteArrayOf(0, 0) + byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte())
+        val initialOverflow = buildHeader(stsz16, co64Max, saiz16, box("saio", ByteArray(4) + be32(1) + be32(0)), auxOverflowSub)
+        val withOffsetOverflow = buildHeader(stsz16, co64Max, saiz16, box("saio", ByteArray(4) + be32(1) + be32(initialOverflow.size - auxOverflowSub.size)), auxOverflowSub)
+        assertThrows(IOException::class.java) {
+            MediaCrypto.prepare(withOffsetOverflow, key)
+        }
+        // Overflowing clear subsample length (clear = 100 > sample length 16)
+        val auxClearOverflow = iv.copyOf(8) + byteArrayOf(0, 1) + byteArrayOf(0, 100) + be32(0)
+        val initialClear = buildHeader(stsz16, stco, saiz16, box("saio", ByteArray(4) + be32(1) + be32(0)), auxClearOverflow)
+        val withOffsetClear = buildHeader(stsz16, stco, saiz16, box("saio", ByteArray(4) + be32(1) + be32(initialClear.size - auxClearOverflow.size)), auxClearOverflow)
+        assertThrows(IOException::class.java) {
+            MediaCrypto.prepare(withOffsetClear, key)
         }
     }
 }

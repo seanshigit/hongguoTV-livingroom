@@ -5,6 +5,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
@@ -241,5 +242,60 @@ class PlaybackDeviceSessionTest {
         val second = session.freshProfile(http)
         assertEquals("202", second.values["device_id"])
         assertEquals(2, calls)
+    }
+
+    @Test
+    fun freshProfileDoesNotBlockBehindConcurrentFreshProfileOrProfileLock() {
+        val calls = AtomicInteger()
+        val slowEntered = CountDownLatch(1)
+        val releaseSlow = CountDownLatch(1)
+        val session = PlaybackDeviceSession {
+            val n = calls.incrementAndGet()
+            if (n == 1) {
+                slowEntered.countDown()
+                check(releaseSlow.await(5, TimeUnit.SECONDS))
+            }
+            DeviceRegister.Registered((500 + n).toString(), (600 + n).toString())
+        }
+        val http = OkHttpClient()
+        val pool = Executors.newFixedThreadPool(3)
+        try {
+            val slowFresh = pool.submit<PlaybackDeviceSession.Profile> { session.freshProfile(http) }
+            assertTrue(slowEntered.await(5, TimeUnit.SECONDS))
+
+            // While slow freshProfile() is in-flight, profile() and a second freshProfile() must not block.
+            val sharedProfile = pool.submit<PlaybackDeviceSession.Profile> { session.profile(http) }.get(2, TimeUnit.SECONDS)
+            val concurrentFresh = pool.submit<PlaybackDeviceSession.Profile> { session.freshProfile(http) }.get(2, TimeUnit.SECONDS)
+            assertNotEquals(sharedProfile.values["device_id"], concurrentFresh.values["device_id"])
+            assertSame(sharedProfile, session.profile(http))
+
+            releaseSlow.countDown()
+            val firstFresh = slowFresh.get(2, TimeUnit.SECONDS)
+            assertEquals(3, setOf(firstFresh.values["device_id"], sharedProfile.values["device_id"], concurrentFresh.values["device_id"]).size)
+        } finally {
+            releaseSlow.countDown()
+            pool.shutdownNow()
+        }
+
+        // prewarmFreshProfile() reads clock inside prewarmLock so concurrent clock advances never wipe a fresh slot.
+        val clock = AtomicLong(0L)
+        val prewarmCalls = AtomicInteger()
+        val prewarmSession = PlaybackDeviceSession(clockNanos = { clock.get() }) {
+            val n = prewarmCalls.incrementAndGet()
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(10))
+            DeviceRegister.Registered((700 + n).toString(), (800 + n).toString())
+        }
+        prewarmSession.prewarmFreshProfile(http)
+        assertEquals(1, prewarmCalls.get())
+        // Subsequent prewarm while slot is fresh (within 90s) must keep existing slot without re-registering.
+        clock.addAndGet(TimeUnit.SECONDS.toNanos(5))
+        prewarmSession.prewarmFreshProfile(http)
+        assertEquals(1, prewarmCalls.get())
+        val consumed = prewarmSession.freshProfile(http)
+        assertEquals("701", consumed.values["device_id"])
+        assertEquals(1, prewarmCalls.get())
+        val next = prewarmSession.freshProfile(http)
+        assertEquals("702", next.values["device_id"])
+        assertEquals(2, prewarmCalls.get())
     }
 }

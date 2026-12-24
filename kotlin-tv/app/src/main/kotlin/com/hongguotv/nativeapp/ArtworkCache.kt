@@ -31,21 +31,20 @@ class ArtworkCache(private val directory: File) {
         }
     }
 
-    private data class Entry(
+    private class Entry(
         val name: String,
         val file: File,
         val sizeBytes: Long,
-        var lastModified: Long,
-        var accessOrder: Long,
+        val lastModified: Long,
     )
 
     private val lock = Any()
-    private val entries = HashMap<String, Entry>()
+    private val entries = LinkedHashMap<String, Entry>(128, 0.75f, true)
+    private val activeTemps = mutableSetOf<String>()
     private val keyCache = object : LinkedHashMap<String, String>(128, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 128
     }
     private var totalBytes = 0L
-    private var accessClock = 0L
     private var seeded = false
 
     private fun keyName(url: String): String = synchronized(keyCache) {
@@ -60,20 +59,20 @@ class ArtworkCache(private val directory: File) {
         val files = directory.listFiles() ?: return emptyList()
         val stale = ArrayList<File>()
         val now = System.currentTimeMillis()
-        val existing = files.filter { it.isFile }.sortedBy { it.lastModified() }
+        val existing = files.filter { it.isFile }.sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
         for (file in existing) {
             val name = file.name
             if (name.endsWith(".tmp")) {
-                stale += file
+                if (name !in activeTemps) stale += file
                 continue
             }
             val len = file.length()
             val mod = file.lastModified()
-            if (len !in 1..MAX_ENTRY_BYTES || now - mod !in 0..TTL_MS) {
+            if (len !in 1..MAX_ENTRY_BYTES || now - mod > TTL_MS) {
                 stale += file
                 continue
             }
-            val entry = Entry(name, file, len, mod, ++accessClock)
+            val entry = Entry(name, file, len, mod)
             entries[name] = entry
             totalBytes += len
         }
@@ -83,14 +82,13 @@ class ArtworkCache(private val directory: File) {
 
     private fun collectEvictionsLocked(): List<File> {
         if (totalBytes <= MAX_TOTAL_BYTES && entries.size <= MAX_FILES) return emptyList()
-        val ordered = entries.values.sortedWith(compareBy<Entry> { it.accessOrder }.thenBy { it.name })
         val evicted = ArrayList<File>()
-        for (entry in ordered) {
-            if (totalBytes <= MAX_TOTAL_BYTES && entries.size <= MAX_FILES) break
-            if (entries.remove(entry.name) != null) {
-                totalBytes = (totalBytes - entry.sizeBytes).coerceAtLeast(0L)
-                evicted += entry.file
-            }
+        val iter = entries.values.iterator()
+        while ((totalBytes > MAX_TOTAL_BYTES || entries.size > MAX_FILES) && iter.hasNext()) {
+            val entry = iter.next()
+            iter.remove()
+            totalBytes = (totalBytes - entry.sizeBytes).coerceAtLeast(0L)
+            evicted += entry.file
         }
         return evicted
     }
@@ -99,26 +97,29 @@ class ArtworkCache(private val directory: File) {
         val name = keyName(url)
         val now = System.currentTimeMillis()
         var stale: List<File> = emptyList()
-        val target: File? = synchronized(lock) {
+        val entry: Entry? = synchronized(lock) {
             stale = ensureSeededLocked()
-            val entry = entries[name] ?: return@synchronized null
-            if (now - entry.lastModified !in 0..TTL_MS) {
+            val found = entries[name] ?: return@synchronized null
+            if (now - found.lastModified > TTL_MS) {
                 entries.remove(name)
-                totalBytes = (totalBytes - entry.sizeBytes).coerceAtLeast(0L)
-                stale = stale + entry.file
+                totalBytes = (totalBytes - found.sizeBytes).coerceAtLeast(0L)
+                stale = stale + found.file
                 return@synchronized null
             }
-            entry.accessOrder = ++accessClock
-            entry.file
+            found
         }
         stale.forEach { it.delete() }
-        if (target == null) return null
+        if (entry == null) return null
+        val target = entry.file
         val bytes = runCatching {
             if (!target.isFile || target.length() !in 1..MAX_ENTRY_BYTES) null else target.readBytes()
         }.getOrNull()
         if (bytes == null) {
             synchronized(lock) {
-                entries.remove(name)?.let { totalBytes = (totalBytes - it.sizeBytes).coerceAtLeast(0L) }
+                if (entries[name] === entry) {
+                    entries.remove(name)
+                    totalBytes = (totalBytes - entry.sizeBytes).coerceAtLeast(0L)
+                }
             }
         }
         bytes
@@ -130,30 +131,39 @@ class ArtworkCache(private val directory: File) {
             val name = keyName(url)
             directory.mkdirs()
             val dest = File(directory, name)
-            val temp = File(directory, ".$name.${Thread.currentThread().id}.${tempCounter.incrementAndGet()}.tmp")
-            temp.writeBytes(bytes)
-            val now = System.currentTimeMillis()
+            val tempName = ".$name.${Thread.currentThread().id}.${tempCounter.incrementAndGet()}.tmp"
+            val temp = File(directory, tempName)
+            synchronized(lock) { activeTemps += tempName }
             var evicted: List<File> = emptyList()
             var discardTemp = false
-            synchronized(lock) {
-                val initStale = ensureSeededLocked()
-                val published = if (temp.renameTo(dest)) true else runCatching {
-                    temp.copyTo(dest, overwrite = true)
-                    temp.delete()
-                    true
-                }.getOrDefault(false)
-                if (!published) {
-                    discardTemp = true
-                    evicted = initStale
-                } else {
-                    entries.remove(name)?.let { totalBytes = (totalBytes - it.sizeBytes).coerceAtLeast(0L) }
-                    val entry = Entry(name, dest, bytes.size.toLong(), now, ++accessClock)
-                    entries[name] = entry
-                    totalBytes += entry.sizeBytes
-                    evicted = initStale + collectEvictionsLocked()
+            try {
+                temp.writeBytes(bytes)
+                val now = System.currentTimeMillis()
+                synchronized(lock) {
+                    val initStale = ensureSeededLocked()
+                    val published = if (temp.renameTo(dest)) true else runCatching {
+                        temp.copyTo(dest, overwrite = true)
+                        temp.delete()
+                        true
+                    }.getOrDefault(false)
+                    if (!published) {
+                        discardTemp = true
+                        evicted = initStale
+                    } else {
+                        entries.remove(name)?.let { totalBytes = (totalBytes - it.sizeBytes).coerceAtLeast(0L) }
+                        val entry = Entry(name, dest, bytes.size.toLong(), now)
+                        entries[name] = entry
+                        totalBytes += entry.sizeBytes
+                        evicted = initStale + collectEvictionsLocked()
+                    }
                 }
+            } catch (t: Throwable) {
+                discardTemp = true
+                throw t
+            } finally {
+                if (discardTemp) runCatching { temp.delete() }
+                synchronized(lock) { activeTemps -= tempName }
             }
-            if (discardTemp) temp.delete()
             evicted.forEach { it.delete() }
         }
     }

@@ -38,6 +38,20 @@ class FasterBrowsingTest {
         assertNull(CatalogSnapshot.decode(value,999)); assertNull(CatalogSnapshot.decode(value,1000+8*24*60*60*1000L))
         assertNull(CatalogSnapshot.decode("{bad",1100)); assertNull(CatalogSnapshot.decode("x".repeat(400001),1100))
     }
+    @Test fun catalogSnapshotDecodeWithSavedAtRoundTrips() {
+        val items = listOf(Series("101", "第一部"), Series("102", "第二部"))
+        val encoded = CatalogSnapshot.encode(items, hasMore = true, now = 123_456L, loadedPages = 2)
+        val decoded = CatalogSnapshot.decodeWithSavedAt(encoded, 123_500L)
+        assertNotNull(decoded)
+        assertEquals(123_456L, decoded!!.first)
+        assertEquals(CatalogSnapshot.decode(encoded, 123_500L), decoded.second)
+        assertEquals(listOf("101", "102"), decoded.second.items.map { it.id })
+        assertEquals(2, decoded.second.loadedPages)
+        assertTrue(decoded.second.hasMore)
+        assertNull(CatalogSnapshot.decodeWithSavedAt(encoded, 123_455L))
+        assertNull(CatalogSnapshot.decodeWithSavedAt(encoded, 123_456L + 8L * 24 * 60 * 60 * 1000L))
+        assertNull(CatalogSnapshot.decodeWithSavedAt("{invalid", 123_500L))
+    }
     @Test fun oldBackupStillImportsAndNewQuickActionListsMergeWithinLimits() {
         val base=BackupData(listOf(Series("1","收藏")),emptyList(),emptySet(),emptyList(),BackupSettings())
         val old=JSONObject(LibraryBackup.encode(base)).apply { remove("later"); remove("hidden") }.toString()
