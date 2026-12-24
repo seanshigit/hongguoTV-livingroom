@@ -3,6 +3,7 @@ package com.hongguotv.nativeapp
 
 import android.app.Activity
 import android.app.Dialog
+import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
 import android.view.Window
@@ -40,8 +41,14 @@ class EpisodePanel(
     }
     fun dismiss()=dialog.dismiss()
     private fun render() {
-        val content=LinearLayout(activity).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(16),dp(14),dp(16),dp(14)); background=TvStyle.sheetBackground(activity) }
-        content.addView(label("选集  /  正在看第 ${current+1} 集",20f))
+        val content=LinearLayout(activity).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(18),dp(16),dp(18),dp(16)); background=TvStyle.sheetBackground(activity) }
+        val header=LinearLayout(activity).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL }
+        header.addView(label("选集",20f).apply { setTypeface(null,Typeface.BOLD); setPadding(dp(2),dp(2),dp(10),dp(6)) })
+        header.addView(label("正在看第 ${current+1} 集",TvStyle.TEXT_META_SP).apply {
+            setTextColor(TvStyle.accent); setTypeface(null,Typeface.BOLD)
+            setPadding(dp(10),dp(3),dp(10),dp(3)); background=TvStyle.chipBackground(activity,highlighted=true)
+        },LinearLayout.LayoutParams(-2,-2).apply { bottomMargin=dp(4) })
+        content.addView(header)
         val actions=LinearLayout(activity)
         val close=button("关闭") { dismiss() }
         lateinit var jump: TextView
@@ -59,7 +66,8 @@ class EpisodePanel(
         val next=button("下一组 ›") { group++; focused=group*20; render() }.apply { isEnabled=(group+1)*20<count; isFocusable=isEnabled; alpha=if(isEnabled) 1f else .4f }
         listOf(previous,next).forEach { paging.addView(it,LinearLayout.LayoutParams(0,-2,1f).apply { setMargins(dp(3),dp(3),dp(3),dp(3)) }) }
         content.addView(paging)
-        content.addView(label("第 ${group*20+1}—${minOf((group+1)*20,count)} 集 / 共 $count 集",14f))
+        content.addView(label("第 ${group*20+1}—${minOf((group+1)*20,count)} 集 / 共 $count 集",TvStyle.TEXT_META_SP).apply { setTextColor(TvStyle.muted); setPadding(dp(4),dp(6),dp(4),dp(6)) })
+        content.addView(View(activity).apply { setBackgroundColor(TvStyle.outline) },LinearLayout.LayoutParams(-1,dp(1)).apply { bottomMargin=dp(6) })
         val scroll=ScrollView(activity); val grid=LinearLayout(activity).apply { orientation=LinearLayout.VERTICAL }; scroll.addView(grid)
         content.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
         val cells=mutableListOf<TextView>()

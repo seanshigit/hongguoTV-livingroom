@@ -25,6 +25,10 @@ object TvStyle {
     const val muted = 0xFFAEB8C7.toInt()
     const val scrimMid = 0xB80C0F14.toInt()
     const val scrimBottom = 0xF20C0F14.toInt()
+    const val panel = 0xFF141B26.toInt()
+    const val spotlightStart = 0xFF1D2738.toInt()
+    const val spotlightEnd = 0xFF121924.toInt()
+    const val playerDock = 0xE6101622.toInt()
 
     const val POSTER_ASPECT = .7f
     const val FOCUS_BORDER_DP = 3
@@ -32,6 +36,7 @@ object TvStyle {
     const val FOCUS_ELEVATION_DP = 6f
     const val RADIUS_SM = 6
     const val RADIUS_MD = 10
+    const val RADIUS_PANEL = 12
     const val RADIUS_LG = 14
     const val MIN_TARGET_DP = 40
     const val TEXT_TITLE_SP = 26f
@@ -63,7 +68,7 @@ object TvStyle {
     }
 
     fun card(context: Context, focused: Boolean) =
-        shape(context, if (focused) raised else background, if (focused) accent else Color.TRANSPARENT, radius = 8, borderDp = FOCUS_BORDER_DP)
+        shape(context, if (focused) raised else surface, if (focused) accent else outline, radius = RADIUS_MD, borderDp = if (focused) FOCUS_BORDER_DP else HAIRLINE_DP)
 
     fun interactiveBackground(
         context: Context,
@@ -93,10 +98,60 @@ object TvStyle {
         addState(intArrayOf(), shape(context, normalFill, Color.TRANSPARENT, radiusDp, 0))
     }
 
+    /** Framed cinema card container: crisp dark-slate tile at rest, elevated accent ring on focus. */
     fun cardBackground(context: Context) = StateListDrawable().apply {
-        addState(intArrayOf(android.R.attr.state_focused), shape(context, raised, accent, radius = 8, borderDp = FOCUS_BORDER_DP))
-        addState(intArrayOf(), shape(context, background, Color.TRANSPARENT, radius = 8, borderDp = 0))
+        addState(intArrayOf(android.R.attr.state_focused), shape(context, raised, accent, radius = RADIUS_MD, borderDp = FOCUS_BORDER_DP))
+        addState(intArrayOf(), shape(context, surface, outline, radius = RADIUS_MD, borderDp = HAIRLINE_DP))
     }
+
+    /** Left sidebar channel item with 4dp left accent bar when selected and 3dp accent ring when focused. */
+    fun channelItemBackground(context: Context): StateListDrawable {
+        val density = context.resources.displayMetrics.density
+        val barWidth = (4 * density).toInt().coerceAtLeast(2)
+        val insetH = (2 * density).toInt()
+        val insetV = (6 * density).toInt()
+        val selectedLayer = LayerDrawable(
+            arrayOf(
+                shape(context, selected, Color.TRANSPARENT, radius = 8, borderDp = 0),
+                GradientDrawable().apply { setColor(accent); cornerRadius = 2f * density },
+            ),
+        ).apply {
+            setLayerGravity(1, Gravity.START or Gravity.FILL_VERTICAL)
+            setLayerWidth(1, barWidth)
+            setLayerInset(1, insetH, insetV, 0, insetV)
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), shape(context, raised, accent, radius = 8, borderDp = FOCUS_BORDER_DP))
+            addState(intArrayOf(android.R.attr.state_selected), selectedLayer)
+            addState(intArrayOf(), shape(context, Color.TRANSPARENT, Color.TRANSPARENT, radius = 8, borderDp = 0))
+        }
+    }
+
+    fun panelBackground(context: Context, radiusDp: Int = RADIUS_PANEL) =
+        shape(context, panel, outline, radius = radiusDp, borderDp = HAIRLINE_DP)
+
+    fun spotlightBackground(context: Context): GradientDrawable {
+        val density = context.resources.displayMetrics.density
+        return GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(spotlightStart, spotlightEnd),
+        ).apply {
+            cornerRadius = RADIUS_LG * density
+            setStroke((HAIRLINE_DP * density).toInt().coerceAtLeast(1), outline)
+        }
+    }
+
+    fun playerDockBackground(context: Context) =
+        shape(context, playerDock, outline, radius = RADIUS_LG, borderDp = HAIRLINE_DP)
+
+    fun chipBackground(context: Context, highlighted: Boolean = false) =
+        shape(
+            context,
+            if (highlighted) selected else raised,
+            if (highlighted) Color.TRANSPARENT else outline,
+            radius = RADIUS_SM,
+            borderDp = if (highlighted) 0 else HAIRLINE_DP,
+        )
 
     fun inputBackground(context: Context) = StateListDrawable().apply {
         addState(intArrayOf(android.R.attr.state_focused), shape(context, surface, accent, radius = RADIUS_MD, borderDp = FOCUS_BORDER_DP))
@@ -127,7 +182,7 @@ object TvStyle {
     )
 
     fun progressDrawable(context: Context): LayerDrawable {
-        val radius = 3f * context.resources.displayMetrics.density
+        val radius = 4f * context.resources.displayMetrics.density
         val track = GradientDrawable().apply { setColor(surface); cornerRadius = radius }
         val fill = GradientDrawable().apply { setColor(accent); cornerRadius = radius }
         val clip = ClipDrawable(fill, Gravity.START, ClipDrawable.HORIZONTAL)

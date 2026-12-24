@@ -499,41 +499,62 @@ class MainActivity: Activity() {
         }
         invalidatePage(); cancelPrefetch(); screen="catalog"; releaseCatalogViews(); val container=base()
         if(foreground && library.isLoaded && accountReady && !favoriteMonitor.running) main.post { if(foreground && accountReady && screen=="catalog") favoriteMonitor.check() }
+        val largeTop=resources.configuration.fontScale>1.2f
         val top=row().apply { setPadding(0,0,0,dp(8)) }
         val brand=row()
-        brand.addView(ImageView(this).apply { setImageResource(com.hongguotv.nativeapp.R.drawable.app_icon) },lp(dp(28),dp(28)).apply { rightMargin=dp(9) })
-        brand.addView(text("红果",22f).apply { typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL) })
-        top.addView(brand,lp(dp(120),dp(44)))
-        listOf("首页","搜索","排行榜","收藏","最近观看","设置").forEachIndexed { index,label ->
-            val item=addButton(top,label,index==tab) { switchTab(index) }
+        brand.addView(ImageView(this).apply { setImageResource(com.hongguotv.nativeapp.R.drawable.app_icon) },lp(dp(30),dp(30)).apply { rightMargin=dp(8) })
+        brand.addView(text("红果客厅影院",if(largeTop) 15f else 18f).apply {
+            typeface=Typeface.create("sans-serif-medium",Typeface.BOLD)
+            maxLines=1; ellipsize=TextUtils.TruncateAt.END
+        })
+        top.addView(brand,lp(-2,dp(44)).apply { rightMargin=dp(if(largeTop) 10 else 14) })
+        val navDock=row().apply { setPadding(dp(4),dp(4),dp(4),dp(4)); background=TvStyle.panelBackground(this@MainActivity,radiusDp=TvStyle.RADIUS_PANEL) }
+        val tabLabels=listOf("首页","搜索","排行榜","收藏","最近观看","设置")
+        tabLabels.forEachIndexed { index,label ->
+            val item=button(label,index==tab) { switchTab(index) }
             item.isSelected=index==tab
-            item.background=TvStyle.accentPillBackground(this,normalFill=Color.TRANSPARENT)
+            item.background=TvStyle.accentPillBackground(this,normalFill=Color.TRANSPARENT,radiusDp=8)
             item.setTextColor(TvStyle.accentFocusTextColor(defaultColor=muted,selectedColor=accent))
             item.setTypeface(null,if(index==tab) Typeface.BOLD else Typeface.NORMAL)
+            val navPadH=dp(if(largeTop) 11 else 14)
+            item.setPadding(navPadH,dp(8),navPadH,dp(8)); item.minHeight=dp(TvStyle.MIN_TARGET_DP)
             item.setOnFocusChangeListener { _,focused ->
                 item.setTypeface(null,if(focused || index==tab) Typeface.BOLD else Typeface.NORMAL)
                 TvStyle.applyFocusElevation(item,focused)
             }
+            navDock.addView(item,lp(-2,-2).apply { if(index<tabLabels.lastIndex) rightMargin=dp(4) })
             nav+=item
         }
+        top.addView(navDock,lp(-2,-2))
         container.addView(top)
-        container.addView(View(this).apply { setBackgroundColor(TvStyle.outline) },lp(-1,dp(1)).apply { bottomMargin=dp(6) })
+        container.addView(View(this).apply { setBackgroundColor(TvStyle.outline) },lp(-1,dp(1)).apply { bottomMargin=dp(8) })
         if(tab==5) {
             val scroll=ScrollView(this); val body=column(); scroll.addView(body); container.addView(scroll,lp(-1,0).apply { weight=1f })
             settings(body); if(focusNav) nav[tab].requestFocus(); return
         }
         if(tab<=1) {
-            val types=row().apply { setPadding(0,dp(8),0,dp(6)) }
+            val types=row().apply { setPadding(0,dp(6),0,dp(6)) }
             if(!inlineContentFilters()) types.addView(text("片库",TvStyle.TEXT_META_SP,muted),lp(-2,-2).apply { rightMargin=dp(10) })
-            ContentType.entries.forEach { type ->
-                typeButtons[type]=addButton(types,type.label,library.contentType==type) { switchContentType(type) }
-                    .apply { isSelected=library.contentType==type; nextFocusUpId=nav[tab].id }
+            val typeDock=row().apply { setPadding(dp(3),dp(3),dp(3),dp(3)); background=TvStyle.panelBackground(this@MainActivity,radiusDp=TvStyle.RADIUS_MD) }
+            val entries=ContentType.entries
+            val typePadH=dp(if(largeTop) 11 else 14)
+            entries.forEachIndexed { idx,type ->
+                val selectedType=library.contentType==type
+                val btn=button(type.label,selectedType) { switchContentType(type) }.apply {
+                    isSelected=selectedType; nextFocusUpId=nav[tab].id
+                    textSize=TvStyle.TEXT_META_SP; minHeight=dp(TvStyle.MIN_TARGET_DP); setPadding(typePadH,dp(8),typePadH,dp(8))
+                    background=TvStyle.accentPillBackground(this@MainActivity,normalFill=Color.TRANSPARENT,radiusDp=8)
+                    setTextColor(TvStyle.accentFocusTextColor(defaultColor=muted,selectedColor=accent))
+                    setTypeface(null,if(selectedType) Typeface.BOLD else Typeface.NORMAL)
+                }
+                typeDock.addView(btn,lp(-2,-2).apply { if(idx<entries.lastIndex) rightMargin=dp(3) })
+                typeButtons[type]=btn
             }
             if(inlineContentFilters()) {
                 top.addView(Space(this),lp(0,1).apply { weight=1f })
-                typeButtons.values.forEach { view -> (view as TextView).apply { textSize=TvStyle.TEXT_META_SP; minHeight=dp(TvStyle.MIN_TARGET_DP); setPadding(dp(14),dp(8),dp(14),dp(8)) } }
-                types.setPadding(0,0,0,0); top.addView(types)
+                top.addView(typeDock,lp(-2,-2))
             } else {
+                types.addView(typeDock,lp(-2,-2))
                 if(tab==0) types.addView(text("长按确认 · 管理片单",TvStyle.TEXT_META_SP,muted).apply { setPadding(dp(14),0,0,0) })
                 container.addView(types)
             }
@@ -675,7 +696,7 @@ class MainActivity: Activity() {
             typeButtons.values.forEach { it.nextFocusDownId=collectionBack!!.id }
         }
         catalogPageKey="$tab:${collection.orEmpty()}:$page:$query"
-        val preview=SeriesPreview(this,compact=tab==1,metadata=tab!=1 || resources.configuration.fontScale<=1.2f); selectionPreview=preview; body.addView(preview)
+        val preview=SeriesPreview(this,compact=tab==1,metadata=tab!=1 || resources.configuration.fontScale<=1.2f); selectionPreview=preview; body.addView(preview,lp(-1,-2).apply { bottomMargin=dp(8) })
         if(tab==1 && query.isNotBlank()) body.addView(text("找到 $foundCount 部${library.contentType.label} · ${if(hasMore) "可继续翻页" else "已全部展示"}"+(if(catalogNotice.isBlank()) "" else " · "+catalogNotice.replace(Regex("官网片库 · 已检索 \\d+ 部"),"搜索范围：官网公开片库")),TvStyle.TEXT_META_SP,muted).apply { maxLines=2; setPadding(0,0,0,dp(6)) })
         val scroll=ScrollView(this).apply { isFillViewport=false; isVerticalScrollBarEnabled=false; clipToPadding=false }; catalogScroll=scroll
         val list=column(); scroll.addView(list); body.addView(scroll,lp(-1,0).apply { weight=1f })
@@ -697,10 +718,10 @@ class MainActivity: Activity() {
         displayed.chunked(count).forEach { items ->
             val line=row(); line.gravity=Gravity.TOP
             items.forEachIndexed { columnIndex,item ->
-                val card=column(); card.setPadding(dp(4),dp(4),dp(4),dp(9)); focusStyle(card); card.background=TvStyle.cardBackground(this); card.contentDescription=item.title; card.tag=item.id; catalogCards[item.id]=card
+                val card=column(); card.setPadding(dp(6),dp(6),dp(6),dp(9)); focusStyle(card); card.background=TvStyle.cardBackground(this); card.contentDescription=item.title; card.tag=item.id; catalogCards[item.id]=card
                 val position=if(tab==2) ranking?.positions?.get(item.id) else null
-                val artwork=FrameLayout(this); card.addView(artwork,lp(-1,((width-dp(8))/TvStyle.POSTER_ASPECT).toInt()))
-                val image=ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; background=TvStyle.shape(this@MainActivity,surface,radius=TvStyle.RADIUS_SM,borderDp=0); clipToOutline=true; importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO }; artwork.addView(image,FrameLayout.LayoutParams(-1,-1)); cardImages[item.id]=image to item.cover
+                val artwork=FrameLayout(this); card.addView(artwork,lp(-1,((width-dp(12))/TvStyle.POSTER_ASPECT).toInt()))
+                val image=ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; background=TvStyle.shape(this@MainActivity,bg,radius=TvStyle.RADIUS_SM,borderDp=0); clipToOutline=true; importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO }; artwork.addView(image,FrameLayout.LayoutParams(-1,-1)); cardImages[item.id]=image to item.cover
                 if(tab==2) {
                     val rankLabel=position?.rank?.let { "第 $it 名" } ?: "名次暂无"
                     val isTop3=(position?.rank ?: Int.MAX_VALUE)<=3
@@ -770,7 +791,7 @@ class MainActivity: Activity() {
                 var changed=false
                 cards.chunked(count).forEach { group ->
                     val captions=group.maxOf { TvStyle.captionHeight(it as LinearLayout) }
-                    val target=minOf(((width-dp(8))/TvStyle.POSTER_ASPECT).toInt(),(scroll.height-captions-dp(10)).coerceAtLeast(dp(48)))
+                    val target=minOf(((width-dp(12))/TvStyle.POSTER_ASPECT).toInt(),(scroll.height-captions-dp(10)).coerceAtLeast(dp(48)))
                     group.forEach { card -> (card as LinearLayout).getChildAt(0).let { image ->
                         if(image.layoutParams.height!=target) { changed=true; image.layoutParams=image.layoutParams.apply { height=target } }
                     } }
@@ -810,7 +831,7 @@ class MainActivity: Activity() {
     private fun renderHome(body: LinearLayout,focusNav: Boolean,focusType: Boolean,loading: Boolean) {
         homeScreen?.let { homePosition=it.capturePosition() }
         homeUpdateCount=library.updatedFavorites()
-        val preview=SeriesPreview(this,compact=true,metadata=false); selectionPreview=preview
+        val preview=SeriesPreview(this,compact=false,metadata=true,onLoadCover=::loadCover); selectionPreview=preview
         val top=if(inlineContentFilters()) nav[0] else typeButtons.getValue(library.contentType)
         val home=HomeScreen(this,top,preview,::loadCover,{ item,label -> preview.show(item,if(label.startsWith("第 ")) selectionStatus(item) else listOf(label,selectionStatus(item)).filter { it.isNotBlank() }.joinToString(" · ")) },
             { item,resume -> openDetail(item,resume) },::quickActions,{ catalogFocus=it },{ id ->
@@ -1026,7 +1047,7 @@ class MainActivity: Activity() {
         left.forEachIndexed { i,v -> v.nextFocusLeftId=v.id; v.nextFocusRightId=right.getOrNull(i)?.id ?: v.id }
         right.forEachIndexed { i,v -> v.nextFocusLeftId=left.getOrNull(i)?.id ?: v.id; v.nextFocusRightId=v.id }
         nav.forEach { it.nextFocusDownId=qualityButton.id }
-        parent.addView(text("红果 TV  /  ${BuildConfig.VERSION_NAME}    ·    登录红果账号可同步收藏与观看历史",TvStyle.TEXT_META_SP,muted).apply { setPadding(dp(2),dp(18),0,dp(10)) })
+        parent.addView(text("红果客厅影院  /  ${BuildConfig.VERSION_NAME}    ·    登录红果账号可同步收藏与观看历史",TvStyle.TEXT_META_SP,muted).apply { setPadding(dp(2),dp(18),0,dp(10)) })
         nav[tab].requestFocus()
     }
     private fun runSearch(value: String,type: ContentType=library.contentType) {
@@ -1210,9 +1231,15 @@ class MainActivity: Activity() {
     private fun renderSeasonStrip(container: LinearLayout,current: Series,collection: SeasonCollection) {
         container.removeAllViews()
         container.visibility=View.VISIBLE
-        val header=row().apply { setPadding(0,dp(4),0,dp(6)) }
+        container.setPadding(dp(16),dp(12),dp(16),dp(12))
+        container.background=TvStyle.panelBackground(this)
+        val header=row().apply { setPadding(0,0,0,dp(8)) }
+        header.addView(text("系列合集",TvStyle.TEXT_BADGE_SP,accent).apply {
+            setTypeface(null,Typeface.BOLD); setPadding(dp(9),dp(3),dp(9),dp(3))
+            background=TvStyle.chipBackground(this@MainActivity,highlighted=true)
+        },lp(-2,-2).apply { rightMargin=dp(10) })
         val totalEpsInfo=if(collection.totalPlayableEpisodes>0) " · 共 ${collection.totalPlayableEpisodes} 集" else ""
-        header.addView(text("系列合集  ·  ${collection.title}（共 ${collection.seasons.size} 季，已上线 ${collection.playableCount} 季$totalEpsInfo）",15f).apply { setTypeface(null,Typeface.BOLD) },lp(0,-2).apply { weight=1f })
+        header.addView(text("${collection.title}（共 ${collection.seasons.size} 季，已上线 ${collection.playableCount} 季$totalEpsInfo）",15f).apply { setTypeface(null,Typeface.BOLD) },lp(0,-2).apply { weight=1f })
         lateinit var allBtn: TextView
         allBtn=addButton(header,"全部季 ›") { showSeasonPicker(collection,allBtn,inPlayer=false) }
         container.addView(header)
@@ -1233,7 +1260,7 @@ class MainActivity: Activity() {
             if(work.upcoming) pill.alpha=0.55f
         }
         scroll.addView(strip)
-        container.addView(scroll,lp(-1,-2).apply { bottomMargin=dp(8) })
+        container.addView(scroll,lp(-1,-2))
     }
     private fun openDetail(series: Series,resume: Boolean=false,autoplay: Boolean=true) {
         switchingSeason=false
@@ -1261,15 +1288,26 @@ class MainActivity: Activity() {
         invalidatePage(); releaseCatalogViews(); screen="detail"; val data=detail ?: return showCatalog()
         val body=base("剧集详情")
         val scroll=ScrollView(this).apply { isVerticalScrollBarEnabled=false }; val content=column(); scroll.addView(content); body.addView(scroll,lp(-1,0).apply { weight=1f })
-        val hero=row(); hero.gravity=Gravity.TOP; hero.setPadding(0,dp(12),0,dp(12))
-        val image=ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; background=TvStyle.shape(this@MainActivity,surface,TvStyle.outline,radius=8,borderDp=TvStyle.HAIRLINE_DP); clipToOutline=true }; hero.addView(image,lp(dp(123),dp(174)).apply { rightMargin=dp(24) }); loadCover(image,data.series.cover)
+        val hero=row().apply { gravity=Gravity.TOP; setPadding(dp(18),dp(16),dp(18),dp(16)); background=TvStyle.spotlightBackground(this@MainActivity) }
+        val image=ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; background=TvStyle.shape(this@MainActivity,surface,TvStyle.outline,radius=8,borderDp=TvStyle.HAIRLINE_DP); clipToOutline=true }; hero.addView(image,lp(dp(136),dp(192)).apply { rightMargin=dp(24) }); loadCover(image,data.series.cover)
         val info=column(); hero.addView(info,lp(0,-2).apply { weight=1f })
         info.addView(text(data.series.title,26f).apply { setTypeface(null,Typeface.BOLD); maxLines=2; ellipsize=TextUtils.TruncateAt.END })
-        info.addView(text("${data.episodes.size} 集  ·  ${data.series.tags}",TvStyle.TEXT_META_SP,muted).apply { maxLines=1; setPadding(0,dp(8),0,dp(8)) })
+        val metaPills=row().apply { setPadding(0,dp(10),0,dp(10)) }
+        metaPills.addView(text("${data.episodes.size} 集",TvStyle.TEXT_META_SP,accent).apply {
+            setTypeface(null,Typeface.BOLD); setPadding(dp(10),dp(4),dp(10),dp(4))
+            background=TvStyle.chipBackground(this@MainActivity,highlighted=true)
+        },lp(-2,-2).apply { rightMargin=dp(8) })
+        data.series.tags.split('·','/').map(String::trim).filter { it.isNotBlank() }.distinct().take(4).forEach { tagText ->
+            metaPills.addView(text(tagText,TvStyle.TEXT_META_SP,muted).apply {
+                maxLines=1; ellipsize=TextUtils.TruncateAt.END; setPadding(dp(10),dp(4),dp(10),dp(4))
+                background=TvStyle.chipBackground(this@MainActivity,highlighted=false)
+            },lp(-2,-2).apply { rightMargin=dp(8) })
+        }
+        info.addView(metaPills)
         val description=data.series.description.ifBlank { "选择剧集开始观看" }
         val synopsis=text(description,15f,muted).apply { maxLines=if(synopsisExpanded) 20 else 2; ellipsize=TextUtils.TruncateAt.END }
         info.addView(synopsis)
-        val actions=row(); actions.setPadding(0,dp(12),0,0); info.addView(actions)
+        val actions=row(); actions.setPadding(0,dp(14),0,0); info.addView(actions)
         val progress=library.progress(data.series.id)
         val resumeTarget=ResumePlayback.target(data.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true,progress?.episodeIndex)
         val resumeIndex=resumeTarget.index
@@ -1279,6 +1317,7 @@ class MainActivity: Activity() {
             background=TvStyle.accentPillBackground(this@MainActivity)
             setTextColor(TvStyle.accentFocusTextColor())
             setTypeface(null,Typeface.BOLD)
+            setPadding(dp(22),dp(10),dp(22),dp(10))
         }
         lateinit var favorite: TextView
         favorite=addButton(actions,if(library.favorite(data.series.id)) "已收藏" else "收藏") {
@@ -1294,10 +1333,10 @@ class MainActivity: Activity() {
             synopsisButton.text=if(synopsisExpanded) "收起简介" else "完整简介"
             synopsisButton.post { synopsisButton.requestRectangleOnScreen(android.graphics.Rect(0,0,synopsisButton.width,synopsisButton.height),false) }
         }
-        content.addView(hero)
+        content.addView(hero,lp(-1,-2).apply { topMargin=dp(10); bottomMargin=dp(12) })
         val stripBox=column().apply { visibility=View.GONE }
         seasonStripContainer=stripBox
-        content.addView(stripBox)
+        content.addView(stripBox,lp(-1,-2).apply { bottomMargin=dp(12) })
         (currentCollection ?: library.seasonCollection(data.series.id))?.let { col ->
             currentCollection=col
             renderSeasonStrip(stripBox,data.series,col)
@@ -1423,12 +1462,14 @@ class MainActivity: Activity() {
             }
             playerView=view; root.addView(view,FrameLayout.LayoutParams(-1,-1))
             danmaku.attach(root)
-            hud=column().apply { setPadding(dp(widthDp()*.05f),dp(20),dp(widthDp()*.05f),(resources.displayMetrics.heightPixels*.05f).toInt()); background=TvStyle.hudScrim() }
-            playbackTitle=text("",23f).apply { maxLines=1; ellipsize=TextUtils.TruncateAt.END; setTypeface(null,Typeface.BOLD) }; hud.addView(playbackTitle)
-            playbackText=text("",15f,muted).apply { setPadding(0,dp(10),0,dp(9)) }; hud.addView(playbackText)
-            progressBar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply { max=1000; progressDrawable=TvStyle.progressDrawable(this@MainActivity) }; hud.addView(progressBar,lp(-1,dp(6)))
-            hud.addView(text("确认 暂停/播放    左右 快退/快进    ↓ 选集    ↑ 更多    返回 收起 / 退出",TvStyle.TEXT_META_SP,muted).apply { setPadding(0,dp(12),0,0) })
-            controls=column().apply { setPadding(0,dp(12),0,0); visibility=View.GONE }; hud.addView(controls)
+            hud=column().apply { setPadding(dp(widthDp()*.05f),dp(24),dp(widthDp()*.05f),(resources.displayMetrics.heightPixels*.04f).toInt()); background=TvStyle.hudScrim() }
+            val dock=column().apply { setPadding(dp(18),dp(14),dp(18),dp(14)); background=TvStyle.playerDockBackground(this@MainActivity) }
+            playbackTitle=text("",23f).apply { maxLines=1; ellipsize=TextUtils.TruncateAt.END; setTypeface(null,Typeface.BOLD) }; dock.addView(playbackTitle)
+            playbackText=text("",15f,muted).apply { setPadding(0,dp(8),0,dp(10)) }; dock.addView(playbackText)
+            progressBar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply { max=1000; progressDrawable=TvStyle.progressDrawable(this@MainActivity) }; dock.addView(progressBar,lp(-1,dp(8)))
+            dock.addView(text("确认 暂停/播放    左右 快退/快进    ↓ 选集    ↑ 更多    返回 收起 / 退出",TvStyle.TEXT_META_SP,muted).apply { setPadding(0,dp(10),0,0) })
+            controls=column().apply { setPadding(0,dp(12),0,0); visibility=View.GONE }; dock.addView(controls)
+            hud.addView(dock,lp(-1,-2))
             root.addView(ScrollView(this).apply { isVerticalScrollBarEnabled=false; addView(hud) },FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
         }
         playbackTitle.text="${data.series.title}  ·  第 ${episodeIndex+1} 集"

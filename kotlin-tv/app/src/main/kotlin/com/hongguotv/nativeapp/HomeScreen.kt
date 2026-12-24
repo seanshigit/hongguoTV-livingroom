@@ -10,27 +10,71 @@ import android.view.View
 import android.widget.*
 import com.hongguotv.core.Series
 
-/** Fixed text slots keep D-pad movement from resizing the content below the preview. */
-class SeriesPreview(context: Context,compact: Boolean=false,metadata: Boolean=true): LinearLayout(context) {
+/** Cinema Spotlight header with live poster thumbnail and pill chips; fixed height prevents D-pad jump. */
+class SeriesPreview(
+    context: Context,
+    compact: Boolean=false,
+    metadata: Boolean=true,
+    private val onLoadCover: ((ImageView,String)->Unit)?=null,
+): LinearLayout(context) {
+    private val dp=resources.displayMetrics.density
+    private fun d(n: Int)=(n*dp).toInt()
     private fun label(size: Float,color: Int)=TextView(context).apply { textSize=size; setTextColor(color); includeFontPadding=false }
-    private val title=label(if(compact) 20f else 25f,TvStyle.text).apply { minLines=1; maxLines=1; ellipsize=TextUtils.TruncateAt.END; typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL) }
-    private val meta=label(TvStyle.TEXT_META_SP,TvStyle.muted).apply { visibility=if(metadata) VISIBLE else GONE; minLines=1; maxLines=1; ellipsize=TextUtils.TruncateAt.END }
+    private val title=label(if(compact) 19f else 22f,TvStyle.text).apply { minLines=1; maxLines=1; ellipsize=TextUtils.TruncateAt.END; typeface=Typeface.create("sans-serif-medium",Typeface.BOLD) }
+    private val chips=LinearLayout(context).apply { orientation=HORIZONTAL; gravity=Gravity.CENTER_VERTICAL; minimumHeight=d(26); visibility=if(metadata) VISIBLE else GONE }
     private val description=label(TvStyle.TEXT_META_SP,TvStyle.muted).apply { minLines=2; maxLines=2; ellipsize=TextUtils.TruncateAt.END }
+    private val thumb: ImageView? = if(!compact && onLoadCover!=null) ImageView(context).apply {
+        scaleType=ImageView.ScaleType.FIT_CENTER
+        background=TvStyle.shape(context,TvStyle.surface,TvStyle.outline,radius=TvStyle.RADIUS_SM,borderDp=TvStyle.HAIRLINE_DP)
+        clipToOutline=true; importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO
+    } else null
+    private var lastThumbUrl=""
+    private var lastChipsKey=""
     init {
         orientation=HORIZONTAL; gravity=Gravity.CENTER_VERTICAL
-        val dp=resources.displayMetrics.density
-        setPadding(0,((if(compact) 5 else 8)*dp).toInt(),0,(8*dp).toInt())
-        val details=LinearLayout(context).apply { orientation=VERTICAL; addView(title); addView(meta,LayoutParams(-1,-2).apply { topMargin=(4*dp).toInt() }) }
+        background=TvStyle.spotlightBackground(context)
+        if(compact) setPadding(d(12),d(6),d(12),d(6)) else setPadding(d(14),d(9),d(14),d(9))
+        thumb?.let { addView(it,LayoutParams(d(52),d(72)).apply { rightMargin=d(14) }) }
+        val details=LinearLayout(context).apply {
+            orientation=VERTICAL
+            addView(title)
+            addView(chips,LayoutParams(-1,-2).apply { topMargin=d(6) })
+        }
         addView(details,LayoutParams(0,-2,1f))
-        if(!compact && resources.displayMetrics.widthPixels/dp>=900 && resources.configuration.fontScale<=1.2f) addView(description,LayoutParams((260*dp).toInt(),-2).apply { leftMargin=(28*dp).toInt() })
+        if(!compact && resources.displayMetrics.widthPixels/dp>=900 && resources.configuration.fontScale<=1.2f) {
+            addView(description,LayoutParams(d(260),-2).apply { leftMargin=d(20) })
+        }
         show(null,"")
+    }
+    private fun addChip(text: String,highlighted: Boolean) {
+        val chip=label(TvStyle.TEXT_BADGE_SP,if(highlighted) TvStyle.accent else TvStyle.muted).apply {
+            this.text=text; maxLines=1; ellipsize=TextUtils.TruncateAt.END
+            if(highlighted) setTypeface(null,Typeface.BOLD)
+            setPadding(d(8),d(3),d(8),d(3))
+            background=TvStyle.chipBackground(context,highlighted)
+        }
+        chips.addView(chip,LayoutParams(-2,-2).apply { rightMargin=d(6) })
     }
     fun show(series: Series?,status: String) {
         val nextTitle=series?.title ?: "选一部，开始看"
-        val nextMeta=if(series==null) "确认查看剧集 · 长按管理片单" else listOf(status,series.badge,series.tags).flatMap { it.split('·') }.map(String::trim).filter { it.isNotBlank() && !it.all(Char::isDigit) }.distinct().joinToString("  /  ")
         if(title.text.toString()!=nextTitle) title.text=nextTitle
-        if(meta.text.toString()!=nextMeta) meta.text=nextMeta
+        val statusParts=status.split('·').map(String::trim).filter { it.isNotBlank() && !it.all(Char::isDigit) }.distinct()
+        val tagParts=if(series==null) emptyList() else listOf(series.badge,series.tags).flatMap { it.split('·') }.map(String::trim).filter { it.isNotBlank() && !it.all(Char::isDigit) && it !in statusParts }.distinct()
+        val rendered=if(series==null) listOf("确认查看剧集 · 长按管理片单" to false)
+        else (statusParts.take(2).map { it to true }+tagParts.take(3).map { it to false }).take(4)
+        val chipsKey=rendered.joinToString("|") { "${it.first}:${it.second}" }
+        if(chipsKey!=lastChipsKey) {
+            lastChipsKey=chipsKey; chips.removeAllViews()
+            rendered.forEach { (text,hi) -> addChip(text,hi) }
+        }
         description.text=series?.description.orEmpty().replace('\n',' ')
+        thumb?.let { iv ->
+            val url=series?.cover.orEmpty()
+            if(url!=lastThumbUrl) {
+                lastThumbUrl=url
+                if(url.isNotBlank()) onLoadCover?.invoke(iv,url) else iv.setImageDrawable(null)
+            }
+        }
     }
 }
 
@@ -52,14 +96,14 @@ class HomeScreen(
     data class Position(val focus: String,val shelf: String?,val column: Int,val row: Int,val vertical: Int,val channels: Map<String,ChannelPosition>)
     private data class Card(val key: String,val view: LinearLayout,val image: ImageView?,val entry: Entry?)
     private val large=resources.configuration.fontScale>1.2f
-    private var columns=if(large || resources.displayMetrics.widthPixels/resources.displayMetrics.density<900) 5 else 7
-    private val railWidth=if(large) 174 else 146
+    private var columns=if(large || resources.displayMetrics.widthPixels/resources.displayMetrics.density<900) 4 else 5
+    private val railWidth=if(large) 182 else 160
     private fun dp(n: Int)=(n*resources.displayMetrics.density).toInt()
     private fun label(value: String,size: Float,color: Int=TvStyle.text)=TextView(context).apply { text=value; textSize=size; setTextColor(color); includeFontPadding=false }
     private val railScroll=ScrollView(context).apply { isVerticalScrollBarEnabled=false }
     private val rail=LinearLayout(context).apply { orientation=VERTICAL }
-    private val channelHeading=label("题材频道",TvStyle.TEXT_META_SP,TvStyle.muted).apply { setPadding(dp(10),dp(4),0,dp(10)) }
-    private val side=LinearLayout(context).apply { orientation=VERTICAL }
+    private val channelHeading=label("题材频道",TvStyle.TEXT_META_SP,TvStyle.muted).apply { setPadding(dp(8),dp(2),0,dp(8)); setTypeface(null,Typeface.BOLD) }
+    private val side=LinearLayout(context).apply { orientation=VERTICAL; setPadding(dp(8),dp(8),dp(8),dp(8)); background=TvStyle.panelBackground(context) }
     private val pane=LinearLayout(context).apply { orientation=VERTICAL }
     private val heading=label("热门发现",20f).apply { typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL); maxLines=1; ellipsize=TextUtils.TruncateAt.END }
     private val count=label("",TvStyle.TEXT_META_SP,TvStyle.muted)
@@ -99,9 +143,10 @@ class HomeScreen(
         addView(pane,LayoutParams(0,-1,1f))
         val titleRow=LinearLayout(context).apply { orientation=HORIZONTAL; gravity=Gravity.CENTER_VERTICAL }
         titleRow.addView(heading,LayoutParams(0,-2,1f)); titleRow.addView(count)
-        pane.addView(titleRow); pane.addView(preview)
+        pane.addView(titleRow)
+        pane.addView(preview,LayoutParams(-1,-2).apply { topMargin=dp(6); bottomMargin=dp(10) })
         scroll.addView(contents); pane.addView(scroll,LayoutParams(-1,0,1f))
-        footer.addView(refresh,LayoutParams(-1,-2)); footer.addView(moreButton,LayoutParams(-1,-2))
+        footer.addView(refresh,LayoutParams(-1,-2).apply { bottomMargin=dp(4) }); footer.addView(moreButton,LayoutParams(-1,-2))
     }
     private fun saveChannel() {
         val index=cards.indexOfFirst { it.key==lastFocus }.coerceAtLeast(0)
@@ -128,8 +173,8 @@ class HomeScreen(
         this.shelves.forEach { shelf ->
             val button=label(shelf.title,TvStyle.TEXT_META_SP).apply {
                 id=View.generateViewId(); tag="channel:${shelf.key}"; isFocusable=true; isFocusableInTouchMode=true
-                minHeight=dp(42); maxLines=2; gravity=Gravity.CENTER_VERTICAL; setPadding(dp(10),dp(8),dp(8),dp(8))
-                background=TvStyle.interactiveBackground(context,normalFill=TvStyle.background,selectedFill=TvStyle.selected,focusedFill=TvStyle.raised,radiusDp=8)
+                minHeight=dp(42); maxLines=2; gravity=Gravity.CENTER_VERTICAL; setPadding(dp(12),dp(8),dp(8),dp(8))
+                background=TvStyle.channelItemBackground(context)
                 setTextColor(TvStyle.surfaceFocusTextColor())
                 contentDescription="${shelf.title}，${shelf.entries.size} 部，确认切换频道"
                 setOnFocusChangeListener { _,f -> TvStyle.applyFocusElevation(this,f); paintChannels() }
@@ -169,17 +214,18 @@ class HomeScreen(
         heading.text=shelf?.title ?: "热门发现"; count.text="${shelf?.entries?.size ?: 0} 部"
         val saved=positions[active]
         val entries=shelf?.entries.orEmpty()
-        columns=if(large || resources.displayMetrics.widthPixels/resources.displayMetrics.density<900 || entries.size<=7) 5 else 7
-        val width=((resources.displayMetrics.widthPixels*.9f-dp(railWidth+16+4)-dp(8)*(columns-1))/columns).toInt().coerceAtLeast(dp(64))
+        columns=if(large || resources.displayMetrics.widthPixels/resources.displayMetrics.density<900) 4 else 5
+        val gap=dp(12)
+        val width=((resources.displayMetrics.widthPixels*.9f-dp(railWidth+16+4)-gap*(columns-1))/columns).toInt().coerceAtLeast(dp(80))
         val groups: List<Entry?> = entries+(if(shelf?.more!=null) listOf(null) else emptyList())
         groups.chunked(columns).forEach { items ->
             val line=LinearLayout(context).apply { orientation=HORIZONTAL; gravity=Gravity.TOP }
             items.forEachIndexed { column,entry ->
                 val key=if(entry!=null) "$active:${entry.series.id}" else "$active:more"
-                val view=LinearLayout(context).apply { orientation=VERTICAL; id=View.generateViewId(); tag=key; isFocusable=true; isFocusableInTouchMode=true; setPadding(dp(3),dp(3),dp(3),dp(6)); background=TvStyle.cardBackground(context) }
-                val image=entry?.let { ImageView(context).apply { scaleType=ImageView.ScaleType.FIT_CENTER; background=TvStyle.shape(context,TvStyle.surface,radius=TvStyle.RADIUS_SM,borderDp=0); clipToOutline=true; importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO } }
-                view.addView(image ?: label("›",36f).apply { gravity=Gravity.CENTER },LayoutParams(-1,((width-dp(6))/TvStyle.POSTER_ASPECT).toInt()))
-                view.addView(label(entry?.series?.title ?: "查看全部",14f).apply { minLines=2; maxLines=2; ellipsize=TextUtils.TruncateAt.END; setPadding(dp(2),dp(5),dp(2),0); typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL) })
+                val view=LinearLayout(context).apply { orientation=VERTICAL; id=View.generateViewId(); tag=key; isFocusable=true; isFocusableInTouchMode=true; setPadding(dp(6),dp(6),dp(6),dp(8)); background=TvStyle.cardBackground(context) }
+                val image=entry?.let { ImageView(context).apply { scaleType=ImageView.ScaleType.FIT_CENTER; background=TvStyle.shape(context,TvStyle.background,radius=TvStyle.RADIUS_SM,borderDp=0); clipToOutline=true; importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO } }
+                view.addView(image ?: label("›",36f).apply { gravity=Gravity.CENTER },LayoutParams(-1,((width-dp(12))/TvStyle.POSTER_ASPECT).toInt()))
+                view.addView(label(entry?.series?.title ?: "查看全部",14f).apply { minLines=2; maxLines=2; ellipsize=TextUtils.TruncateAt.END; setPadding(dp(2),dp(6),dp(2),0); typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL) })
                 view.addView(label(entry?.label ?: shelf?.title.orEmpty(),TvStyle.TEXT_BADGE_SP,TvStyle.muted).apply { minLines=1; maxLines=1; ellipsize=TextUtils.TruncateAt.END; setPadding(dp(2),dp(2),0,0) })
                 if(entry?.progress!=null) view.addView(ProgressBar(context,null,android.R.attr.progressBarStyleHorizontal).apply { max=100; progress=entry.progress; progressTintList=android.content.res.ColorStateList.valueOf(TvStyle.accent) },LayoutParams(-1,dp(3)).apply { topMargin=dp(3) })
                 val card=Card(key,view,image,entry); cards+=card
@@ -203,9 +249,9 @@ class HomeScreen(
                         if(!restoring) { reveal(view,true); loadNearbySelection() }
                     }
                 }
-                line.addView(view,LayoutParams(width,-2).apply { if(column<columns-1) rightMargin=dp(8) })
+                line.addView(view,LayoutParams(width,-2).apply { if(column<columns-1) rightMargin=gap })
             }
-            contents.addView(line,LayoutParams(-1,-2).apply { bottomMargin=dp(8) })
+            contents.addView(line,LayoutParams(-1,-2).apply { bottomMargin=dp(12) })
         }
         if(cards.isEmpty()) {
             contents.addView(label("还没有可显示的剧集。可刷新片库，或在设置中恢复隐藏推荐。",16f,TvStyle.muted).apply { setPadding(dp(8),dp(28),dp(8),dp(16)) })
@@ -254,7 +300,7 @@ class HomeScreen(
     }
     /** Keep the fixed footer from cutting the final visible channel in half. */
     private fun fitChannels() {
-        val available=side.height-channelHeading.height-footer.height
+        val available=side.height-side.paddingTop-side.paddingBottom-channelHeading.height-footer.height
         if(available<=0 || rail.childCount==0) return
         val complete=(0 until rail.childCount).map { index ->
             val child=rail.getChildAt(index)
@@ -265,9 +311,9 @@ class HomeScreen(
     private fun fitArtwork() {
         if(scroll.height<=0 || cards.isEmpty()) return
         val caption=cards.maxOf { TvStyle.captionHeight(it.view) }
-        val desired=((cards.first().view.width-dp(6))/TvStyle.POSTER_ASPECT).toInt()
-        val budget=if(large || cards.size<=columns) scroll.height else (scroll.height-dp(16))/2
-        val imageHeight=minOf(desired,(budget-caption).coerceAtLeast(dp(64)))
+        val desired=((cards.first().view.width-dp(12))/TvStyle.POSTER_ASPECT).toInt()
+        val budget=scroll.height-dp(8)
+        val imageHeight=minOf(desired,(budget-caption).coerceAtLeast(dp(80)))
         cards.forEach { card -> card.view.getChildAt(0).let { image -> if(image.layoutParams.height!=imageHeight) image.layoutParams=image.layoutParams.apply { height=imageHeight } } }
     }
     override fun onAttachedToWindow() { super.onAttachedToWindow(); post { reloadArtwork() } }
