@@ -118,12 +118,19 @@ class HomeScreen(
     private var restoring=false
     private var revision=0
     private var footerMore: (() -> Unit)?=null
+    private var footerOpenCategories: (() -> Unit)?=null
     private val footer=LinearLayout(context).apply { orientation=VERTICAL; setPadding(0,dp(6),0,0) }
     val refresh=label("正在更新热门…",TvStyle.TEXT_META_SP,TvStyle.muted).apply {
         id=View.generateViewId(); tag="home:refresh"; isFocusable=true; isFocusableInTouchMode=true
         maxLines=3; ellipsize=TextUtils.TruncateAt.END; minHeight=dp(TvStyle.MIN_TARGET_DP); gravity=Gravity.CENTER_VERTICAL
         setPadding(dp(10),dp(6),dp(10),dp(6)); background=TvStyle.cardBackground(context)
         setOnFocusChangeListener { _,f -> TvStyle.applyFocusElevation(this,f) }
+    }
+    private val categoriesButton=label("全部分类 ›",TvStyle.TEXT_META_SP).apply {
+        id=View.generateViewId(); tag="home:categories"; isFocusable=true; isFocusableInTouchMode=true
+        minHeight=dp(TvStyle.MIN_TARGET_DP); gravity=Gravity.CENTER_VERTICAL
+        setPadding(dp(10),dp(8),dp(10),dp(8)); background=TvStyle.cardBackground(context)
+        setOnFocusChangeListener { _,f -> TvStyle.applyFocusElevation(this,f) }; setOnClickListener { footerOpenCategories?.invoke() }
     }
     private val moreButton=label("更多热门 ›",TvStyle.TEXT_META_SP).apply {
         id=View.generateViewId(); tag="home:more"; isFocusable=true; isFocusableInTouchMode=true
@@ -146,7 +153,9 @@ class HomeScreen(
         pane.addView(titleRow)
         pane.addView(preview,LayoutParams(-1,-2).apply { topMargin=dp(6); bottomMargin=dp(10) })
         scroll.addView(contents); pane.addView(scroll,LayoutParams(-1,0,1f))
-        footer.addView(refresh,LayoutParams(-1,-2).apply { bottomMargin=dp(4) }); footer.addView(moreButton,LayoutParams(-1,-2))
+        footer.addView(refresh,LayoutParams(-1,-2).apply { bottomMargin=dp(4) })
+        footer.addView(categoriesButton,LayoutParams(-1,-2).apply { bottomMargin=dp(4) })
+        footer.addView(moreButton,LayoutParams(-1,-2))
     }
     private fun saveChannel() {
         val index=cards.indexOfFirst { it.key==lastFocus }.coerceAtLeast(0)
@@ -158,13 +167,13 @@ class HomeScreen(
         return Position(findFocus()?.tag?.toString() ?: lastFocus,active,index%columns,index/columns,scroll.scrollY,positions.toMap())
     }
     fun updateShelves(next: List<Shelf>,requestFocus: Boolean=hasFocus()) {
-        val position=capturePosition(); render(next,position.focus,requestFocus,footerMore,position)
+        val position=capturePosition(); render(next,position.focus,requestFocus,footerMore,position,footerOpenCategories)
     }
     fun refreshSelection() { cards.firstOrNull { it.key==lastFocus }?.entry?.let { selected(it.series,it.label) } }
     fun reloadArtwork()=loadNearbySelection()
 
-    fun render(shelves: List<Shelf>,focus: String,requestFocus: Boolean,more: (() -> Unit)?,position: Position?=null) {
-        this.shelves=shelves.filter { it.entries.isNotEmpty() || it.key=="hot" }; footerMore=more
+    fun render(shelves: List<Shelf>,focus: String,requestFocus: Boolean,more: (() -> Unit)?,position: Position?=null,openCategories: (() -> Unit)?=null) {
+        this.shelves=shelves.filter { it.entries.isNotEmpty() || it.key=="hot" }; footerMore=more; footerOpenCategories=openCategories
         position?.let { positions.clear(); positions.putAll(it.channels) }
         active=position?.shelf?.takeIf { key -> this.shelves.any { it.key==key } }
             ?: focus.substringBefore(':').takeIf { key -> this.shelves.any { it.key==key } } ?: "hot"
@@ -190,12 +199,14 @@ class HomeScreen(
             v.nextFocusDownId=channels.values.toList().getOrNull(i+1)?.id ?: refresh.id
             v.nextFocusLeftId=v.id
         }
+        categoriesButton.visibility=if(openCategories==null) GONE else VISIBLE
         moreButton.visibility=if(more==null) GONE else VISIBLE
         showChannel(false)
         val preferred=position?.focus ?: focus
         if(requestFocus) when {
             preferred.startsWith("channel:") -> (channels[preferred.removePrefix("channel:")] ?: channels[active])?.requestFocus()
             preferred=="home:refresh" -> refresh.requestFocus()
+            preferred=="home:categories" && openCategories!=null -> categoriesButton.requestFocus()
             preferred=="home:more" && more!=null -> moreButton.requestFocus()
             else -> { cards.firstOrNull { it.key==preferred }?.let { lastFocus=it.key }; enterContent() }
         }
@@ -245,7 +256,7 @@ class HomeScreen(
                     if(f) {
                         lastFocus=key; remember(key); entry?.let { selected(it.series,it.label) }
                         top.nextFocusDownId=view.id; connectTop(view.id)
-                        refresh.nextFocusRightId=view.id; moreButton.nextFocusRightId=view.id
+                        refresh.nextFocusRightId=view.id; categoriesButton.nextFocusRightId=view.id; moreButton.nextFocusRightId=view.id
                         if(!restoring) { reveal(view,true); loadNearbySelection() }
                     }
                 }
@@ -265,8 +276,17 @@ class HomeScreen(
             card.view.nextFocusDownId=cards.getOrNull(i+columns)?.view?.id ?: if(i/columns<cards.lastIndex/columns) cards.last().view.id else refresh.id
         }
         refresh.nextFocusUpId=cards.lastOrNull()?.view?.id ?: channels[active]?.id ?: top.id
-        refresh.nextFocusDownId=if(footerMore!=null) moreButton.id else refresh.id; refresh.nextFocusLeftId=refresh.id; refresh.nextFocusRightId=firstId()
-        moreButton.nextFocusUpId=refresh.id; moreButton.nextFocusDownId=moreButton.id; moreButton.nextFocusLeftId=moreButton.id; moreButton.nextFocusRightId=firstId()
+        refresh.nextFocusDownId=when {
+            categoriesButton.visibility==VISIBLE -> categoriesButton.id
+            moreButton.visibility==VISIBLE -> moreButton.id
+            else -> refresh.id
+        }
+        refresh.nextFocusLeftId=refresh.id; refresh.nextFocusRightId=firstId()
+        categoriesButton.nextFocusUpId=refresh.id
+        categoriesButton.nextFocusDownId=if(moreButton.visibility==VISIBLE) moreButton.id else categoriesButton.id
+        categoriesButton.nextFocusLeftId=categoriesButton.id; categoriesButton.nextFocusRightId=firstId()
+        moreButton.nextFocusUpId=if(categoriesButton.visibility==VISIBLE) categoriesButton.id else refresh.id
+        moreButton.nextFocusDownId=moreButton.id; moreButton.nextFocusLeftId=moreButton.id; moreButton.nextFocusRightId=firstId()
         paintChannels(); refreshSelection(); connectTop(firstId())
         scroll.animate().cancel(); scroll.alpha=.92f; scroll.animate().alpha(1f).setDuration(140).start()
         post layout@{

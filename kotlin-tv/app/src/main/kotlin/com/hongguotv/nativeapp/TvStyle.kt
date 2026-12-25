@@ -98,6 +98,17 @@ object TvStyle {
         addState(intArrayOf(), shape(context, normalFill, Color.TRANSPARENT, radiusDp, 0))
     }
 
+    fun dialogActionBackground(
+        context: Context,
+        normalFill: Int = surface,
+        selectedFill: Int = selected,
+        radiusDp: Int = RADIUS_MD,
+    ): StateListDrawable = StateListDrawable().apply {
+        addState(intArrayOf(android.R.attr.state_focused), shape(context, accent, Color.TRANSPARENT, radiusDp, 0))
+        addState(intArrayOf(android.R.attr.state_selected), shape(context, selectedFill, accent, radiusDp, HAIRLINE_DP))
+        addState(intArrayOf(), shape(context, normalFill, outline, radiusDp, HAIRLINE_DP))
+    }
+
     /** Framed cinema card container: crisp dark-slate tile at rest, elevated accent ring on focus. */
     fun cardBackground(context: Context) = StateListDrawable().apply {
         addState(intArrayOf(android.R.attr.state_focused), shape(context, raised, accent, radius = RADIUS_MD, borderDp = FOCUS_BORDER_DP))

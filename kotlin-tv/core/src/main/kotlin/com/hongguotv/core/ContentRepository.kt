@@ -75,6 +75,7 @@ class ContentRepository(
     }
     private val titleCatalogs=mutableMapOf<ContentType,TitleCatalog>()
     private val categorySlugs=java.util.concurrent.ConcurrentHashMap<ContentType,List<String>>()
+    private val categoryCatalog=java.util.concurrent.ConcurrentHashMap<CategoryLibrary,List<CatalogCategory>>()
     private val relatedCache=linkedMapOf<String,Pair<Long,List<RelatedWork>>>()
     private val seriesSeasonsCache=linkedMapOf<String,Pair<Long,List<RelatedWork>>>()
     private val supplementHttp by lazy { http.newBuilder().connectTimeout(3,TimeUnit.SECONDS).readTimeout(3,TimeUnit.SECONDS).callTimeout(4,TimeUnit.SECONDS).build() }
@@ -120,34 +121,73 @@ class ContentRepository(
         return Series(o.str("series_id"),o.str("series_name").ifEmpty { o.str("series_title").ifEmpty { item.str("name") } },cleanUrl(o.str("series_cover")),o.str("series_intro"),o.str("episode_right_text").ifEmpty { if(count>0) "全 ${count} 集" else "" },(0 until minOf(tags.length(),5)).joinToString(" · ") { tags.optJSONObject(it)?.str("name") ?: tags.optString(it) })
     }
     private fun valid(rows: List<Series>) = rows.filter { isNumericId(it.id) && it.title.isNotBlank() }.distinctBy { it.id }
-    fun comicRanking(page: Int = 1): CatalogPage {
+    fun ranking(board: RankBoard, page: Int = 1): CatalogPage {
         require(page in 1..MAX_CATALOG_PAGES)
-        return ComicRank.parse(text("$site/rank/hot-comic-drama?page=$page"),page)
+        return ComicRank.parse(text("$site${board.path}?page=$page"), page, board)
+    }
+    fun comicRanking(page: Int = 1): CatalogPage = ranking(CatalogTaxonomy.DEFAULT_COMIC_RANK, page)
+    fun categories(library: CategoryLibrary): List<CatalogCategory> =
+        categoryCatalog[library]?.takeIf { it.isNotEmpty() } ?: CatalogTaxonomy.defaultCategories(library)
+    fun categoryPage(library: CategoryLibrary, slug: String? = null, page: Int = 1): CatalogPage {
+        require(page in 1..MAX_CATALOG_PAGES)
+        if (!slug.isNullOrBlank()) require(slug.matches(SLUG_PATTERN))
+        val path = if (slug.isNullOrBlank()) "/category/${library.slug}" else "/category/${library.slug}/$slug"
+        return fetchCategoryPath(path, page, library, null)
     }
     fun home(page: Int = 1, type: ContentType = ContentType.SHORT): CatalogPage {
         require(page in 1..MAX_CATALOG_PAGES)
         if(type==ContentType.COMIC) return comicRanking(page)
         return category(page,type)
     }
-    private fun category(page: Int,type: ContentType,slug: String? = null): CatalogPage {
-        val path=if(slug.isNullOrBlank()) {
-            if(type==ContentType.COMIC) "/category/comic-drama" else "/category?tab=1&sort_type=1"
+    private fun category(page: Int, type: ContentType, slug: String? = null): CatalogPage {
+        val library = CategoryLibrary.fromContentType(type)
+        val path = if (slug.isNullOrBlank()) {
+            if (type == ContentType.COMIC) "/category/${library.slug}" else "/category?tab=1&sort_type=1"
         } else {
-            "/category/${if(type==ContentType.COMIC) "comic-drama" else "real-drama"}/$slug"
+            "/category/${library.slug}/$slug"
         }
-        val data=router("$site$path"+if(page>1) (if('?' in path) "&" else "?")+"page=$page" else "")
-        val section=data.optJSONObject("category_page") ?: data.optJSONObject("category_$") ?: throw IOException("首页数据结构已变化")
-        val selectors=section.optJSONArray("selectorList")?.objects()?.flatMap { row ->
-            row.optJSONArray("items")?.objects().orEmpty().mapNotNull { item ->
-                item.str("selector_item_id").takeIf { it.isNotEmpty() && it.matches(SLUG_PATTERN) }
+        return fetchCategoryPath(path, page, library, type)
+    }
+    private fun fetchCategoryPath(
+        path: String,
+        page: Int,
+        library: CategoryLibrary,
+        contentType: ContentType?,
+    ): CatalogPage {
+        val data = router("$site$path" + if (page > 1) (if ('?' in path) "&" else "?") + "page=$page" else "")
+        val section = data.optJSONObject("category_page") ?: data.optJSONObject("category_$") ?: throw IOException("首页数据结构已变化")
+        val rawSelectors = section.optJSONArray("selectorList")
+        if (rawSelectors != null && rawSelectors.length() > 0) {
+            val parsedCategories = ArrayList<CatalogCategory>()
+            val seenCategorySlugs = HashSet<String>()
+            val rawSlugs = ArrayList<String>()
+            val seenRawSlugs = HashSet<String>()
+            for (r in 0 until rawSelectors.length()) {
+                val itemsArr = rawSelectors.optJSONObject(r)?.optJSONArray("items") ?: continue
+                for (j in 0 until itemsArr.length()) {
+                    val item = itemsArr.optJSONObject(j) ?: continue
+                    val itemSlug = item.str("selector_item_id")
+                    if (itemSlug.isEmpty() || !itemSlug.matches(SLUG_PATTERN)) continue
+                    if (seenRawSlugs.add(itemSlug)) rawSlugs += itemSlug
+                    val showName = item.str("show_name")
+                    if (showName.isNotEmpty() && seenCategorySlugs.add(itemSlug)) {
+                        parsedCategories += CatalogCategory(itemSlug, showName)
+                    }
+                }
             }
-        }?.distinct().orEmpty()
-        if(selectors.isNotEmpty()) categorySlugs[type]=selectors
-        val rows=section.optJSONArray("recommendList") ?: section.optJSONObject("categoryData")?.optJSONArray("recommendList") ?: throw IOException("首页数据暂不可用")
-        val items=valid(rows.objects().map(::card))
-        val lastPage=minOf(section.optJSONObject("pagination")?.optInt("totalPages",MAX_CATALOG_PAGES) ?: MAX_CATALOG_PAGES,MAX_CATALOG_PAGES)
-        if(section.optJSONObject("pagination")?.optInt("pageNum",page)!=page) throw IOException("片库分页信息异常")
-        return CatalogPage(items,items.isNotEmpty() && page<lastPage,totalPages=lastPage)
+            if (parsedCategories.isNotEmpty()) categoryCatalog[library] = parsedCategories
+            val targetType = contentType ?: when (library) {
+                CategoryLibrary.REAL -> ContentType.SHORT
+                CategoryLibrary.COMIC -> ContentType.COMIC
+                CategoryLibrary.AI -> null
+            }
+            if (rawSlugs.isNotEmpty() && targetType != null) categorySlugs[targetType] = rawSlugs
+        }
+        val rows = section.optJSONArray("recommendList") ?: section.optJSONObject("categoryData")?.optJSONArray("recommendList") ?: throw IOException("首页数据暂不可用")
+        val items = valid(rows.objects().map(::card))
+        val lastPage = minOf(section.optJSONObject("pagination")?.optInt("totalPages", MAX_CATALOG_PAGES) ?: MAX_CATALOG_PAGES, MAX_CATALOG_PAGES)
+        if (section.optJSONObject("pagination")?.optInt("pageNum", page) != page) throw IOException("片库分页信息异常")
+        return CatalogPage(items, items.isNotEmpty() && page < lastPage, totalPages = lastPage)
     }
     fun discover(type: ContentType): CatalogPage {
         val first=home(1,type)
