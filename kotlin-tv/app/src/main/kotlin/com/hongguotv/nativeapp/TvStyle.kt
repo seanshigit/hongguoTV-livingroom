@@ -195,11 +195,20 @@ object TvStyle {
     fun progressDrawable(context: Context): LayerDrawable {
         val radius = 4f * context.resources.displayMetrics.density
         val track = GradientDrawable().apply { setColor(surface); cornerRadius = radius }
-        val fill = GradientDrawable().apply { setColor(accent); cornerRadius = radius }
-        val clip = ClipDrawable(fill, Gravity.START, ClipDrawable.HORIZONTAL)
-        return LayerDrawable(arrayOf(track, clip)).apply {
+        val buffered = ClipDrawable(
+            GradientDrawable().apply { setColor(outline); cornerRadius = radius },
+            Gravity.START,
+            ClipDrawable.HORIZONTAL,
+        )
+        val fill = ClipDrawable(
+            GradientDrawable().apply { setColor(accent); cornerRadius = radius },
+            Gravity.START,
+            ClipDrawable.HORIZONTAL,
+        )
+        return LayerDrawable(arrayOf(track, buffered, fill)).apply {
             setId(0, android.R.id.background)
-            setId(1, android.R.id.progress)
+            setId(1, android.R.id.secondaryProgress)
+            setId(2, android.R.id.progress)
         }
     }
 

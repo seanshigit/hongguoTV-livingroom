@@ -263,6 +263,8 @@ class MainActivity: Activity() {
     private var activeModal: AlertDialog?=null
     private var switchingSeason=false
     private var pendingSeek: Long?=null
+    private var pendingSeekDirection=0
+    private var decoderFallbackQuality: Int?=null
     private var playError=false
     private var lastSaved=0L
     private var quality=""
@@ -280,8 +282,19 @@ class MainActivity: Activity() {
         }
     }
     private val hideHud=Runnable { if(screen=="player" && !panel && !switchingSeason && player?.isPlaying==true && !playError) hidePlaybackOverlay() }
-    private val seekRunnable=Runnable { pendingSeek?.let { player?.seekTo(it) }; pendingSeek=null }
-    private fun cancelPendingSeek() { main.removeCallbacks(seekRunnable); pendingSeek=null }
+    private val seekRunnable=Runnable {
+        val target=pendingSeek
+        pendingSeek=null; pendingSeekDirection=0
+        player?.let { p ->
+            if(target!=null) p.seekTo(target)
+            if(p.isScrubbingModeEnabled) p.isScrubbingModeEnabled=false
+        }
+    }
+    private fun cancelPendingSeek() {
+        main.removeCallbacks(seekRunnable)
+        pendingSeek=null; pendingSeekDirection=0
+        player?.let { if(it.isScrubbingModeEnabled) it.isScrubbingModeEnabled=false }
+    }
     private fun dismissModals() {
         val modal=activeModal; activeModal=null; modal?.dismiss()
         val speed=speedDialog; speedDialog=null; speed?.dismiss()
@@ -296,6 +309,7 @@ class MainActivity: Activity() {
             if(foreground && anchor?.isAttachedToWindow==true) anchor.requestFocus()
         }
         dialog.show()
+        tvTools.styleDialog(dialog)
     }
     private fun dp(value: Number)=(value.toFloat()*resources.displayMetrics.density).toInt()
     private fun widthDp()=resources.displayMetrics.widthPixels/resources.displayMetrics.density
@@ -1696,7 +1710,7 @@ class MainActivity: Activity() {
         panel=false; controls.removeAllViews(); controls.visibility=View.GONE
         playbackTitle.text=nextSeries.title
         playbackText.text="正在切换至 ${nextSeries.title}…"
-        progressBar.progress=0; progressBar.visibility=View.VISIBLE; hud.visibility=View.VISIBLE
+        progressBar.progress=0; progressBar.secondaryProgress=0; progressBar.visibility=View.VISIBLE; hud.visibility=View.VISIBLE
         work({ repository.detail(nextSeries) }, { result -> applyAndPlay(result) }, { _ -> switchingSeason=false; openDetail(nextSeries,resume=true,autoplay=true) })
     }
     private fun loadSeasonCollection(series: Series, episodeCount: Int) {
@@ -1966,7 +1980,9 @@ class MainActivity: Activity() {
         val reuse=screen=="player" && player!=null && playerView!=null && !recovering && !playError
         library.setWatched(data.series.id,false)
         val selectedIndex=index.coerceIn(0,data.episodes.lastIndex)
-        val prefetched=if(!recovering) preparedNext.take("${data.episodes[selectedIndex]}:${library.maxQuality}") else null
+        if(!recovering) decoderFallbackQuality=null
+        val maxQuality=decoderFallbackQuality ?: library.maxQuality
+        val prefetched=if(!recovering) preparedNext.take("${data.episodes[selectedIndex]}:$maxQuality") else null
         val prefetchedSource=if(reuse && position==0L && prefetched!=null && prefetchMediaItem?.mediaId==data.episodes[selectedIndex]) prefetchMediaItem?.let { preloadManager?.getMediaSource(it) } else null
         saveProgress(); library.flush(); invalidatePage(); favoriteMonitor.stop(); releaseCatalogViews()
         val outgoingVideo: RemoteVideo?
@@ -1978,7 +1994,7 @@ class MainActivity: Activity() {
             main.removeCallbacks(hideHud); cancelPendingSeek()
         } else {
             outgoingVideo=null
-            releasePlayer()
+            releasePlayer(preserveDecoderFallback=recovering)
         }
         switchingSeason=false
         prewarmedProfileKey=""
@@ -2011,11 +2027,11 @@ class MainActivity: Activity() {
         }
         playbackTitle.text="${data.series.title}  ·  第 ${episodeIndex+1} 集"
         danmaku.foreground(true)
-        playbackText.text=if(prefetched!=null) "正在缓冲…" else "正在获取播放地址…"; progressBar.progress=0; progressBar.visibility=View.VISIBLE
+        playbackText.text=if(prefetched!=null) "正在缓冲…" else "正在获取播放地址…"; progressBar.progress=0; progressBar.secondaryProgress=0; progressBar.visibility=View.VISIBLE
         if(autoplay) hidePlaybackOverlay() else showHud()
         controls.removeAllViews(); controls.visibility=View.GONE; transportPlay=null; sleepButton=null
         syncMediaSession()
-        val requestedId=data.episodes[episodeIndex]; val maxQuality=library.maxQuality; val ticket=generation
+        val requestedId=data.episodes[episodeIndex]; val ticket=generation
         val cacheKey=playbackCacheKey(requestedId,maxQuality)
         if(prefetched!=null) {
             attachPreparedVideo(
@@ -2102,6 +2118,9 @@ class MainActivity: Activity() {
                     it.setSeekParameters(androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC)
                     it.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),true)
                     it.setHandleAudioBecomingNoisy(true)
+                    it.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
+                    it.setSeekBackIncrementMs(10_000L)
+                    it.setSeekForwardIncrementMs(10_000L)
                 }
             }
             p.setPlaybackSpeed(library.playbackSpeed)
@@ -2180,7 +2199,7 @@ class MainActivity: Activity() {
         if(playbackCache.maxBytes()<=0L || networkMetered() || !networkAvailable()) return
         if(cachePrefetchJob?.isDone==false) return
         val data=detail ?: return; if(episodeIndex !in data.episodes.indices || remote.total<=0L) return
-        val key=playbackCacheKey(data.episodes[episodeIndex],library.maxQuality)
+        val key=playbackCacheKey(data.episodes[episodeIndex],decoderFallbackQuality ?: library.maxQuality)
         if(cacheCompleteKey==key) return
         // Wait until ExoPlayer's own 15-45s playback buffer is healthy so background warming never
         // races with active decoding/buffering or creates duplicate downloads of initial segments.
@@ -2294,16 +2313,28 @@ class MainActivity: Activity() {
     private fun playerFailure(problem: Throwable) {
         retryPosition=currentPosition().coerceAtLeast(0); retryAutoplay=requestedAutoplay && !sleepStopped
         saveProgress(); cancelPendingSeek(); cancelRecovery(); cancelPrefetch(); cancelCachePrefetch()
+        val decoding=problem is PlaybackException && problem.errorCode in 3000..4999
+        if(decoding && decoderFallbackQuality==null && foreground && !sleepStopped) {
+            val currentCap=library.maxQuality
+            val fallback=PlaybackQuality.options.filter { it<currentCap }.maxOrNull()
+            if(fallback!=null) {
+                decoderFallbackQuality=fallback
+                android.util.Log.w("HongguoTV","Decoder failure (${problem.errorCodeName}); stepping down once to ${fallback}P")
+                Toast.makeText(this,"当前清晰度硬解失败，已自动切换 ${fallback}P",Toast.LENGTH_LONG).show()
+                playEpisode(episodeIndex,retryPosition,retryAutoplay,recovering=true)
+                return
+            }
+        }
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         playError=true; player?.pause(); progressBar.visibility=View.GONE; hud.visibility=View.VISIBLE; controls.removeAllViews(); controls.visibility=View.VISIBLE; panel=true
-        val decoding=problem is PlaybackException && problem.errorCode in 3000..4999
         val retryable=if(problem is PlaybackException) problem.errorCode in 2000..2999 || problem.errorCode==PlaybackException.ERROR_CODE_TIMEOUT else problem is java.io.IOException && !(problem is ProviderPlaybackException && problem.sourceCode==110001)
         playbackText.text=if(problem is ProviderPlaybackException) "${problem.message} · 可返回选剧或稍后重试。" else if(decoding) "电视无法解码当前视频，可尝试更低清晰度。" else "播放失败，可重试或切换清晰度。"
         val actions=row(); controls.addView(actions)
         addButton(actions,"立即重试") { playEpisode(episodeIndex,retryPosition,retryAutoplay) }.requestFocus()
         if(problem is ProviderPlaybackException) addButton(actions,"返回详情") { returnToDetail() }
         else {
-            addButton(actions,"尝试 720P") { library.maxQuality=720; playEpisode(episodeIndex,retryPosition,retryAutoplay) }
+            val lower=PlaybackQuality.options.filter { it<(decoderFallbackQuality ?: library.maxQuality) }.maxOrNull() ?: 720
+            addButton(actions,"尝试 ${lower}P") { library.maxQuality=lower; decoderFallbackQuality=null; playEpisode(episodeIndex,retryPosition,retryAutoplay) }
             addButton(actions,"返回选集") { returnToDetail(true) }
         }
         if(retryable && !sleepStopped) {
@@ -2329,9 +2360,16 @@ class MainActivity: Activity() {
         if(!playbackReady) { playbackText.text=(if(!requestedAutoplay) "准备后保持暂停 · " else "")+if(video==null) "正在获取播放地址…" else "正在缓冲…"; return }
         val p=player ?: return
         val duration=p.duration.coerceAtLeast(0); val position=pendingSeek ?: p.currentPosition
-        val state=when { p.playbackState==Player.STATE_BUFFERING -> "缓冲中"; p.playbackState==Player.STATE_ENDED -> "本集已结束"; !p.playWhenReady -> "已暂停"; else -> "正在播放" }
+        val state=when {
+            pendingSeek!=null -> if(pendingSeekDirection<0) "快退至" else "快进至"
+            p.playbackState==Player.STATE_BUFFERING -> "缓冲中"
+            p.playbackState==Player.STATE_ENDED -> "本集已结束"
+            !p.playWhenReady -> "已暂停"
+            else -> "正在播放"
+        }
         playbackText.text="$state  ·  ${formatTime(position)} / ${formatTime(duration)}  ·  $quality  ·  ${PlaybackSpeed.label(p.playbackParameters.speed)}"+(if(sleepTimer.active) "  ·  定时 ${sleepTimer.label()}" else "")
         progressBar.progress=if(duration>0) (position*1000/duration).toInt().coerceIn(0,1000) else 0
+        progressBar.secondaryProgress=if(duration>0) (p.bufferedPosition.coerceAtLeast(0)*1000/duration).toInt().coerceIn(0,1000) else 0
     }
     private fun requestPlayback(play: Boolean) {
         if(switchingSeason) return
@@ -2401,6 +2439,8 @@ class MainActivity: Activity() {
         val p=player ?: return; if(!playbackReady) return
         val duration=p.duration; if(duration<=0) return
         val step=if(repeat>4) 30000 else 10000
+        if(!p.isScrubbingModeEnabled) p.isScrubbingModeEnabled=true
+        pendingSeekDirection=direction
         pendingSeek=((pendingSeek ?: p.currentPosition)+direction*step).coerceIn(0,(duration-500).coerceAtLeast(0))
         main.removeCallbacks(seekRunnable); main.postDelayed(seekRunnable,160); updatePlaybackText(); showHud()
     }
@@ -2458,7 +2498,9 @@ class MainActivity: Activity() {
             speedDialog=null
             if(anchor.isAttachedToWindow) { anchor.requestFocus(); if(inPlayer) showHud() }
         }
-        dialog.show(); dialog.listView.setSelection(selected); dialog.listView.requestFocus()
+        dialog.show()
+        tvTools.styleDialog(dialog)
+        dialog.listView.setSelection(selected); dialog.listView.requestFocus()
     }
     private fun showQualityPicker(anchor: TextView,inPlayer: Boolean) {
         val options=PlaybackQuality.options
@@ -2525,9 +2567,10 @@ class MainActivity: Activity() {
         val pos=(pendingSeek ?: p.currentPosition).coerceAtLeast(0)
         library.save(WatchProgress(data.series,data.episodes[episodeIndex],episodeIndex,pos,p.duration.coerceAtLeast(0),completed || p.playbackState==Player.STATE_ENDED,System.currentTimeMillis()))
     }
-    private fun releasePlayer() {
+    private fun releasePlayer(preserveDecoderFallback: Boolean=false) {
         switchingSeason=false
         prewarmedProfileKey=""
+        if(!preserveDecoderFallback) decoderFallbackQuality=null
         if(::danmaku.isInitialized) danmaku.foreground(false)
         cancelRecovery(); cancelPrefetch(); cancelCachePrefetch(); mediaSession.deactivate(); tvTools.close(); dismissModals()
         preloadManager?.release(); preloadManager=null

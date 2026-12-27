@@ -66,6 +66,7 @@ class TvTools(private val activity: Activity) {
             btn.setTypeface(null, if (btn.isFocused) Typeface.BOLD else Typeface.NORMAL)
         }
     }
+    internal fun styleDialog(next: AlertDialog) = styleDialogWindowAndButtons(next)
     private fun modalButton(
         title: String,
         primary: Boolean = false,
