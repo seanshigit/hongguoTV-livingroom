@@ -340,4 +340,33 @@ class PlaybackCacheTest {
             directory.deleteRecursively()
         }
     }
+
+    @Test fun readPrefixReturnsContiguousCachedHeadWithoutFailingOnTrailingGap() {
+        val directory = Files.createTempDirectory("hongguotv-playback-cache-prefix").toFile()
+        val cache = PlaybackCache(directory, 1024 * 1024)
+        try {
+            val part1 = ByteArray(16) { (it + 1).toByte() }
+            val part2 = ByteArray(16) { (it + 21).toByte() }
+            val isolated = ByteArray(16) { (it + 61).toByte() }
+
+            cache.write("ep:prefix", 100, part1)
+            cache.writeAsync("ep:prefix", 116, part2)
+            cache.write("ep:prefix", 200, isolated)
+
+            // Missing start byte returns null.
+            assertNull(cache.readPrefix("ep:prefix", 0, 64))
+            assertNull(cache.readPrefix("ep:prefix", 99, 64))
+
+            // Requesting 64 bytes at offset 100 returns the contiguous 32-byte prefix [100..132) despite gap at 132..200.
+            assertNull(cache.read("ep:prefix", 100, 64))
+            assertArrayEquals(part1 + part2, cache.readPrefix("ep:prefix", 100, 64))
+            // Mid-segment start clamps to contiguous head.
+            assertArrayEquals(part1.copyOfRange(4, 16) + part2, cache.readPrefix("ep:prefix", 104, 64))
+            // Full match within cached region returns exact maxLength.
+            assertArrayEquals(part1.copyOfRange(0, 10), cache.readPrefix("ep:prefix", 100, 10))
+        } finally {
+            cache.close()
+            directory.deleteRecursively()
+        }
+    }
 }

@@ -4,6 +4,7 @@ package com.hongguotv.core
 import okhttp3.Call
 import okhttp3.Response
 import java.io.IOException
+import java.util.concurrent.Executor
 
 /** Cancels only the work owned by one navigation/playback intent, including body reads. */
 class RequestScope {
@@ -16,6 +17,19 @@ class RequestScope {
             calls.toList().also { calls.clear() }
         }
         active.forEach { it.cancel() }
+    }
+
+    fun cancelAsync(executor: Executor) {
+        val active = synchronized(this) {
+            cancelled = true
+            calls.toList().also { calls.clear() }
+        }
+        if (active.isEmpty()) return
+        try {
+            executor.execute { active.forEach { runCatching { it.cancel() } } }
+        } catch (_: Exception) {
+            active.forEach { runCatching { it.cancel() } }
+        }
     }
 
     private fun attach(call: Call) {

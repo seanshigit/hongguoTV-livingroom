@@ -82,13 +82,15 @@ class FasterBrowsingTest {
         val cacheDirectory=Files.createTempDirectory("hongguotv-remote-video-cache").toFile()
         try {
             val cache=PlaybackCache(cacheDirectory,16*1024*1024)
-            val remote=RemoteVideo(client,StreamInfo("http://127.0.0.1:${server.address.port}/video",null,"720P"),cache,"episode:720").warm()
-            assertEquals(listOf("bytes=0-262143","bytes=262144-1310719"),ranges.toList())
-            assertArrayEquals(data.copyOfRange(11,700011),remote.read(11,700000)); assertEquals(2,ranges.size)
-            assertArrayEquals(data.copyOfRange(11,700011),remote.read(11,700000)); assertEquals(2,ranges.size)
-            assertArrayEquals(data.copyOfRange(1200000,1400000),remote.read(1200000,200000))
-            assertEquals("bytes=1310720-1399999",ranges.last())
-            remote.close(); assertThrows(java.io.IOException::class.java) { remote.read(0,1) }
+            try {
+                val remote=RemoteVideo(client,StreamInfo("http://127.0.0.1:${server.address.port}/video",null,"720P"),cache,"episode:720").warm()
+                assertEquals(listOf("bytes=0-1310719"),ranges.toList())
+                assertArrayEquals(data.copyOfRange(11,700011),remote.read(11,700000)); assertEquals(1,ranges.size)
+                assertArrayEquals(data.copyOfRange(11,700011),remote.read(11,700000)); assertEquals(1,ranges.size)
+                assertArrayEquals(data.copyOfRange(1200000,1400000),remote.read(1200000,200000))
+                assertEquals("bytes=1310720-1399999",ranges.last())
+                remote.close(); assertThrows(java.io.IOException::class.java) { remote.read(0,1) }
+            } finally { cache.close() }
         } finally { cacheDirectory.deleteRecursively(); server.stop(0); client.connectionPool.evictAll(); client.dispatcher.executorService.shutdownNow() }
     }
 }

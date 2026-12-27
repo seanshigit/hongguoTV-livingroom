@@ -75,9 +75,52 @@ class MainActivity: Activity() {
             .build()
     }
     private val prefetchRepository by lazy { ContentRepository(prefetchHttp,playbackSession=PlaybackDeviceSession.shared) }
-    private val preparedNext=PreparedSlot<RemoteVideo>({ android.os.SystemClock.elapsedRealtime() })
+    private val preparedNext=PreparedSlot<RemoteVideo>(
+        { android.os.SystemClock.elapsedRealtime() },
+        ttl=600_000L,
+        closer={ r ->
+            if(Looper.myLooper()==Looper.getMainLooper()) {
+                player?.let { retirePlaylistVideo(it,r) } ?: closeVideoAsync(r)
+            } else {
+                closeVideoAsync(r)
+            }
+        },
+    )
     private data class PreloadOwner(val key: String,val ticket: Long)
+    private data class QueuedEntry(
+        val seriesId: String,
+        val episodeId: String,
+        val episodeIndex: Int,
+        val quality: Int,
+        val remote: RemoteVideo,
+        val nextSeasonDetail: Detail?=null,
+        var preloadItem: MediaItem?=null,
+        val preloadKey: String="",
+        val preloadTicket: Long=-1L,
+    )
+    private data class NextTarget(
+        val seriesId: String,
+        val episodeId: String,
+        val episodeIndex: Int,
+        val quality: Int,
+        val nextSeasonDetail: Detail?=null,
+    )
+    private val videoCloseLock=Any()
+    private val ownedVideos=LinkedHashSet<RemoteVideo>()
+    private val pendingCloseVideos=LinkedHashSet<RemoteVideo>()
+    private var activeEntry: QueuedEntry?=null
+    private var activeDurationMs=0L
+    private var capturedOutgoingPosMs=0L
+    private var playerGeneration=0
     private var prefetchMediaItem: MediaItem?=null
+    private var preloadCompletedItem: MediaItem?=null
+    private var bufferingIndicator: LinearLayout?=null
+    private var currentLoadStartedAt=0L
+    private var currentLoadPrefetched=false
+    private var currentLoadMedia3Source=false
+    private var currentLoadReused=false
+    private var firstReadyLogged=false
+    private var firstFrameLogged=false
     private var prefetchJob: java.util.concurrent.Future<*>?=null
     private var profilePrewarmJob: java.util.concurrent.Future<*>?=null
     private var cachePrefetchJob: java.util.concurrent.Future<*>?=null
@@ -282,6 +325,31 @@ class MainActivity: Activity() {
         }
     }
     private val hideHud=Runnable { if(screen=="player" && !panel && !switchingSeason && player?.isPlaying==true && !playError) hidePlaybackOverlay() }
+    private val showBufferingRunnable=Runnable {
+        if(foreground && screen=="player" && !playError && player?.playbackState==Player.STATE_BUFFERING) {
+            bufferingIndicator?.visibility=View.VISIBLE
+        }
+    }
+    private fun scheduleDeferredBuffering() {
+        main.removeCallbacks(showBufferingRunnable)
+        main.postDelayed(showBufferingRunnable,250L)
+    }
+    private fun cancelDeferredBuffering() {
+        main.removeCallbacks(showBufferingRunnable)
+        bufferingIndicator?.visibility=View.GONE
+    }
+    private fun closeVideoAsync(remote: RemoteVideo) {
+        synchronized(videoCloseLock) { pendingCloseVideos.remove(remote) }
+        if(isDestroyed) remote.close() else remote.closeAsync(io)
+    }
+    private fun retirePlaylistVideo(p: ExoPlayer,remote: RemoteVideo) {
+        synchronized(videoCloseLock) { pendingCloseVideos.add(remote) }
+        try {
+            p.createMessage { _,_ -> closeVideoAsync(remote) }.setLooper(p.playbackLooper).send()
+        } catch(_: Exception) {
+            closeVideoAsync(remote)
+        }
+    }
     private val seekRunnable=Runnable {
         val target=pendingSeek
         pendingSeek=null; pendingSeekDirection=0
@@ -433,9 +501,10 @@ class MainActivity: Activity() {
         }
         artwork.load(view,url,if(focused) ArtworkLoader.PRIORITY_FOCUSED else ArtworkLoader.PRIORITY_VISIBLE)
     }
-    private fun cancelWork() {
+    private fun cancelWork(sync: Boolean=false) {
         deferredWork?.discard?.invoke(); deferredWork=null
-        workScope?.cancel(); workScope=null
+        if(sync) workScope?.cancel() else workScope?.cancelAsync(io)
+        workScope=null
         workJob?.cancel(true); workJob=null
         (io as? java.util.concurrent.ThreadPoolExecutor)?.purge()
     }
@@ -461,7 +530,7 @@ class MainActivity: Activity() {
             try {
                 val result=scope.run(action)
                 main.post {
-                    val discard={ if(result is RemoteVideo) result.close(); Unit }
+                    val discard={ if(result is RemoteVideo) closeVideoAsync(result); Unit }
                     if(isDestroyed || generation!=ticket) discard()
                     else if(foreground) done(result)
                     else { deferredWork?.discard?.invoke(); deferredWork=DeferredUi({ done(result) },discard) }
@@ -1555,6 +1624,7 @@ class MainActivity: Activity() {
         autoNextButton=setting(playback,"自动连播  ·  ${if(library.autoNext) "开启" else "关闭"}") {
             library.autoNext=!library.autoNext
             autoNextButton.text="自动连播  ·  ${if(library.autoNext) "开启" else "关闭"}"
+            syncQueuedNextWithPolicy()
         }
         lateinit var danmakuSetting: TextView
         danmakuSetting=setting(playback,"弹幕设置  ·  ${if(danmaku.enabled) "已开启" else "已关闭"}") {
@@ -1624,16 +1694,18 @@ class MainActivity: Activity() {
             }
         })
     }
-    private fun cancelRelatedLoad() {
-        relatedScope?.cancel(); relatedScope=null
+    private fun cancelRelatedLoad(sync: Boolean=false) {
+        if(sync) relatedScope?.cancel() else relatedScope?.cancelAsync(io)
+        relatedScope=null
         relatedTask?.cancel(true); relatedTask=null
-        nextSeasonWarmScope?.cancel(); nextSeasonWarmScope=null
+        if(sync) nextSeasonWarmScope?.cancel() else nextSeasonWarmScope?.cancelAsync(io)
+        nextSeasonWarmScope=null
         nextSeasonWarmTask?.cancel(true); nextSeasonWarmTask=null
         nextSeasonWarmId=""
     }
     private fun prewarmNextSeasonDetail(forSeriesId: String, nextSeries: Series) {
         if(nextSeasonDetail?.series?.id==nextSeries.id || nextSeasonWarmId==nextSeries.id) return
-        nextSeasonWarmScope?.cancel()
+        nextSeasonWarmScope?.cancelAsync(io)
         nextSeasonWarmTask?.cancel(true)
         val owned=RequestScope()
         nextSeasonWarmScope=owned
@@ -1960,18 +2032,30 @@ class MainActivity: Activity() {
             try {
                 val prepared=scope.run {
                     RemoteVideo(
-                        prefetchHttp,
+                        repository.http,
                         prefetchRepository.stream(id,maxQuality),
                         playbackCache,
                         cacheKey,
                         refreshStream={ repository.stream(id,maxQuality) },
-                    ).also { remote=it; it.prepare() }
+                    ).also { remote=it; it.warm(prefetchHttp) }
                 }
-                if(!preparedNext.complete(ticket,key,prepared)) prepared.close()
-            } catch(_: Exception) { remote?.close() }
+                if(!preparedNext.complete(ticket,key,prepared)) closeVideoAsync(prepared)
+            } catch(_: Exception) { remote?.let(::closeVideoAsync) }
         }
     }
-    private fun playEpisode(index: Int,position: Long=0,autoplay: Boolean=true,recovering: Boolean=false) {
+    private fun collectStalePreloadItems(p: ExoPlayer,keep: MediaItem?): List<MediaItem> {
+        val stale=mutableListOf<MediaItem>()
+        for(i in 0 until p.mediaItemCount) {
+            val entry=p.getMediaItemAt(i).localConfiguration?.tag as? QueuedEntry ?: continue
+            val item=entry.preloadItem
+            if(item!=null && item!=keep) {
+                stale+=item
+                entry.preloadItem=null
+            }
+        }
+        return stale
+    }
+    private fun playEpisode(index: Int,position: Long=0,autoplay: Boolean=true,recovering: Boolean=false,skipSave: Boolean=false) {
         updater.interrupt()
         cancelCachePrefetch()
         val data=detail ?: return
@@ -1983,22 +2067,35 @@ class MainActivity: Activity() {
         if(!recovering) decoderFallbackQuality=null
         val maxQuality=decoderFallbackQuality ?: library.maxQuality
         val prefetched=if(!recovering) preparedNext.take("${data.episodes[selectedIndex]}:$maxQuality") else null
-        val prefetchedSource=if(reuse && position==0L && prefetched!=null && prefetchMediaItem?.mediaId==data.episodes[selectedIndex]) prefetchMediaItem?.let { preloadManager?.getMediaSource(it) } else null
-        saveProgress(); library.flush(); invalidatePage(); favoriteMonitor.stop(); releaseCatalogViews()
-        val outgoingVideo: RemoteVideo?
+        val matchedPrefetchItem=if(reuse && position==0L && prefetched!=null && prefetchMediaItem?.mediaId==data.episodes[selectedIndex]) prefetchMediaItem else null
+        val prefetchedSource=matchedPrefetchItem?.let { preloadManager?.getMediaSource(it) }
+        if(!skipSave) saveProgress()
+        library.flush(); invalidatePage(); favoriteMonitor.stop(); releaseCatalogViews()
+        val outgoingVideos: List<RemoteVideo>
+        val stalePreloadItems: List<MediaItem>
         if(reuse) {
+            val existingPlayer=player
+            stalePreloadItems=if(existingPlayer!=null) collectStalePreloadItems(existingPlayer,if(prefetchedSource!=null) matchedPrefetchItem else null) else emptyList()
+            val captured=LinkedHashSet<RemoteVideo>()
+            synchronized(videoCloseLock) {
+                captured.addAll(ownedVideos)
+                ownedVideos.clear()
+            }
+            video?.let { captured.add(it) }
+            activeEntry?.remote?.let { captured.add(it) }
+            outgoingVideos=captured.toList()
+            video=null; activeEntry=null; activeDurationMs=0L; capturedOutgoingPosMs=0L
             cancelRecovery(); cancelPrefetch(keepMediaSource=prefetchedSource!=null); tvTools.close(); dismissModals()
             episodePanel?.dismiss(); episodePanel=null
-            playerListener?.let { player?.removeListener(it) }; playerListener=null
-            outgoingVideo=video; video=null
-            main.removeCallbacks(hideHud); cancelPendingSeek()
+            main.removeCallbacks(hideHud); cancelPendingSeek(); cancelDeferredBuffering()
         } else {
-            outgoingVideo=null
+            outgoingVideos=emptyList()
+            stalePreloadItems=emptyList()
             releasePlayer(preserveDecoderFallback=recovering)
         }
         switchingSeason=false
         prewarmedProfileKey=""
-        artwork.cancelPage(clearMemory=true)
+        if(!reuse) artwork.cancelPage(clearMemory=true)
         if(!recovering) recovery.reset()
         autoRecovery=false; readySince=0; startPosition=position.coerceAtLeast(0); requestedAutoplay=autoplay
         if(autoplay) sleepStopped=false
@@ -2011,10 +2108,19 @@ class MainActivity: Activity() {
             root.removeAllViews(); root.setBackgroundColor(Color.BLACK)
             val view=PlayerView(this).apply {
                 useController=false; resizeMode=frameResizeMode(); isFocusable=false
-                setKeepContentOnPlayerReset(true); setShutterBackgroundColor(Color.BLACK); setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
+                setKeepContentOnPlayerReset(true); setShutterBackgroundColor(Color.BLACK); setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
             }
             playerView=view; root.addView(view,FrameLayout.LayoutParams(-1,-1))
             danmaku.attach(root)
+            val spinnerRow=row().apply {
+                visibility=View.GONE; isFocusable=false
+                setPadding(dp(20),dp(12),dp(20),dp(12))
+                background=TvStyle.playerDockBackground(this@MainActivity)
+                addView(ProgressBar(this@MainActivity).apply { isIndeterminate=true },lp(dp(24),dp(24)).apply { rightMargin=dp(10) })
+                addView(text("正在缓冲…",15f,white))
+            }
+            bufferingIndicator=spinnerRow
+            root.addView(spinnerRow,FrameLayout.LayoutParams(-2,-2,Gravity.CENTER))
             hud=column().apply { setPadding(dp(widthDp()*.05f),dp(24),dp(widthDp()*.05f),(resources.displayMetrics.heightPixels*.04f).toInt()); background=TvStyle.hudScrim() }
             val dock=column().apply { setPadding(dp(18),dp(14),dp(18),dp(14)); background=TvStyle.playerDockBackground(this@MainActivity) }
             playbackTitle=text("",23f).apply { maxLines=1; ellipsize=TextUtils.TruncateAt.END; setTypeface(null,Typeface.BOLD) }; dock.addView(playbackTitle)
@@ -2031,25 +2137,31 @@ class MainActivity: Activity() {
         if(autoplay) hidePlaybackOverlay() else showHud()
         controls.removeAllViews(); controls.visibility=View.GONE; transportPlay=null; sleepButton=null
         syncMediaSession()
-        val requestedId=data.episodes[episodeIndex]; val ticket=generation
+        val requestedId=data.episodes[episodeIndex]
         val cacheKey=playbackCacheKey(requestedId,maxQuality)
         if(prefetched!=null) {
             attachPreparedVideo(
                 remote=prefetched,
                 prefetchedSource=prefetchedSource,
+                prefetchedItem=if(prefetchedSource!=null) matchedPrefetchItem else null,
                 requestedId=requestedId,
+                maxQuality=maxQuality,
                 position=position,
-                ticket=ticket,
                 data=data,
                 reuse=reuse,
                 prefetched=true,
                 playbackStarted=playbackStarted,
-                outgoingVideo=outgoingVideo,
+                outgoingVideos=outgoingVideos,
+                stalePreloadItems=stalePreloadItems,
             )
         } else {
             if(reuse) {
-                player?.stop()
-                outgoingVideo?.close()
+                player?.let { p ->
+                    p.stop()
+                    p.clearMediaItems()
+                    stalePreloadItems.forEach { preloadManager?.remove(it) }
+                    outgoingVideos.forEach { retirePlaylistVideo(p,it) }
+                } ?: outgoingVideos.forEach(::closeVideoAsync)
             }
             work({
                 RemoteVideo(
@@ -2063,36 +2175,156 @@ class MainActivity: Activity() {
                 attachPreparedVideo(
                     remote=remote,
                     prefetchedSource=null,
+                    prefetchedItem=null,
                     requestedId=requestedId,
+                    maxQuality=maxQuality,
                     position=position,
-                    ticket=ticket,
                     data=data,
                     reuse=reuse,
                     prefetched=false,
                     playbackStarted=playbackStarted,
-                    outgoingVideo=null,
+                    outgoingVideos=emptyList(),
+                    stalePreloadItems=emptyList(),
                 )
             }, { problem -> playerFailure(problem) })
         }
     }
+    private fun canAutoAdvanceNext(): Boolean =
+        foreground &&
+            screen=="player" &&
+            !playError &&
+            !switchingSeason &&
+            !sleepStopped &&
+            library.autoNext &&
+            !sleepTimer.stopsAfterCurrentEpisode()
+    private fun resolveNextTarget(): NextTarget? {
+        val data=detail ?: return null
+        val targetQuality=decoderFallbackQuality ?: library.maxQuality
+        return if(episodeIndex<data.episodes.lastIndex) {
+            val nextIdx=episodeIndex+1
+            NextTarget(data.series.id,data.episodes[nextIdx],nextIdx,targetQuality,null)
+        } else if(episodeIndex==data.episodes.lastIndex) {
+            val nextWork=nextSeasonFor(data.series) ?: return null
+            val nextDet=nextSeasonDetail?.takeIf { it.series.id==nextWork.series.id } ?: return null
+            if(nextDet.episodes.isEmpty()) return null
+            NextTarget(nextDet.series.id,nextDet.episodes[0],0,targetQuality,nextDet)
+        } else null
+    }
+    private fun isExpectedNextEntry(entry: QueuedEntry): Boolean {
+        val target=resolveNextTarget() ?: return false
+        return entry.seriesId==target.seriesId &&
+            entry.episodeId==target.episodeId &&
+            entry.episodeIndex==target.episodeIndex &&
+            entry.quality==target.quality
+    }
+    private fun trimPlaylistRange(p: ExoPlayer,fromIndex: Int,toIndexExclusive: Int,parkNext: Boolean) {
+        if(fromIndex>=toIndexExclusive || fromIndex<0 || toIndexExclusive>p.mediaItemCount) return
+        val removed=mutableListOf<QueuedEntry>()
+        for(i in fromIndex until toIndexExclusive) {
+            (p.getMediaItemAt(i).localConfiguration?.tag as? QueuedEntry)?.let { removed+=it }
+        }
+        p.removeMediaItems(fromIndex,toIndexExclusive)
+        val expectedNext=if(parkNext) resolveNextTarget() else null
+        val parkedTarget=if(parkNext && expectedNext!=null) {
+            removed.firstOrNull {
+                it.seriesId==expectedNext.seriesId &&
+                    it.episodeId==expectedNext.episodeId &&
+                    it.episodeIndex==expectedNext.episodeIndex &&
+                    it.quality==expectedNext.quality
+            }
+        } else null
+        for(entry in removed) {
+            entry.preloadItem?.let { item ->
+                preloadManager?.remove(item)
+                entry.preloadItem=null
+                if(preloadCompletedItem==item) preloadCompletedItem=null
+            }
+            val alreadyClosing=synchronized(videoCloseLock) {
+                ownedVideos.remove(entry.remote)
+                entry.remote in pendingCloseVideos
+            }
+            if(entry===parkedTarget && !alreadyClosing) {
+                val key="${entry.episodeId}:${entry.quality}"
+                val ticket=preparedNext.begin(key)
+                if(preparedNext.complete(ticket,key,entry.remote)) {
+                    prefetchedFor=key
+                    prefetchMediaItem=null
+                    preloadCompletedItem=null
+                } else {
+                    retirePlaylistVideo(p,entry.remote)
+                }
+            } else {
+                retirePlaylistVideo(p,entry.remote)
+            }
+        }
+    }
+    private fun syncQueuedNextWithPolicy() {
+        val p=player ?: return
+        if(screen!="player" || playError || switchingSeason) return
+        val cur=p.currentMediaItemIndex
+        if(cur<0) return
+        if(!canAutoAdvanceNext()) {
+            if(cur+1<p.mediaItemCount) {
+                trimPlaylistRange(p,cur+1,p.mediaItemCount,parkNext=true)
+            }
+            return
+        }
+        if(cur+1<p.mediaItemCount) return
+        val target=resolveNextTarget() ?: return
+        val key="${target.episodeId}:${target.quality}"
+        if(!preparedNext.isFresh(key)) return
+        val pendingItem=prefetchMediaItem
+        if(pendingItem!=null && pendingItem.mediaId==target.episodeId) {
+            if(preloadCompletedItem!=pendingItem) return
+            val entry=pendingItem.localConfiguration?.tag as? QueuedEntry ?: return
+            val claimed=preparedNext.take(key) ?: return
+            if(claimed!==entry.remote) { closeVideoAsync(claimed); return }
+            val source=preloadManager?.getMediaSource(pendingItem)
+            if(source!=null) {
+                synchronized(videoCloseLock) { ownedVideos.add(claimed) }
+                entry.preloadItem=pendingItem
+                prefetchMediaItem=null; prefetchedFor=""; preloadCompletedItem=null
+                p.addMediaSource(source)
+                return
+            }
+            // PreloadMediaSource no longer present; wrap warmed RemoteVideo in a fresh ProgressiveMediaSource.
+            val freshEntry=QueuedEntry(target.seriesId,target.episodeId,target.episodeIndex,target.quality,claimed,target.nextSeasonDetail)
+            val freshItem=videoItem(target.episodeId).buildUpon().setTag(freshEntry).build()
+            synchronized(videoCloseLock) { ownedVideos.add(claimed) }
+            prefetchMediaItem=null; prefetchedFor=""; preloadCompletedItem=null
+            p.addMediaSource(videoSource(claimed,freshItem))
+            return
+        }
+        val claimed=preparedNext.take(key) ?: return
+        val freshEntry=QueuedEntry(target.seriesId,target.episodeId,target.episodeIndex,target.quality,claimed,target.nextSeasonDetail)
+        val freshItem=videoItem(target.episodeId).buildUpon().setTag(freshEntry).build()
+        synchronized(videoCloseLock) { ownedVideos.add(claimed) }
+        prefetchedFor=""; prefetchMediaItem=null; preloadCompletedItem=null
+        p.addMediaSource(videoSource(claimed,freshItem))
+    }
     private fun attachPreparedVideo(
         remote: RemoteVideo,
         prefetchedSource: androidx.media3.exoplayer.source.MediaSource?,
+        prefetchedItem: MediaItem?,
         requestedId: String,
+        maxQuality: Int,
         position: Long,
-        ticket: Int,
         data: Detail,
         reuse: Boolean,
         prefetched: Boolean,
         playbackStarted: Long,
-        outgoingVideo: RemoteVideo?,
+        outgoingVideos: List<RemoteVideo>,
+        stalePreloadItems: List<MediaItem>,
     ) {
-        var firstReady=true; var firstFrame=true
+        var attachedPlayer: ExoPlayer?=null
         try {
-            video=remote; quality=remote.info.quality
-            if(hud.visibility==View.VISIBLE) updatePlaybackText()
             val p=player ?: run {
-                val load=DefaultLoadControl.Builder().setBufferDurationsMs(15000,45000,500,1500).setTargetBufferBytes(16*1024*1024).build()
+                val instanceGen=++playerGeneration
+                val load=DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15_000,45_000,250,1_000)
+                    .setBackBuffer(10_000,true)
+                    .setTargetBufferBytes(16*1024*1024)
+                    .build()
                 val renderers=androidx.media3.exoplayer.DefaultRenderersFactory(this).setEnableDecoderFallback(true)
                 // Shared builder keeps sample preloading and playback on the same allocator/looper.
                 val builder=DefaultPreloadManager.Builder(this) { _: Int -> DefaultPreloadManager.PreloadStatus.specifiedRangeLoaded(3000) }
@@ -2101,85 +2333,303 @@ class MainActivity: Activity() {
                     addListener(object: PreloadManagerListener {
                         override fun onCompleted(mediaItem: MediaItem) {
                             android.util.Log.i("HongguoTV","Media3 next episode samples buffered id=${mediaItem.mediaId}")
+                            val livePlayer=player ?: return
+                            if(!foreground || instanceGen!=playerGeneration || screen!="player" || playError || switchingSeason || sleepStopped) return
+                            if(mediaItem!=prefetchMediaItem) return
+                            preloadCompletedItem=mediaItem
+                            if(!canAutoAdvanceNext()) return
+                            val entry=mediaItem.localConfiguration?.tag as? QueuedEntry ?: return
+                            if(!isExpectedNextEntry(entry)) return
+                            val cur=livePlayer.currentMediaItemIndex
+                            if(cur<0) return
+                            if(cur+1<livePlayer.mediaItemCount) {
+                                val existing=livePlayer.getMediaItemAt(cur+1).localConfiguration?.tag as? QueuedEntry
+                                if(existing!=null && existing.seriesId==entry.seriesId && existing.episodeId==entry.episodeId && existing.quality==entry.quality) return
+                            }
+                            val claimed=preparedNext.take(entry.preloadKey) ?: return
+                            if(claimed!==entry.remote) { closeVideoAsync(claimed); return }
+                            val source=preloadManager?.getMediaSource(mediaItem)
+                            if(source==null) {
+                                val t=preparedNext.begin(entry.preloadKey)
+                                if(!preparedNext.complete(t,entry.preloadKey,claimed)) closeVideoAsync(claimed)
+                                return
+                            }
+                            if(cur+1<livePlayer.mediaItemCount) {
+                                trimPlaylistRange(livePlayer,cur+1,livePlayer.mediaItemCount,parkNext=false)
+                            }
+                            synchronized(videoCloseLock) { ownedVideos.add(claimed) }
+                            entry.preloadItem=mediaItem
+                            prefetchMediaItem=null; prefetchedFor=""; preloadCompletedItem=null
+                            // CRITICAL: Do NOT call preloadManager.remove(mediaItem) here; Media3 releases
+                            // preloadingMediaPeriodAndKey unconditionally before ExoPlayer calls createPeriod().
+                            livePlayer.addMediaSource(source)
+                            android.util.Log.i("HongguoTV","Stage-2 promoted preloaded MediaSource into live playlist id=${entry.episodeId} playlistSize=${livePlayer.mediaItemCount}")
                         }
                         override fun onError(exception: PreloadException) {
                             // Removing the MediaSource alone leaves a failed RemoteVideo claimable.
                             // Revision ownership also rejects errors posted after handoff or retry.
-                            val owner=exception.mediaItem.localConfiguration?.tag as? PreloadOwner
-                            if(owner!=null && preparedNext.invalidate(owner.ticket,owner.key)) {
+                            val tag=exception.mediaItem.localConfiguration?.tag
+                            val ownerKey: String
+                            val ownerTicket: Long
+                            when(tag) {
+                                is PreloadOwner -> { ownerKey=tag.key; ownerTicket=tag.ticket }
+                                is QueuedEntry -> { ownerKey=tag.preloadKey; ownerTicket=tag.preloadTicket }
+                                else -> return
+                            }
+                            if(preparedNext.invalidate(ownerTicket,ownerKey)) {
                                 cancelPrefetch()
                                 android.util.Log.w("HongguoTV","Media3 preload failed; discarded preparation and transport for episode=${exception.mediaItem.mediaId}")
                             }
                         }
                     })
                 }
-                builder.buildExoPlayer().also {
-                    player=it; playerView?.player=it
-                    it.setSeekParameters(androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC)
-                    it.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),true)
-                    it.setHandleAudioBecomingNoisy(true)
-                    it.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
-                    it.setSeekBackIncrementMs(10_000L)
-                    it.setSeekForwardIncrementMs(10_000L)
-                }
-            }
-            p.setPlaybackSpeed(library.playbackSpeed)
-            val listener=object: Player.Listener {
-                private fun active()=player===p && generation==ticket && p.currentMediaItem?.mediaId==requestedId
-                override fun onPlaybackStateChanged(state: Int) {
-                    if(!active()) return
-                    if(state==Player.STATE_READY) {
-                        if(!p.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) {
-                            playerFailure(PlaybackException("资源没有可解码的视频轨道",null,PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED))
-                            return
+                builder.buildExoPlayer().also { created ->
+                    player=created; playerView?.player=created
+                    created.setSeekParameters(androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC)
+                    created.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),true)
+                    created.setHandleAudioBecomingNoisy(true)
+                    created.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
+                    created.setSeekBackIncrementMs(10_000L)
+                    created.setSeekForwardIncrementMs(10_000L)
+                    val listener=object: Player.Listener {
+                        private fun alive()=player===created && instanceGen==playerGeneration && screen=="player"
+                        private fun active(): Boolean {
+                            val cur=activeEntry ?: return false
+                            return alive() && created.currentMediaItem?.mediaId==cur.episodeId
                         }
-                        playbackReady=true
-                        if(firstReady) p.currentMediaItem?.let { preloadManager?.remove(it) }
-                        if(firstReady) {
-                            firstReady=false
+                        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo,newPosition: Player.PositionInfo,reason: Int) {
+                            if(!alive()) return
+                            if(oldPosition.mediaItemIndex!=newPosition.mediaItemIndex) {
+                                capturedOutgoingPosMs=oldPosition.positionMs.coerceAtLeast(0L)
+                                return
+                            }
+                            if(active()) { syncMediaSession(); danmaku.notifyPlayerStateChanged(discontinuity=true) }
+                        }
+                        override fun onMediaItemTransition(mediaItem: MediaItem?,reason: Int) {
+                            if(!alive()) return
+                            if(reason!=Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && reason!=Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) return
+                            val next=mediaItem?.localConfiguration?.tag as? QueuedEntry ?: return
+                            val prev=activeEntry
+                            if(next===prev) return
+
+                            val auto=reason==Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+                            // 1. Save outgoing episode progress ONCE using captured outgoing position / activeDurationMs
+                            if(prev!=null && playbackReady) {
+                                val outDetail=detail
+                                if(outDetail!=null && outDetail.series.id==prev.seriesId && prev.episodeIndex in outDetail.episodes.indices) {
+                                    val dur=activeDurationMs.coerceAtLeast(0L)
+                                    val pos=if(auto && dur>0L) dur else capturedOutgoingPosMs.coerceAtLeast(0L)
+                                    library.save(WatchProgress(outDetail.series,prev.episodeId,prev.episodeIndex,pos,dur,auto,System.currentTimeMillis()))
+                                    lastSaved=android.os.SystemClock.elapsedRealtime()
+                                }
+                            }
+
+                            // 2. Check sleepTimer on REASON_AUTO (safety net for afterMinutes boundary races)
+                            val sleepTriggered=auto && sleepTimer.episodeEnded()
+
+                            // 3. Promote next (including atomic cross-season promotion if crossing season boundary)
+                            val promotedSeason=next.nextSeasonDetail
+                            val crossedSeason=promotedSeason!=null && detail?.series?.id!=promotedSeason.series.id
+                            if(crossedSeason) {
+                                val nextSeason=promotedSeason!!
+                                val retainedCollection=currentCollection?.takeIf { it.containsSeries(nextSeason.series.id) }
+                                cancelRelatedLoad()
+                                detail=nextSeason
+                                nextSeasonDetail=null
+                                pendingDetail=nextSeason.series
+                                currentCollection=retainedCollection ?: library.seasonCollection(nextSeason.series.id)
+                                library.setWatched(nextSeason.series.id,false)
+                                library.observeFavorite(nextSeason.series.id,trackedEpisodesFor(nextSeason.series.id,nextSeason.episodes.size,currentCollection),System.currentTimeMillis(),acknowledge=true)
+                                loadSeasonCollection(nextSeason.series,nextSeason.episodes.size)
+                                if(auto && !sleepTriggered) {
+                                    val epInfo=if(nextSeason.episodes.isNotEmpty()) "（共 ${nextSeason.episodes.size} 集）" else ""
+                                    Toast.makeText(this@MainActivity,"自动连播下一季：${nextSeason.series.title}$epInfo",Toast.LENGTH_SHORT).show()
+                                }
+                            }
+
+                            // 4. Update active playback state
+                            activeEntry=next
+                            episodeIndex=next.episodeIndex
+                            group=episodeIndex/20
+                            video=next.remote
+                            quality=next.remote.info.quality
+                            activeDurationMs=created.duration.takeIf { it>0L && it!=C.TIME_UNSET } ?: 0L
+                            playbackReady=true
                             readySince=android.os.SystemClock.elapsedRealtime()
-                            android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=$prefetched reused=$reuse elapsedMs=${readySince-playbackStarted}")
-                            if(!p.playWhenReady) showHud()
+                            startPosition=0L
+                            capturedOutgoingPosMs=0L
+                            prefetchAttempts=0; prefetchAttemptAt=0L
+                            prewarmedProfileKey=""; decoderFallbackQuality=null
+                            firstReadyLogged=true; firstFrameLogged=true
+                            cancelCachePrefetch(); cancelDeferredBuffering()
+
+                            // 5. Remove next.preloadItem from preloadManager AFTER ExoPlayer has called createPeriod() (#90 #1):
+                            // On REASON_AUTO, createPeriod() already ran before this callback; on REASON_SEEK, wait for
+                            // playbackLooper FIFO barrier past MSG_SEEK_TO so PreloadMediaSource samples are never discarded!
+                            next.preloadItem?.let { item ->
+                                if(auto) {
+                                    preloadManager?.remove(item)
+                                    next.preloadItem=null
+                                    if(preloadCompletedItem==item) preloadCompletedItem=null
+                                } else {
+                                    try {
+                                        created.createMessage { _,_ ->
+                                            main.post {
+                                                if(next.preloadItem==item) {
+                                                    preloadManager?.remove(item)
+                                                    next.preloadItem=null
+                                                    if(preloadCompletedItem==item) preloadCompletedItem=null
+                                                }
+                                            }
+                                        }.setLooper(created.playbackLooper).send()
+                                    } catch(_: Exception) {
+                                        preloadManager?.remove(item)
+                                        next.preloadItem=null
+                                        if(preloadCompletedItem==item) preloadCompletedItem=null
+                                    }
+                                }
+                            }
+
+                            // 6. Prune playlist: immediately prune 0 until cur on cross-season promotion,
+                            // otherwise prune BOTH ends to [cur - 1, cur, cur + 1]
+                            val cur=created.currentMediaItemIndex
+                            if(cur>=0) {
+                                if(crossedSeason) {
+                                    if(cur>0) trimPlaylistRange(created,0,cur,parkNext=false)
+                                } else {
+                                    if(cur>1) trimPlaylistRange(created,0,cur-1,parkNext=false)
+                                }
+                                val curAfter=created.currentMediaItemIndex
+                                if(curAfter>=0 && curAfter+2<created.mediaItemCount) {
+                                    trimPlaylistRange(created,curAfter+2,created.mediaItemCount,parkNext=false)
+                                }
+                            }
+                            cancelStalePendingPrefetch(created)
+
+                            // 7. Update title / HUD / MediaSession / Danmaku without invalidatePage or artwork.cancelPage
+                            detail?.let { curDetail -> playbackTitle.text="${curDetail.series.title}  ·  第 ${episodeIndex+1} 集" }
+                            if(hud.visibility==View.VISIBLE) updatePlaybackText()
+                            syncMediaSession()
+                            danmaku.notifyPlayerStateChanged(discontinuity=true)
+                            android.util.Log.i("HongguoTV","Gapless transition episode=${episodeIndex+1} reason=$reason crossSeason=$crossedSeason playlistSize=${created.mediaItemCount}")
+
+                            if(sleepTriggered) {
+                                created.pause()
+                                stopForSleep(save=false)
+                                return
+                            }
+
+                            // 8. Re-sync playlist with updated policy and trigger prefetch for N+2
+                            syncQueuedNextWithPolicy()
+                            maybePrefetch()
                         }
-                        if(hud.visibility==View.VISIBLE) updatePlaybackText()
-                    }
-                    syncMediaSession()
-                    danmaku.notifyPlayerStateChanged()
-                    if(state==Player.STATE_ENDED) {
-                        saveProgress(true)
-                        if(sleepTimer.episodeEnded()) stopForSleep()
-                        else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext && episodeIndex<data.episodes.lastIndex) playEpisode(episodeIndex+1)
-                        else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext) {
-                            val next=nextSeasonFor(data.series)
-                            if(next!=null) {
-                                val epInfo=if(next.episodeCount>0) "（共 ${next.episodeCount} 集）" else ""
-                                Toast.makeText(this@MainActivity,"自动连播下一季：${next.series.title}$epInfo",Toast.LENGTH_SHORT).show()
-                                switchSeasonInPlayer(next.series,autoAdvance=true)
+                        override fun onPlaybackStateChanged(state: Int) {
+                            if(!active()) return
+                            if(state==Player.STATE_BUFFERING) {
+                                scheduleDeferredBuffering()
                             } else {
-                                requestedAutoplay=false; p.pause(); playbackText.text="本集已结束"; showPanel()
+                                cancelDeferredBuffering()
+                            }
+                            if(state==Player.STATE_READY) {
+                                if(!created.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) {
+                                    playerFailure(PlaybackException("资源没有可解码的视频轨道",null,PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED))
+                                    return
+                                }
+                                activeDurationMs=created.duration.takeIf { it>0L && it!=C.TIME_UNSET } ?: activeDurationMs
+                                playbackReady=true
+                                activeEntry?.preloadItem?.let { item ->
+                                    preloadManager?.remove(item)
+                                    activeEntry?.preloadItem=null
+                                    if(preloadCompletedItem==item) preloadCompletedItem=null
+                                }
+                                if(!firstReadyLogged) {
+                                    firstReadyLogged=true
+                                    readySince=android.os.SystemClock.elapsedRealtime()
+                                    android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=$currentLoadPrefetched reused=$currentLoadReused elapsedMs=${readySince-currentLoadStartedAt}")
+                                    if(!created.playWhenReady) showHud()
+                                }
+                                if(hud.visibility==View.VISIBLE) updatePlaybackText()
+                            }
+                            syncMediaSession()
+                            danmaku.notifyPlayerStateChanged()
+                            if(state==Player.STATE_ENDED) {
+                                saveProgress(true)
+                                val curData=detail
+                                if(sleepTimer.episodeEnded()) stopForSleep(save=false)
+                                else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext && curData!=null && episodeIndex<curData.episodes.lastIndex) playEpisode(episodeIndex+1,skipSave=true)
+                                else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext && curData!=null) {
+                                    val nextSeason=nextSeasonFor(curData.series)
+                                    if(nextSeason!=null) {
+                                        val epInfo=if(nextSeason.episodeCount>0) "（共 ${nextSeason.episodeCount} 集）" else ""
+                                        Toast.makeText(this@MainActivity,"自动连播下一季：${nextSeason.series.title}$epInfo",Toast.LENGTH_SHORT).show()
+                                        switchSeasonInPlayer(nextSeason.series,autoAdvance=true)
+                                    } else {
+                                        requestedAutoplay=false; created.pause(); playbackText.text="本集已结束"; showPanel()
+                                    }
+                                }
+                                else { requestedAutoplay=false; created.pause(); playbackText.text="本集已结束"; showPanel() }
                             }
                         }
-                        else { requestedAutoplay=false; p.pause(); playbackText.text="本集已结束"; showPanel() }
+                        override fun onTimelineChanged(timeline: Timeline,reason: Int) {
+                            if(active()) {
+                                created.duration.takeIf { it>0L && it!=C.TIME_UNSET }?.let { activeDurationMs=it }
+                                if(hud.visibility==View.VISIBLE) updatePlaybackText()
+                                syncMediaSession()
+                            }
+                        }
+                        override fun onRenderedFirstFrame() {
+                            if(active() && !firstFrameLogged) {
+                                firstFrameLogged=true
+                                android.util.Log.i("HongguoTV","Playback first frame episode=${episodeIndex+1} preloaded=$currentLoadPrefetched media3Source=$currentLoadMedia3Source reused=$currentLoadReused elapsedMs=${android.os.SystemClock.elapsedRealtime()-currentLoadStartedAt}")
+                            }
+                        }
+                        override fun onIsPlayingChanged(playing: Boolean) { if(active()) { if(hud.visibility==View.VISIBLE) showHud(); syncMediaSession(); danmaku.notifyPlayerStateChanged() } }
+                        override fun onPlaybackParametersChanged(parameters: PlaybackParameters) { if(active()) { syncMediaSession(); danmaku.notifyPlayerStateChanged() } }
+                        override fun onPlayerError(error: PlaybackException) {
+                            if(alive() && activeEntry!=null && (created.currentMediaItem==null || created.currentMediaItem?.mediaId==activeEntry?.episodeId)) {
+                                playerFailure(error)
+                            }
+                        }
                     }
+                    playerListener=listener; created.addListener(listener)
                 }
-                override fun onRenderedFirstFrame() {
-                    if(active() && firstFrame) {
-                        firstFrame=false
-                        android.util.Log.i("HongguoTV","Playback first frame episode=${episodeIndex+1} preloaded=$prefetched media3Source=${prefetchedSource!=null} reused=$reuse elapsedMs=${android.os.SystemClock.elapsedRealtime()-playbackStarted}")
-                    }
-                }
-                override fun onIsPlayingChanged(playing: Boolean) { if(active()) { if(hud.visibility==View.VISIBLE) showHud(); syncMediaSession(); danmaku.notifyPlayerStateChanged() } }
-                override fun onPlaybackParametersChanged(parameters: PlaybackParameters) { if(active()) { syncMediaSession(); danmaku.notifyPlayerStateChanged() } }
-                override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo,newPosition: Player.PositionInfo,reason: Int) { if(active()) { syncMediaSession(); danmaku.notifyPlayerStateChanged(discontinuity=true) } }
-                override fun onPlayerError(error: PlaybackException) { if(active()) playerFailure(error) }
             }
-            playerListener=listener; p.addListener(listener)
-            val source=prefetchedSource ?: videoSource(remote,requestedId)
+            attachedPlayer=p
+            p.setPlaybackSpeed(library.playbackSpeed)
+            val existingTagged=(prefetchedItem?.localConfiguration?.tag as? QueuedEntry)?.takeIf {
+                it.seriesId==data.series.id && it.episodeId==requestedId && it.episodeIndex==episodeIndex && it.remote===remote
+            }
+            val entry=existingTagged ?: QueuedEntry(
+                seriesId=data.series.id,
+                episodeId=requestedId,
+                episodeIndex=episodeIndex,
+                quality=maxQuality,
+                remote=remote,
+                preloadItem=prefetchedItem,
+            )
+            if(prefetchedItem!=null) entry.preloadItem=prefetchedItem
+            synchronized(videoCloseLock) { ownedVideos.add(remote) }
+            activeEntry=entry; video=remote; quality=remote.info.quality
+            activeDurationMs=0L; capturedOutgoingPosMs=0L
+            currentLoadStartedAt=playbackStarted; currentLoadPrefetched=prefetched
+            currentLoadMedia3Source=prefetchedSource!=null; currentLoadReused=reuse
+            firstReadyLogged=false; firstFrameLogged=false
+            if(hud.visibility==View.VISIBLE) updatePlaybackText()
+            val source=prefetchedSource ?: run {
+                val item=videoItem(requestedId).buildUpon().setTag(entry).build()
+                videoSource(remote,item)
+            }
             p.setMediaSource(source,position.coerceAtLeast(0))
             p.prepare()
             p.playWhenReady=foreground && requestedAutoplay && !pausedForLifecycle && episodePanel==null
         } finally {
-            if(outgoingVideo!==remote) outgoingVideo?.close()
+            stalePreloadItems.forEach { preloadManager?.remove(it) }
+            outgoingVideos.forEach { old ->
+                if(old!==remote) {
+                    val live=attachedPlayer ?: player
+                    if(live!=null) retirePlaylistVideo(live,old) else closeVideoAsync(old)
+                }
+            }
         }
     }
     private fun playbackCacheKey(id: String,quality: Int)="$id:$quality"
@@ -2187,8 +2637,9 @@ class MainActivity: Activity() {
     private fun preloadItem(id: String,key: String,ticket: Long)=videoItem(id).buildUpon().setTag(PreloadOwner(key,ticket)).build()
     private fun videoSource(remote: RemoteVideo,id: String)=videoSource(remote,videoItem(id))
     private fun videoSource(remote: RemoteVideo,item: MediaItem)=ProgressiveMediaSource.Factory { VideoDataSource(remote) }.createMediaSource(item)
-    private fun cancelCachePrefetch(resetCompleted: Boolean=true) {
-        cachePrefetchScope?.cancel(); cachePrefetchScope=null
+    private fun cancelCachePrefetch(resetCompleted: Boolean=true,sync: Boolean=false) {
+        if(sync) cachePrefetchScope?.cancel() else cachePrefetchScope?.cancelAsync(io)
+        cachePrefetchScope=null
         cachePrefetchJob?.cancel(true); cachePrefetchJob=null
         cachePrefetchKey=""
         if(resetCompleted) cacheCompleteKey=""
@@ -2220,47 +2671,104 @@ class MainActivity: Activity() {
             }
         }
     }
-    private fun cancelPrefetch(keepMediaSource: Boolean=false) {
-        if(!keepMediaSource) preloadManager?.reset()
-        prefetchScope?.cancel(); prefetchScope=null
-        profilePrewarmScope?.cancel(); profilePrewarmScope=null
+    private fun cancelStalePendingPrefetch(p: ExoPlayer) {
+        val hasPending=prefetchJob?.isDone==false || profilePrewarmJob?.isDone==false ||
+            prefetchedFor.isNotEmpty() || prefetchMediaItem!=null || preloadCompletedItem!=null
+        if(!hasPending) return
+        val nextTarget=resolveNextTarget()
+        val expectedKey=nextTarget?.let { "${it.episodeId}:${it.quality}" } ?: ""
+        val cur=p.currentMediaItemIndex
+        val alreadyQueued=nextTarget!=null && cur>=0 && cur+1<p.mediaItemCount &&
+            (p.getMediaItemAt(cur+1).localConfiguration?.tag as? QueuedEntry)?.let {
+                it.seriesId==nextTarget.seriesId && it.episodeId==nextTarget.episodeId && it.quality==nextTarget.quality
+            }==true
+        val pendingMatches=expectedKey.isNotEmpty() && prefetchedFor==expectedKey &&
+            (prefetchMediaItem==null || prefetchMediaItem?.mediaId==nextTarget?.episodeId)
+        if(!alreadyQueued && pendingMatches) return
+        val activeItem=activeEntry?.preloadItem
+        prefetchMediaItem?.takeIf { it!=activeItem }?.let { preloadManager?.remove(it) }
+        preloadCompletedItem?.takeIf { it!=activeItem && it!=prefetchMediaItem }?.let { preloadManager?.remove(it) }
+        prefetchScope?.cancelAsync(io); prefetchScope=null
+        profilePrewarmScope?.cancelAsync(io); profilePrewarmScope=null
+        prefetchJob?.cancel(true); prefetchJob=null
+        profilePrewarmJob?.cancel(true); profilePrewarmJob=null
+        preparedNext.clear()
+        prefetchedFor=""; prefetchMediaItem=null; preloadCompletedItem=null
+    }
+    private fun cancelPrefetch(keepMediaSource: Boolean=false)=cancelPrefetch(keepMediaSource,sync=false)
+    private fun cancelPrefetch(keepMediaSource: Boolean,sync: Boolean) {
+        if(!keepMediaSource) {
+            player?.let { p ->
+                val cur=p.currentMediaItemIndex
+                if(cur>=0 && cur+1<p.mediaItemCount) {
+                    trimPlaylistRange(p,cur+1,p.mediaItemCount,parkNext=false)
+                }
+            }
+            val activeItem=activeEntry?.preloadItem
+            if(activeItem==null) {
+                preloadManager?.reset()
+            } else {
+                prefetchMediaItem?.takeIf { it!=activeItem }?.let { preloadManager?.remove(it) }
+                preloadCompletedItem?.takeIf { it!=activeItem && it!=prefetchMediaItem }?.let { preloadManager?.remove(it) }
+            }
+        }
+        if(sync) {
+            prefetchScope?.cancel()
+            profilePrewarmScope?.cancel()
+        } else {
+            prefetchScope?.cancelAsync(io)
+            profilePrewarmScope?.cancelAsync(io)
+        }
+        prefetchScope=null; profilePrewarmScope=null
         preparedNext.clear(); prefetchJob?.cancel(true); prefetchJob=null
         profilePrewarmJob?.cancel(true); profilePrewarmJob=null
-        prefetchedFor=""; prefetchMediaItem=null
+        prefetchedFor=""; prefetchMediaItem=null; preloadCompletedItem=null
     }
     private fun maybePrefetch() {
         maybeCacheAhead()
         val p=player ?: return; val data=detail ?: return
-        if(!foreground || !p.isPlaying || !library.autoNext || playError || sleepStopped) return
-        val id: String = if(episodeIndex<data.episodes.lastIndex) {
-            data.episodes[episodeIndex+1]
-        } else if(episodeIndex==data.episodes.lastIndex) {
-            val nextWork=nextSeasonFor(data.series) ?: return
-            val nextDet=nextSeasonDetail?.takeIf { it.series.id==nextWork.series.id }
-            if(nextDet==null) {
-                prewarmNextSeasonDetail(data.series.id,nextWork.series)
-                return
+        if(!foreground || !p.isPlaying || playError || sleepStopped || switchingSeason) return
+        if(episodeIndex>=data.episodes.lastIndex-1) {
+            nextSeasonFor(data.series)?.let { nextWork ->
+                if(nextSeasonDetail?.series?.id!=nextWork.series.id) {
+                    prewarmNextSeasonDetail(data.series.id,nextWork.series)
+                }
             }
-            if(nextDet.episodes.isEmpty()) return
-            nextDet.episodes[0]
-        } else return
-        val quality=library.maxQuality; val key="$id:$quality"
-        val speed=p.playbackParameters.speed
-        val nearPrewarm=p.duration>0 && p.currentPosition in 0L until p.duration &&
-            speed.isFinite() && speed>0f && (p.duration-p.currentPosition)/speed<=55_000f
-        val nearEnd=PrefetchPolicy.nearEnd(p.currentPosition,p.duration,speed)
+        }
+        val target=resolveNextTarget() ?: return
+        val curIdx=p.currentMediaItemIndex
+        val alreadyQueued=curIdx>=0 && curIdx+1<p.mediaItemCount &&
+            (p.getMediaItemAt(curIdx+1).localConfiguration?.tag as? QueuedEntry)?.let {
+                it.seriesId==target.seriesId && it.episodeId==target.episodeId && it.quality==target.quality
+            }==true
+        if(alreadyQueued) return
+        val key="${target.episodeId}:${target.quality}"
+        if(preparedNext.isFresh(key)) {
+            if(canAutoAdvanceNext() && (prefetchMediaItem==null || preloadCompletedItem==prefetchMediaItem)) {
+                syncQueuedNextWithPolicy()
+            }
+            return
+        }
         val now=android.os.SystemClock.elapsedRealtime()
-        val canStartPrefetch=nearEnd &&
-            !preparedNext.isFresh(key) && prefetchJob?.isDone!=false &&
-            readySince!=0L && now-readySince>=3000 && p.bufferedPosition-p.currentPosition>=5000 &&
+        val elapsedSinceReady=if(readySince>0L) (now-readySince).coerceAtLeast(0L) else 0L
+        val speed=p.playbackParameters.speed
+        val earlyReady=PrefetchPolicy.readyForEarlyPrefetch(
+            positionMs=p.currentPosition,
+            durationMs=p.duration,
+            bufferedMs=p.bufferedPosition,
+            elapsedSinceReadyMs=elapsedSinceReady,
+            speed=speed,
+        )
+        val canStartPrefetch=earlyReady &&
+            prefetchJob?.isDone!=false &&
+            readySince!=0L &&
             prefetchAttempts<3 && (prefetchAttempts==0 || now-prefetchAttemptAt>=15_000) &&
             !networkMetered() && networkAvailable()
-        if(nearPrewarm && !canStartPrefetch && prewarmedProfileKey!=key &&
-            !preparedNext.isFresh(key) && prefetchJob?.isDone!=false &&
-            !networkMetered() && networkAvailable()
+        if(!canStartPrefetch && readySince>0L && elapsedSinceReady>=1_500L && prewarmedProfileKey!=key &&
+            prefetchJob?.isDone!=false && !networkMetered() && networkAvailable()
         ) {
             prewarmedProfileKey=key
-            profilePrewarmScope?.cancel(); profilePrewarmJob?.cancel(true)
+            profilePrewarmScope?.cancelAsync(io); profilePrewarmJob?.cancel(true)
             val scope=RequestScope(); profilePrewarmScope=scope
             profilePrewarmJob=prefetchWorker.submit {
                 runCatching { scope.run { PlaybackDeviceSession.shared.prewarmFreshProfile(prefetchHttp) } }
@@ -2269,33 +2777,48 @@ class MainActivity: Activity() {
         if(!canStartPrefetch) return
         cancelPrefetch(); prefetchedFor=key; prefetchAttemptAt=now; prefetchAttempts++
         val ticket=preparedNext.begin(key)
-        val playbackTicket=generation
+        val instanceGen=playerGeneration
+        val currentEpId=activeEntry?.episodeId
         val scope=RequestScope(); prefetchScope=scope
         prefetchJob=prefetchWorker.submit {
             var remote: RemoteVideo?=null
             try {
                 val prepared=scope.run {
                     RemoteVideo(
-                        prefetchHttp,
-                        prefetchRepository.stream(id,quality),
+                        repository.http,
+                        prefetchRepository.stream(target.episodeId,target.quality),
                         playbackCache,
-                        playbackCacheKey(id,quality),
-                        refreshStream={ repository.stream(id,quality) },
-                    ).also { remote=it; it.warm() }
+                        playbackCacheKey(target.episodeId,target.quality),
+                        refreshStream={ repository.stream(target.episodeId,target.quality) },
+                    ).also { remote=it; it.warm(prefetchHttp) }
                 }
                 if(preparedNext.complete(ticket,key,prepared)) main.post {
-                    if(foreground && generation==playbackTicket && player===p && prefetchedFor==key && preparedNext.isFresh(ticket,key)) {
+                    if(foreground && player===p && instanceGen==playerGeneration && screen=="player" &&
+                        activeEntry?.episodeId==currentEpId && prefetchedFor==key && preparedNext.isFresh(ticket,key)
+                    ) {
                         preloadManager?.apply {
-                            val item=preloadItem(id,key,ticket)
+                            val entry=QueuedEntry(
+                                seriesId=target.seriesId,
+                                episodeId=target.episodeId,
+                                episodeIndex=target.episodeIndex,
+                                quality=target.quality,
+                                remote=prepared,
+                                nextSeasonDetail=target.nextSeasonDetail,
+                                preloadKey=key,
+                                preloadTicket=ticket,
+                            )
+                            val item=videoItem(target.episodeId).buildUpon().setTag(entry).build()
+                            entry.preloadItem=item
                             prefetchMediaItem=item
+                            preloadCompletedItem=null
                             add(videoSource(prepared,item),episodeIndex+1)
                             setCurrentPlayingIndex(episodeIndex)
                             invalidate()
                         }
-                        android.util.Log.i("HongguoTV","Next episode prepared near end; Media3 sample preload started")
+                        android.util.Log.i("HongguoTV","Next episode prepared early; Media3 sample preload started id=${target.episodeId}")
                     }
                 }
-            } catch(_: Exception) { remote?.close() }
+            } catch(_: Exception) { remote?.let(::closeVideoAsync) }
         }
     }
     private fun networkMetered(): Boolean = if(networkRegistered) cachedNetMetered else connectivity.isActiveNetworkMetered
@@ -2312,7 +2835,7 @@ class MainActivity: Activity() {
     }
     private fun playerFailure(problem: Throwable) {
         retryPosition=currentPosition().coerceAtLeast(0); retryAutoplay=requestedAutoplay && !sleepStopped
-        saveProgress(); cancelPendingSeek(); cancelRecovery(); cancelPrefetch(); cancelCachePrefetch()
+        saveProgress(); cancelPendingSeek(); cancelDeferredBuffering(); cancelRecovery(); cancelPrefetch(); cancelCachePrefetch()
         val decoding=problem is PlaybackException && problem.errorCode in 3000..4999
         if(decoding && decoderFallbackQuality==null && foreground && !sleepStopped) {
             val currentCap=library.maxQuality
@@ -2377,7 +2900,7 @@ class MainActivity: Activity() {
         if(play) sleepStopped=false
         if(!play) { player?.pause(); retryAutoplay=false; saveProgress() }
         else if(playError) { playEpisode(episodeIndex,retryPosition,true); return }
-        else if(episodePanel==null) { if(player?.playbackState==Player.STATE_ENDED) player?.seekTo(0); player?.play() }
+        else if(episodePanel==null) { if(player?.playbackState==Player.STATE_ENDED) player?.seekTo(0); player?.play(); syncQueuedNextWithPolicy() }
         if(!play || episodePanel!=null) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         showHud(); updatePlaybackText(); syncMediaSession(); if(panel && episodePanel==null) showPanel()
@@ -2391,9 +2914,37 @@ class MainActivity: Activity() {
     }
     private fun skipEpisode(direction: Int) {
         if(!foreground || screen!="player" || switchingSeason) return
-        val count=detail?.episodes?.size ?: return
+        val data=detail ?: return
         val target=episodeIndex+direction
-        if(target in 0 until count) playEpisode(target)
+        if(target !in data.episodes.indices) return
+        val p=player
+        if(p!=null && !playError) {
+            val cur=p.currentMediaItemIndex
+            val targetIdx=cur+direction
+            if(cur>=0 && targetIdx in 0 until p.mediaItemCount) {
+                val entry=p.getMediaItemAt(targetIdx).localConfiguration?.tag as? QueuedEntry
+                val expectedQuality=decoderFallbackQuality ?: library.maxQuality
+                if(entry!=null &&
+                    entry.seriesId==data.series.id &&
+                    entry.episodeIndex==target &&
+                    entry.episodeId==data.episodes[target] &&
+                    entry.quality==expectedQuality
+                ) {
+                    cancelPendingSeek(); cancelRecovery()
+                    if(sleepStopped) {
+                        sleepStopped=false; requestedAutoplay=true; pausedForLifecycle=false
+                    }
+                    if(panel) hidePlaybackOverlay()
+                    if(direction>0) p.seekToNextMediaItem() else p.seekToPreviousMediaItem()
+                    if(requestedAutoplay && !pausedForLifecycle && episodePanel==null && !sleepStopped) {
+                        p.play()
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    return
+                }
+            }
+        }
+        playEpisode(target)
     }
     private fun syncMediaSession() {
         if(!foreground || screen!="player") { mediaSession.deactivate(); return }
@@ -2408,9 +2959,10 @@ class MainActivity: Activity() {
         }
         mediaSession.update(data.series.title,episodeIndex,p?.duration?.coerceAtLeast(0) ?: 0,currentPosition(),library.playbackSpeed,state,episodeIndex>0,episodeIndex<data.episodes.lastIndex)
     }
-    private fun stopForSleep() {
+    private fun stopForSleep(save: Boolean=true) {
         sleepStopped=true; requestedAutoplay=false; retryAutoplay=false; pausedForLifecycle=true
-        saveProgress(); cancelPendingSeek(); cancelRecovery(); player?.pause()
+        if(save) saveProgress()
+        cancelPendingSeek(); cancelDeferredBuffering(); cancelRecovery(); player?.pause()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         playbackText.text="定时停止已生效 · 观看位置已保存 · 按播放可继续"
         showHud(); if(!playError && episodePanel==null) showPanel(); syncMediaSession()
@@ -2420,6 +2972,7 @@ class MainActivity: Activity() {
         val labels=listOf("关闭定时停止","15 分钟后","30 分钟后","60 分钟后","90 分钟后","本集播完","再播完 3 集","再播完 5 集")
         tvTools.choose("定时停止 · ${sleepTimer.label()}",labels,anchor,{ choice ->
             when(choice) { 0 -> sleepTimer.cancel(); in 1..4 -> sleepTimer.afterMinutes(listOf(15,30,60,90)[choice-1]); else -> sleepTimer.afterEpisodes(listOf(1,3,5)[choice-5]) }
+            syncQueuedNextWithPolicy()
             if(anchor.tag!="playback-settings") anchor.text="定时 ${sleepTimer.label()}"; updatePlaybackText(); showHud()
         })
     }
@@ -2449,8 +3002,8 @@ class MainActivity: Activity() {
         panel=true; showHud(); controls.visibility=View.VISIBLE; controls.removeAllViews()
         val transport=row(); controls.addView(transport)
         val play=addButton(transport,if(player?.playWhenReady==true) "暂停" else "播放") { togglePlayback() }.also { transportPlay=it }
-        addButton(transport,"上一集") { if(episodeIndex>0) playEpisode(episodeIndex-1) }.apply { isEnabled=episodeIndex>0; isFocusable=episodeIndex>0; alpha=if(episodeIndex>0) 1f else .4f }
-        addButton(transport,"下一集") { if(episodeIndex<(detail?.episodes?.lastIndex ?: 0)) playEpisode(episodeIndex+1) }.apply { val enabled=episodeIndex<(detail?.episodes?.lastIndex ?: 0); isEnabled=enabled; isFocusable=enabled; alpha=if(enabled) 1f else .4f }
+        addButton(transport,"上一集") { skipEpisode(-1) }.apply { isEnabled=episodeIndex>0; isFocusable=episodeIndex>0; alpha=if(episodeIndex>0) 1f else .4f }
+        addButton(transport,"下一集") { skipEpisode(1) }.apply { val enabled=episodeIndex<(detail?.episodes?.lastIndex ?: 0); isEnabled=enabled; isFocusable=enabled; alpha=if(enabled) 1f else .4f }
         val options=row().apply { setPadding(0,dp(8),0,0) }; controls.addView(options)
         lateinit var episodes: TextView
         episodes=addButton(options,"选集") { showEpisodePanel(episodes) }
@@ -2567,17 +3120,33 @@ class MainActivity: Activity() {
         val pos=(pendingSeek ?: p.currentPosition).coerceAtLeast(0)
         library.save(WatchProgress(data.series,data.episodes[episodeIndex],episodeIndex,pos,p.duration.coerceAtLeast(0),completed || p.playbackState==Player.STATE_ENDED,System.currentTimeMillis()))
     }
-    private fun releasePlayer(preserveDecoderFallback: Boolean=false) {
+    private fun releasePlayer(preserveDecoderFallback: Boolean=false,syncClose: Boolean=false) {
         switchingSeason=false
         prewarmedProfileKey=""
         if(!preserveDecoderFallback) decoderFallbackQuality=null
         if(::danmaku.isInitialized) danmaku.foreground(false)
-        cancelRecovery(); cancelPrefetch(); cancelCachePrefetch(); mediaSession.deactivate(); tvTools.close(); dismissModals()
-        preloadManager?.release(); preloadManager=null
+        cancelDeferredBuffering(); cancelRecovery(); cancelCachePrefetch(sync=syncClose); mediaSession.deactivate(); tvTools.close(); dismissModals()
         val oldPanel=episodePanel; episodePanel=null; oldPanel?.dismiss()
         main.removeCallbacks(hideHud); cancelPendingSeek()
+        playerGeneration++
         playerListener?.let { player?.removeListener(it) }; playerListener=null
-        video?.close(); video=null; playerView?.player=null; playerView=null; player?.release(); player=null; playbackReady=false; transportPlay=null; sleepButton=null
+        playerView?.player=null; playerView=null; bufferingIndicator=null
+        // Release ExoPlayer synchronously FIRST (halts playbackLooper & all VideoDataSource reads),
+        // then release PreloadManager, then close ALL owned/pending/active/prepared RemoteVideos.
+        val releasedPlayer=player; player=null
+        releasedPlayer?.release()
+        preloadManager?.release(); preloadManager=null
+        cancelPrefetch(keepMediaSource=true,sync=syncClose)
+        val toClose=LinkedHashSet<RemoteVideo>()
+        synchronized(videoCloseLock) {
+            toClose.addAll(ownedVideos); ownedVideos.clear()
+            toClose.addAll(pendingCloseVideos); pendingCloseVideos.clear()
+        }
+        video?.let { toClose.add(it) }; video=null
+        activeEntry?.remote?.let { toClose.add(it) }; activeEntry=null
+        activeDurationMs=0L; capturedOutgoingPosMs=0L
+        toClose.forEach { remote -> if(syncClose) remote.close() else closeVideoAsync(remote) }
+        playbackReady=false; transportPlay=null; sleepButton=null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
     private fun returnToDetail(forceDetail: Boolean=false) {
@@ -2643,6 +3212,7 @@ class MainActivity: Activity() {
         } else libraryLoadError?.let(::showLibraryError)
         if(library.isLoaded && screen=="player" && !restoreStoppedPage) {
             if(!requestedAutoplay) showHud()
+            syncQueuedNextWithPolicy()
             syncMediaSession()
             if(::danmaku.isInitialized) danmaku.foreground(true)
         }
@@ -2651,7 +3221,7 @@ class MainActivity: Activity() {
     }
     override fun onPause() {
         updater.pause()
-        foreground=false; main.removeCallbacks(tick); saveProgress(); cancelPendingSeek(); cancelRecovery(); cancelPrefetch(); cancelCachePrefetch(); mediaSession.deactivate()
+        foreground=false; main.removeCallbacks(tick); saveProgress(); cancelPendingSeek(); cancelDeferredBuffering(); cancelRecovery(); cancelPrefetch(); cancelCachePrefetch(); mediaSession.deactivate()
         sleepTimer.cancel(); favoriteMonitor.stop(); detailAutoplay=false; requestedAutoplay=false; pausedForLifecycle=true
         if(::danmaku.isInitialized) danmaku.foreground(false)
         player?.pause()
@@ -2674,13 +3244,22 @@ class MainActivity: Activity() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if(::artwork.isInitialized) artwork.trimMemory(level)
-        if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) cancelPrefetch()
+        if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            player?.let { p ->
+                val cur=p.currentMediaItemIndex
+                if(cur>=0) {
+                    if(cur+1<p.mediaItemCount) trimPlaylistRange(p,cur+1,p.mediaItemCount,parkNext=false)
+                    if(cur>0) trimPlaylistRange(p,0,cur,parkNext=false)
+                }
+            }
+            cancelPrefetch()
+        }
     }
     override fun onDestroy() {
-        generation++; cancelWork(); cancelRelatedLoad(); dismissModals()
+        generation++; cancelWork(sync=true); cancelRelatedLoad(sync=true); dismissModals()
         if(networkRegistered) connectivity.unregisterNetworkCallback(networkCallback)
         if(::danmaku.isInitialized) danmaku.destroy()
-        favoriteMonitor.destroy(); tvTools.destroy(); updater.destroy(); saveProgress(); releasePlayer(); account.close(); library.close()
+        favoriteMonitor.destroy(); tvTools.destroy(); updater.destroy(); saveProgress(); releasePlayer(syncClose=true); account.close(); library.close()
         artwork.close(); releaseCatalogViews(); mediaSession.release(); main.removeCallbacksAndMessages(null)
         io.shutdownNow(); prefetchWorker.shutdownNow(); cachePrefetchWorker.shutdownNow()
         Thread({ repository.http.dispatcher.cancelAll(); repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown() },"hongguotv-network-cleanup").start()

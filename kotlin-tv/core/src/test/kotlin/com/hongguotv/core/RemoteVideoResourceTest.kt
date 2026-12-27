@@ -326,4 +326,258 @@ class RemoteVideoResourceTest {
             assertEquals(listOf("/cand0"), requestedPaths)
         }
     }
+
+    private fun largeVideo(name: String, totalBytes: Int = 2_500_000): ByteArray {
+        val mp4 = requireNotNull(javaClass.getResourceAsStream("/media/$name.mp4")).use { it.readBytes() }
+        val padLen = (totalBytes - mp4.size - 8).coerceAtLeast(1024)
+        val padding = ByteArray(padLen) { ((it * 37 + 11) % 251).toByte() }
+        return mp4 + be32(padLen + 8) + "free".toByteArray() + padding
+    }
+
+    private fun encryptedLargeMp4(moovExtraPadding: Int = 0, totalSize: Int = 2 * 1024 * 1024): Triple<ByteArray, ByteArray, ByteArray> {
+        fun mp4Box(type: String, body: ByteArray) = be32(body.size + 8) + type.toByteArray() + body
+        val key = hex("2b7e151628aed2a6abf7158809cf4f3c")
+        val iv = hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
+        val ftyp = mp4Box("ftyp", "isom0000".toByteArray())
+        val sampleCount = 64
+        val sampleSize = 24 * 1024 // 1.5 MB encrypted payload across 64 samples
+        val auxData = ByteArray(sampleCount * 8) { iv[it % 8] }
+        val entry = mp4Box("encv", ByteArray(78) + mp4Box("sinf", mp4Box("frma", "avc1".toByteArray())))
+        val stsd = mp4Box("stsd", ByteArray(4) + be32(1) + entry)
+        val stsz = mp4Box("stsz", ByteArray(4) + be32(sampleSize) + be32(sampleCount))
+        val stsc = mp4Box("stsc", ByteArray(4) + be32(1) + be32(1) + be32(sampleCount) + be32(1))
+        val saiz = mp4Box("saiz", ByteArray(4) + byteArrayOf(8) + be32(sampleCount))
+        val moovPad = if (moovExtraPadding > 0) mp4Box("free", ByteArray(moovExtraPadding) { 0x33 }) else byteArrayOf()
+        val auxBox = mp4Box("free", auxData)
+        fun buildHeader(sampleOffset: Int, auxOffset: Int): ByteArray {
+            val stco = mp4Box("stco", ByteArray(4) + be32(1) + be32(sampleOffset))
+            val saio = mp4Box("saio", ByteArray(4) + be32(1) + be32(auxOffset))
+            val moov = mp4Box("moov", mp4Box("trak", mp4Box("mdia", mp4Box("minf", mp4Box("stbl", stsd + stsz + stsc + stco + saiz + saio)))) + moovPad + auxBox)
+            return ftyp + moov
+        }
+        val probe = buildHeader(0, 0)
+        val headerSize = probe.size
+        val mdatStart = headerSize + 8
+        val header = buildHeader(mdatStart, headerSize - auxData.size)
+        val plainSamples = ByteArray(sampleCount * sampleSize) { ((it * 19 + 5) and 0xFF).toByte() }
+        val encSamples = ByteArray(plainSamples.size)
+        val cipher = javax.crypto.Cipher.getInstance("AES/CTR/NoPadding")
+        val secretKey = javax.crypto.spec.SecretKeySpec(key, "AES")
+        val sampleIv = ByteArray(16).also { iv.copyInto(it, 0, 0, 8) }
+        for (i in 0 until sampleCount) {
+            val off = i * sampleSize
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, secretKey, javax.crypto.spec.IvParameterSpec(sampleIv))
+            cipher.doFinal(plainSamples, off, sampleSize, encSamples, off)
+        }
+        val trailingPadLen = (totalSize - header.size - 8 - encSamples.size).coerceAtLeast(0)
+        val mdat = be32(encSamples.size + trailingPadLen + 8) + "mdat".toByteArray() + encSamples + ByteArray(trailingPadLen) { 0x44 }
+        val fullEncrypted = header + mdat
+        val prepared = MediaCrypto.prepare(header, key)
+        val fullPlain = prepared.header + (be32(encSamples.size + trailingPadLen + 8) + "mdat".toByteArray() + plainSamples + ByteArray(trailingPadLen) { 0x44 })
+        return Triple(fullEncrypted, fullPlain, key)
+    }
+
+    @Test fun warmUsesSingleRttMatchesPrepareFingerprintAndZeroDecryptReads() {
+        val (encrypted, expectedPlain, key) = encryptedLargeMp4(moovExtraPadding = 0, totalSize = 2 * 1024 * 1024)
+        val warmRanges = mutableListOf<String>()
+        val mainRanges = mutableListOf<String>()
+        val warmHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val range = requireNotNull(req.header("Range")).removePrefix("bytes=").split('-').map(String::toInt)
+            warmRanges += "${range[0]}-${range[1]}"
+            val end = minOf(range[1], encrypted.lastIndex)
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(206).message("ok")
+                .header("Content-Range", "bytes ${range[0]}-$end/${encrypted.size}")
+                .body(encrypted.copyOfRange(range[0], end + 1).toResponseBody()).build()
+        }.build()
+        val mainHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val range = requireNotNull(req.header("Range")).removePrefix("bytes=").split('-').map(String::toInt)
+            mainRanges += "${range[0]}-${range[1]}"
+            val end = minOf(range[1], encrypted.lastIndex)
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(206).message("ok")
+                .header("Content-Range", "bytes ${range[0]}-$end/${encrypted.size}")
+                .body(encrypted.copyOfRange(range[0], end + 1).toResponseBody()).build()
+        }.build()
+
+        val dir = Files.createTempDirectory("hongguotv-warm-parity").toFile()
+        val cache = PlaybackCache(dir, 16 * 1024 * 1024)
+        try {
+            // 1. warm(warmHttp) takes exactly 1 RTT on warmHttp (0 on mainHttp), stages 1280 KB into cache,
+            // and serves initial 256 KB + 1 MB reads from RAM with 0 RTT and 0 extra decrypt.
+            RemoteVideo(mainHttp, StreamInfo("https://example.test/enc-a", key, "1080P"), cache, "ep:enc").use { warmed ->
+                warmed.warm(warmHttp)
+                assertEquals(listOf("0-1310719"), warmRanges)
+                assertTrue(mainRanges.isEmpty())
+                assertEquals(1280L * 1024L, warmed.cachedPrefixEnd())
+
+                val t0 = System.nanoTime()
+                val first256k = warmed.read(0, 256 * 1024)
+                val next1m = warmed.read(256 * 1024L, 1024 * 1024)
+                val readMs = (System.nanoTime() - t0) / 1_000_000.0
+                assertArrayEquals(expectedPlain.copyOfRange(0, 256 * 1024), first256k)
+                assertArrayEquals(expectedPlain.copyOfRange(256 * 1024, 1280 * 1024), next1m)
+                assertTrue("Expected 0 HTTP reads on mainHttp for warmed 1280 KB prefix", mainRanges.isEmpty())
+                assertEquals(1, warmRanges.size)
+                println("BENCH|zero-pause|warm_1rtt_0decrypt_read_1280kb|warmRtts=${warmRanges.size}|readMs=${String.format(java.util.Locale.US, "%.3f", readMs)}")
+
+                // Active reads beyond warmed prefix use mainHttp (repository.http), not warmHttp.
+                val tail = warmed.read(1280 * 1024L, 64 * 1024)
+                assertArrayEquals(expectedPlain.copyOfRange(1280 * 1024, 1280 * 1024 + 64 * 1024), tail)
+                assertEquals(listOf("1310720-1376255"), mainRanges)
+                assertEquals(1, warmRanges.size)
+            }
+
+            // 2. prepare() on the same MP4 (different signed URL) computes the EXACT SAME fingerprint/cacheKey
+            // and hits the warm()-staged PlaybackCache with 0 extra network bytes beyond prepare()!
+            mainRanges.clear()
+            RemoteVideo(mainHttp, StreamInfo("https://example.test/enc-b?token=2", key, "1080P"), cache, "ep:enc").use { prepared ->
+                prepared.prepare()
+                assertEquals(listOf("0-262143"), mainRanges)
+                // Fingerprint parity proven: cachedPrefixEnd() immediately sees the full 1280 KB + 64 KB staged by warm()!
+                assertEquals(1280L * 1024L + 64 * 1024L, prepared.cachedPrefixEnd())
+                assertArrayEquals(expectedPlain.copyOfRange(512 * 1024, 512 * 1024 + 65536), prepared.read(512 * 1024L, 65536))
+                assertEquals(1, mainRanges.size)
+            }
+        } finally {
+            cache.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun moovOver256KbRetainsHeaderBytesAndFrontierReadPrefixSavesHalfBytes() {
+        // 1. moov > 256 KB (~384 KB header): prepare() retains all header bytes in RAM with 0 redundant fetches.
+        val (encryptedBigMoov, plainBigMoov, key) = encryptedLargeMp4(moovExtraPadding = 384 * 1024, totalSize = 2_400_000)
+        val headerEnd = MediaCrypto.headerEnd(encryptedBigMoov, encryptedBigMoov.size.toLong())
+        assertTrue("Expected moov > 256 KB, got $headerEnd", headerEnd > 384 * 1024)
+        var bytesFetched = 0L
+        val bigMoovHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val range = requireNotNull(req.header("Range")).removePrefix("bytes=").split('-').map(String::toInt)
+            val end = minOf(range[1], encryptedBigMoov.lastIndex)
+            val slice = encryptedBigMoov.copyOfRange(range[0], end + 1)
+            bytesFetched += slice.size
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(206).message("ok")
+                .header("Content-Range", "bytes ${range[0]}-$end/${encryptedBigMoov.size}")
+                .body(slice.toResponseBody()).build()
+        }.build()
+        RemoteVideo(bigMoovHttp, StreamInfo("https://example.test/big-moov", key, "1080P")).use { video ->
+            video.prepare()
+            val afterPrepareBytes = bytesFetched
+            assertEquals(headerEnd.toLong(), afterPrepareBytes)
+            // Reading the bytes between 256 KB and headerEnd must fetch 0 redundant bytes!
+            val extraLen = headerEnd - 256 * 1024
+            assertArrayEquals(plainBigMoov.copyOfRange(256 * 1024, headerEnd), video.read(256 * 1024L, extraLen))
+            assertEquals("moov > 256 KB must incur 0 redundant HTTP bytes", afterPrepareBytes, bytesFetched)
+            println("BENCH|zero-pause|moov_gt_256kb|headerEnd=$headerEnd|redundantBytes=${bytesFetched - afterPrepareBytes}")
+        }
+
+        // 2. Partial cache frontier: 512 KB cached at [1280 KB, 1792 KB), then read(1280 KB, 1 MB) fetches only 512 KB (-50%).
+        val data = largeVideo("red", totalBytes = 2_600_000)
+        val frontierRanges = mutableListOf<String>()
+        var frontierHttpBytes = 0L
+        val frontierHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val range = requireNotNull(req.header("Range")).removePrefix("bytes=").split('-').map(String::toInt)
+            val end = minOf(range[1], data.lastIndex)
+            val slice = data.copyOfRange(range[0], end + 1)
+            frontierRanges += "${range[0]}-$end"
+            frontierHttpBytes += slice.size
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(206).message("ok")
+                .header("Content-Range", "bytes ${range[0]}-$end/${data.size}")
+                .body(slice.toResponseBody()).build()
+        }.build()
+        val dir = Files.createTempDirectory("hongguotv-frontier-test").toFile()
+        val cache = PlaybackCache(dir, 16 * 1024 * 1024)
+        try {
+            RemoteVideo(frontierHttp, StreamInfo("https://example.test/frontier", null, "1080P"), cache, "ep:frontier").use { video ->
+                video.warm()
+                // Seed a 512 KB partial frontier right after the 1280 KB warm prefix via warmAhead(maxBytes = 512 KB).
+                video.warmAhead(frontierHttp, maxBytes = 512 * 1024L, paceMs = 0L)
+                assertEquals(1280L * 1024L + 512L * 1024L, video.cachedPrefixEnd())
+
+                frontierHttpBytes = 0L
+                frontierRanges.clear()
+                val chunk = video.read(1280L * 1024L, 1024 * 1024)
+                assertArrayEquals(data.copyOfRange(1280 * 1024, 1280 * 1024 + 1024 * 1024), chunk)
+                assertEquals(512L * 1024L, frontierHttpBytes)
+                assertEquals(listOf("${1280 * 1024 + 512 * 1024}-${1280 * 1024 + 1024 * 1024 - 1}"), frontierRanges)
+                println("BENCH|zero-pause|frontier_read_1mb|fetchedBytes=$frontierHttpBytes|savedPct=50.0")
+            }
+        } finally {
+            cache.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun closeAsyncReturnsSubMillisecondAndCancelsInFlight403Refresh() {
+        val red = video("red")
+        val refreshStarted = CountDownLatch(1)
+        val releaseServer = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/refresh") { exchange ->
+            refreshStarted.countDown()
+            releaseServer.await(5, TimeUnit.SECONDS)
+            runCatching { exchange.close() }
+        }
+        server.start()
+        val refreshClient = OkHttpClient()
+        val mediaHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val range = requireNotNull(req.header("Range")).removePrefix("bytes=").split('-').map(String::toInt)
+            val resp = Response.Builder().request(req).protocol(Protocol.HTTP_1_1).message("test")
+            if (range[0] > 0) {
+                resp.code(403).body(byteArrayOf().toResponseBody()).build()
+            } else {
+                val end = minOf(range[1], red.lastIndex)
+                resp.code(206).header("Content-Range", "bytes ${range[0]}-$end/${red.size}")
+                    .body(red.copyOfRange(range[0], end + 1).toResponseBody()).build()
+            }
+        }.build()
+        val closeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            val remote = RemoteVideo(
+                mediaHttp,
+                StreamInfo("https://example.test/expired", null, "1080P"),
+                refreshStream = {
+                    val req = Request.Builder().url("http://127.0.0.1:${server.address.port}/refresh").build()
+                    RequestScope.execute(refreshClient.newCall(req)) {
+                        StreamInfo("https://example.test/never", null, "1080P")
+                    }
+                },
+            )
+            remote.prepare()
+            val readError = AtomicReference<Throwable?>()
+            val worker = Thread {
+                try {
+                    remote.read(300_000, 128)
+                } catch (t: Throwable) {
+                    readError.set(t)
+                }
+            }
+            worker.start()
+            assertTrue(refreshStarted.await(5, TimeUnit.SECONDS))
+
+            val t0 = System.nanoTime()
+            remote.closeAsync(closeExecutor)
+            val closeReturnMs = (System.nanoTime() - t0) / 1_000_000.0
+            assertTrue("closeAsync() must return non-blocking (< 5ms, target < 1ms), took ${closeReturnMs}ms", closeReturnMs < 5.0)
+            println("BENCH|zero-pause|close_async_return|returnMs=${String.format(java.util.Locale.US, "%.3f", closeReturnMs)}")
+
+            worker.join(3_000L)
+            assertFalse("In-flight 403 refreshStream must abort promptly on closeAsync()", worker.isAlive)
+            assertTrue("Expected IOException from cancelled refresh, got ${readError.get()}", readError.get() is IOException)
+
+            // Verify ContentRepository default OkHttp pool & dispatcher config for concurrent switching.
+            val repo = ContentRepository()
+            assertEquals(64, repo.http.dispatcher.maxRequests)
+            assertEquals(12, repo.http.dispatcher.maxRequestsPerHost)
+        } finally {
+            releaseServer.countDown()
+            closeExecutor.shutdownNow()
+            server.stop(0)
+            refreshClient.connectionPool.evictAll()
+            refreshClient.dispatcher.executorService.shutdownNow()
+        }
+    }
 }

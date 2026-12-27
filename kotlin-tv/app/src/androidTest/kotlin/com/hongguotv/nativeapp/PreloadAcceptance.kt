@@ -64,8 +64,19 @@ class PreloadAcceptance: Instrumentation() {
     }
     /** A fresh RemoteVideo is closed before it has ever supplied samples to Media3. */
     private fun failedPreparationIsDiscarded(p: ExoPlayer,manager: DefaultPreloadManager,next: MediaItem,type: String) {
-        val info=ui { requireNotNull(preparedVideo()).info }
-        val key=ui { field("prefetchedFor").get(activity) as String }
+        val info=ui {
+            preparedVideo()?.info ?: run {
+                val tag=requireNotNull(next.localConfiguration?.tag)
+                val remote=tag.javaClass.getDeclaredField("remote").apply { isAccessible=true }.get(tag) as RemoteVideo
+                remote.info
+            }
+        }
+        val key=ui {
+            (field("prefetchedFor").get(activity) as String).ifBlank {
+                val tag=requireNotNull(next.localConfiguration?.tag)
+                tag.javaClass.getDeclaredField("preloadKey").apply { isAccessible=true }.get(tag) as String
+            }
+        }
         val previous=ui { p.currentMediaItem!!.mediaId }
         ui { p.pause() }
         val http=OkHttpClient.Builder().connectTimeout(10,TimeUnit.SECONDS).readTimeout(20,TimeUnit.SECONDS).callTimeout(30,TimeUnit.SECONDS).build()
@@ -154,38 +165,44 @@ class PreloadAcceptance: Instrumentation() {
                 }) }
                 repeat(2) { round ->
                     val previousFormat=ui { videoDescription(p) }
-                    ui { p.seekTo((p.duration-25_000).coerceAtLeast(0)); p.play() }
+                    if(completed==null) ui { p.seekTo((p.duration-25_000).coerceAtLeast(0)); p.play() }
                     await("official next-episode sample buffer") { completed!=null }
                     val next=completed!!
                     val source=ui { manager.getMediaSource(next) } as? PreloadMediaSource ?: error("No reusable Media3 source")
-                    check(ui { manager.sourceCount==1 && p.isPlaying }) { "Preloading owns more than the next item or interrupts current playback" }
+                    check(ui { manager.sourceCount==1 && p.isPlaying && p.mediaItemCount>=p.currentMediaItemIndex+2 }) { "Preloading owns more than the next item, missed Stage-2 playlist promotion, or interrupted current playback" }
                     snapshot("$type-buffered-$round")
-                    var endedAt=0L; var renderedAt=0L
+                    var transitionedAt=0L; var transitionReason=-1; var sawEnded=false
                     val listener=object: Player.Listener {
-                        override fun onPlaybackStateChanged(state: Int) { if(state==Player.STATE_ENDED) endedAt=SystemClock.elapsedRealtime() }
-                        override fun onRenderedFirstFrame() { if(p.currentMediaItem?.mediaId==next.mediaId) renderedAt=SystemClock.elapsedRealtime() }
+                        override fun onMediaItemTransition(mediaItem: MediaItem?,reason: Int) {
+                            if(mediaItem?.mediaId==next.mediaId) {
+                                transitionedAt=SystemClock.elapsedRealtime()
+                                transitionReason=reason
+                            }
+                        }
+                        override fun onPlaybackStateChanged(state: Int) { if(state==Player.STATE_ENDED) sawEnded=true }
                     }
                     ui { p.addListener(listener); p.seekTo((p.duration-1000).coerceAtLeast(0)) }
-                    await("automatic next episode frame") { renderedAt>0 && p.currentMediaItem?.mediaId==next.mediaId && p.isPlaying && p.videoSize.width>0 }
-                    check(endedAt>0 && renderedAt>=endedAt) { "Missing actual episode-end timestamp" }
+                    await("gapless automatic next episode transition") { transitionedAt>0 && p.currentMediaItem?.mediaId==next.mediaId && p.isPlaying && p.videoSize.width>0 }
+                    check(transitionReason==Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) { "Expected gapless REASON_AUTO transition, got $transitionReason" }
+                    check(!sawEnded) { "Gapless live playlist transition should not hit STATE_ENDED" }
                     // Observe Media3's actual handoff flag, so preparing a fresh source cannot pass.
                     check(ui { source.javaClass.getDeclaredField("onUsedByPlayerNotified").apply { isAccessible=true }.getBoolean(source) }) { "Next episode discarded the preloaded MediaSource" }
                     check(ui { player()===p && manager.sourceCount==0 }) { "Handoff leaks the preload holder or rebuilds the player" }
-                    report.append("PASS $type round ${round+1}: real samples prebuffered, one next source, automatic handoff reused source/player; end-to-first-frame=${renderedAt-endedAt}ms; $previousFormat -> ${ui { videoDescription(p) }}\n")
+                    report.append("PASS $type round ${round+1}: real samples prebuffered and promoted to live playlist, gapless REASON_AUTO reused source/player (0 STATE_ENDED); $previousFormat -> ${ui { videoDescription(p) }}\n")
                     ui { p.removeListener(listener) }; completed=null
                     key(KeyEvent.KEYCODE_MEDIA_PAUSE); check(ui { !p.playWhenReady }); key(KeyEvent.KEYCODE_MEDIA_PLAY)
                     await("resume") { p.isPlaying }
                 }
-                ui { p.seekTo((p.duration-25_000).coerceAtLeast(0)) }
+                if(completed==null) ui { p.seekTo((p.duration-25_000).coerceAtLeast(0)) }
                 await("next buffer before injected failure") { completed!=null }
                 val failureTarget=completed!!
                 completed=null
                 failedPreparationIsDiscarded(p,manager,failureTarget,type)
                 completed=null
-                ui { p.seekTo((p.duration-25_000).coerceAtLeast(0)) }
+                if(completed==null) ui { p.seekTo((p.duration-25_000).coerceAtLeast(0)) }
                 await("next buffer before cancellation") { completed!=null }
                 ui { activity.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) }
-                check(ui { manager.sourceCount==0 && p.isPlaying }) { "Low-memory cancellation retained next source or stopped current playback" }
+                check(ui { manager.sourceCount==0 && p.isPlaying && p.mediaItemCount==1 }) { "Low-memory cancellation retained next source/playlist item or stopped current playback" }
                 key(KeyEvent.KEYCODE_HOME)
                 await("background release") { manager()==null }
                 check(ui { !p.isPlaying && manager.sourceCount==0 })

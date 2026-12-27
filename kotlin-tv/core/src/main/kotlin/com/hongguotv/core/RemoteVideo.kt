@@ -7,6 +7,7 @@ import okhttp3.Request
 import java.io.Closeable
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.Executor
 
 /** One playback stream. No listening socket or local HTTP service. */
 class RemoteVideo(
@@ -18,6 +19,7 @@ class RemoteVideo(
 ): Closeable {
     @Volatile private var closed=false
     private val calls=mutableSetOf<Call>()
+    private val refreshScope=RequestScope()
     private var candidates=initialInfo.candidates()
     private var candidateIndex=0
     private var refreshedOn403=false
@@ -28,18 +30,30 @@ class RemoteVideo(
         private set
     companion object {
         private val CONTENT_RANGE = Regex("bytes (\\d+)-(\\d+)/(\\d+)")
+        private const val FINGERPRINT_PREFIX_BYTES = 256 * 1024
+        private const val INITIAL_PREPARE_BYTES = 256 * 1024
+        private const val WARM_INITIAL_BYTES = 1280 * 1024
+        private const val WARM_MAX_BYTES = 2 * 1024 * 1024
+        private const val WARM_AHEAD_CHUNK_BYTES = 1024 * 1024L
     }
     data class Range(val bytes: ByteArray,val total: Long)
     @Volatile var total: Long=0; private set
-    @Volatile private var prefix=byteArrayOf()
+    @Volatile private var decryptedPrefix=byteArrayOf()
+    private var prefixStaged=false
     private fun currentCandidate() = candidates[candidateIndex]
-    private fun resetPrepared() { preparedState=null; resolvedCacheKey=null; total=0; prefix=byteArrayOf() }
-    /** Prefix identity for one MP4 resource, not a checksum of the whole file. */
-    private fun fingerprint(prepared: MediaCrypto.Prepared): String {
+    private fun resetPrepared() {
+        preparedState=null
+        resolvedCacheKey=null
+        total=0
+        decryptedPrefix=byteArrayOf()
+        prefixStaged=false
+    }
+    /** Prefix identity for one MP4 resource (always first 256 KB of decrypted prefix), not a checksum of the whole file. */
+    private fun fingerprint(prepared: MediaCrypto.Prepared, plain: ByteArray): String {
         val hash=MessageDigest.getInstance("SHA-256")
         hash.update(le64(total))
         hash.update(prepared.header)
-        hash.update(MediaCrypto.decrypt(prefix,0,currentCandidate().key,prepared))
+        hash.update(plain,0,minOf(plain.size,FINGERPRINT_PREFIX_BYTES))
         return hash.digest().hex()
     }
     fun cachedPrefixEnd(): Long = resolvedCacheKey?.let { cache?.contiguousEnd(it) } ?: 0L
@@ -70,13 +84,19 @@ class RemoteVideo(
                 offset = already
                 if (offset >= end) break
             }
-            val len = minOf(512 * 1024L, end - offset).toInt()
+            val len = minOf(WARM_AHEAD_CHUNK_BYTES, end - offset).toInt()
             val raw = executeRange(warmHttp, snap.candidate.url, offset, offset + len - 1, snap.total).bytes
             val decrypted = MediaCrypto.decrypt(raw, offset, snap.candidate.key, snap.prepared, inPlace = true)
             targetCache.write(snap.resolvedKey, offset, decrypted)
             offset += len
             if (paceMs > 0L && offset < end && !closed) {
-                Thread.sleep(paceMs)
+                try {
+                    Thread.sleep(paceMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+                if (closed) return false
             }
         }
         return targetCache.contiguousEnd(snap.resolvedKey) >= snap.total
@@ -133,31 +153,58 @@ class RemoteVideo(
             synchronized(calls) { calls -= call }
         }
     }
-    private fun range(start: Long,end: Long): Range {
-        if(closed) throw IOException("播放请求已取消")
-        require(start>=0 && end>=start && end-start<8*1024*1024)
-        val url=currentCandidate().url
-        val request=rangeRequest(url,start,end)
-        return NetworkRetry.execute(request) { executeRange(http,url,start,end,total,request) }
+    private fun rangeWith(client: OkHttpClient, start: Long, end: Long): Range {
+        if (closed) throw IOException("播放请求已取消")
+        require(start >= 0 && end >= start && end - start < 8 * 1024 * 1024)
+        val url = currentCandidate().url
+        val request = rangeRequest(url, start, end)
+        return NetworkRetry.execute(request) { executeRange(client, url, start, end, total, request) }
     }
-    @Synchronized fun prepare(): RemoteVideo {
+    private fun range(start: Long,end: Long): Range = rangeWith(http,start,end)
+    @Synchronized fun prepare(): RemoteVideo = prepareWith(http,INITIAL_PREPARE_BYTES,stageToCache=false)
+    @Synchronized private fun prepareWith(
+        client: OkHttpClient,
+        initialFetchBytes: Int,
+        stageToCache: Boolean,
+    ): RemoteVideo {
         preparedState?.let { return this }
         var failure: IOException?=null
         while(candidateIndex<candidates.size) {
             try {
                 resetPrepared()
-                val first=range(0,256*1024-1); total=first.total; prefix=first.bytes
-                val end=MediaCrypto.headerEnd(first.bytes,total)
-                val header=if(end>first.bytes.size) first.bytes+range(first.bytes.size.toLong(),end-1L).bytes else first.bytes.copyOf(end)
-                val next=MediaCrypto.prepare(header,currentCandidate().key)
+                val first=rangeWith(client,0,initialFetchBytes.toLong()-1L); total=first.total
+                val headerEnd=MediaCrypto.headerEnd(first.bytes,total)
+                val desiredEnd=if(stageToCache) {
+                    val warmTarget=minOf(
+                        total,
+                        minOf(WARM_MAX_BYTES.toLong(),maxOf(WARM_INITIAL_BYTES.toLong(),headerEnd.toLong()+1024*1024L)),
+                    ).toInt()
+                    maxOf(headerEnd,warmTarget)
+                } else {
+                    maxOf(first.bytes.size,headerEnd)
+                }
+                val rawPrefix=if(desiredEnd>first.bytes.size) {
+                    first.bytes+rangeWith(client,first.bytes.size.toLong(),desiredEnd.toLong()-1L).bytes
+                } else {
+                    first.bytes
+                }
+                val headerBytes=if(headerEnd==rawPrefix.size) rawPrefix else rawPrefix.copyOf(headerEnd)
+                val next=MediaCrypto.prepare(headerBytes,currentCandidate().key)
                 if(next.samples.any { it.end>total }) throw IOException("视频样本超出资源大小")
-                val nextFingerprint=fingerprint(next)
+                val plain=MediaCrypto.decrypt(rawPrefix,0,currentCandidate().key,next,inPlace=true)
+                val nextFingerprint=fingerprint(next,plain)
                 // The extractor already holds byte offsets from the original MP4.
                 // A different encoding needs a fresh player source and a time seek.
                 if(resourceFingerprint!=null && resourceFingerprint!=nextFingerprint) throw IOException("视频资源已变化，请重新获取播放地址")
                 resourceFingerprint=nextFingerprint
                 preparedState=next
-                resolvedCacheKey=cacheKey.takeIf { it.isNotBlank() }?.let { "$it:mp4-v1:$nextFingerprint" }
+                decryptedPrefix=plain
+                val rKey=cacheKey.takeIf { it.isNotBlank() }?.let { "$it:mp4-v1:$nextFingerprint" }
+                resolvedCacheKey=rKey
+                if(stageToCache && rKey!=null) {
+                    cache?.writeAsync(rKey,0,plain)
+                    prefixStaged=true
+                }
                 return this
             } catch(e: Exception) {
                 if(closed) throw IOException("播放请求已取消",e)
@@ -170,28 +217,75 @@ class RemoteVideo(
         }
         throw failure ?: IOException("没有可用播放地址")
     }
-    /** Bounded warm-up aligned with VideoDataSource's 256 KB moov + 1 MB sequential chunk boundaries. */
-    @Synchronized fun warm(): RemoteVideo {
-        prepare()
-        val size=minOf(total,1280*1024L).toInt()
-        if(prefix.size<size) prefix=prefix+range(prefix.size.toLong(),size-1L).bytes
+    /** 1-RTT bounded warm-up aligned with VideoDataSource's 256 KB moov + 1 MB sequential chunk boundaries. */
+    @Synchronized fun warm(warmHttp: OkHttpClient = http): RemoteVideo {
+        if(preparedState==null) return prepareWith(warmHttp,WARM_INITIAL_BYTES,stageToCache=true)
+        val prepared=preparedState ?: return this
+        val warmTarget=minOf(
+            total,
+            minOf(WARM_MAX_BYTES.toLong(),maxOf(WARM_INITIAL_BYTES.toLong(),prepared.header.size.toLong()+1024*1024L)),
+        ).toInt()
+        if(decryptedPrefix.size<warmTarget) {
+            val tailStart=decryptedPrefix.size.toLong()
+            val tailRaw=rangeWith(warmHttp,tailStart,warmTarget.toLong()-1L).bytes
+            val tailPlain=MediaCrypto.decrypt(tailRaw,tailStart,currentCandidate().key,prepared,inPlace=true)
+            decryptedPrefix=decryptedPrefix+tailPlain
+        }
+        if(!prefixStaged) {
+            resolvedCacheKey?.let { key -> cache?.writeAsync(key,0,decryptedPrefix) }
+            prefixStaged=true
+        }
         return this
     }
     private fun readCurrent(start: Long,length: Int): ByteArray {
         if(start>=total) return byteArrayOf()
+        val end=minOf(total,start+length)
+        val totalLen=(end-start).toInt()
         val key=resolvedCacheKey
-        if(key!=null) cache?.read(key,start,length)?.let { return it }
-        val cached=prefix; val end=minOf(total,start+length)
-        val available=(minOf(end,cached.size.toLong())-start).coerceAtLeast(0).toInt()
-        val raw=if(available==0) {
-            range(start,end-1).bytes
-        } else {
-            val first=cached.copyOfRange(start.toInt(),start.toInt()+available)
-            if(start+available<end) first+range(start+available,end-1).bytes else first
+        val ram=decryptedPrefix
+
+        var cursor=start
+        var ramSlice: ByteArray?=null
+        if(cursor<ram.size.toLong()) {
+            val take=(minOf(end,ram.size.toLong())-cursor).toInt()
+            ramSlice=ram.copyOfRange(cursor.toInt(),cursor.toInt()+take)
+            cursor+=take
+            if(cursor==end) {
+                if(key!=null && !prefixStaged) cache?.writeAsync(key,start,ramSlice)
+                return ramSlice
+            }
         }
-        return MediaCrypto.decrypt(raw,start,currentCandidate().key,preparedState ?: throw IOException("视频尚未准备完成"),inPlace=true).also {
-            if(key!=null) cache?.writeAsync(key,start,it)
+
+        val cacheSlice=if(key!=null) cache?.readPrefix(key,cursor,(end-cursor).toInt()) else null
+        if(cacheSlice!=null && cacheSlice.isNotEmpty()) {
+            cursor+=cacheSlice.size
         }
+
+        val tailSlice=if(cursor<end) {
+            val prepared=preparedState ?: throw IOException("视频尚未准备完成")
+            val raw=range(cursor,end-1).bytes
+            MediaCrypto.decrypt(raw,cursor,currentCandidate().key,prepared,inPlace=true).also {
+                if(key!=null) cache?.writeAsync(key,cursor,it)
+            }
+        } else null
+
+        if(ramSlice==null && tailSlice==null) return cacheSlice ?: byteArrayOf()
+        if(ramSlice==null && cacheSlice==null) return tailSlice ?: byteArrayOf()
+        val out=ByteArray(totalLen)
+        var off=0
+        if(ramSlice!=null) {
+            ramSlice.copyInto(out,off)
+            off+=ramSlice.size
+            if(key!=null && !prefixStaged) cache?.writeAsync(key,start,ramSlice)
+        }
+        if(cacheSlice!=null) {
+            cacheSlice.copyInto(out,off)
+            off+=cacheSlice.size
+        }
+        if(tailSlice!=null) {
+            tailSlice.copyInto(out,off)
+        }
+        return out
     }
     private fun canSwitchAfter(error: IOException): Boolean {
         if(closed || Thread.currentThread().isInterrupted) return false
@@ -203,8 +297,15 @@ class RemoteVideo(
         if(closed || Thread.currentThread().isInterrupted) return false
         if(refreshedOn403 || refreshStream==null) return false
         if(error !is HttpStatusException || error.status!=403) return false
+        RequestScope.ensureActive()
         refreshedOn403=true
-        val fresh=try { refreshStream.invoke() } catch(_: Exception) { RequestScope.ensureActive(); return false }
+        val fresh=try {
+            refreshScope.run { refreshStream.invoke() }
+        } catch(_: Exception) {
+            if(closed) throw IOException("播放请求已取消")
+            RequestScope.ensureActive()
+            return false
+        }
         val nextCandidates=fresh.candidates()
         if(nextCandidates.isEmpty()) return false
         candidates=nextCandidates
@@ -246,8 +347,25 @@ class RemoteVideo(
     override fun close() {
         val active=synchronized(calls) {
             closed=true
+            decryptedPrefix=byteArrayOf()
             calls.toList().also { calls.clear() }
         }
+        refreshScope.cancel()
         active.forEach { it.cancel() }
+    }
+
+    fun closeAsync(executor: Executor) {
+        val active=synchronized(calls) {
+            closed=true
+            decryptedPrefix=byteArrayOf()
+            calls.toList().also { calls.clear() }
+        }
+        refreshScope.cancelAsync(executor)
+        if(active.isEmpty()) return
+        try {
+            executor.execute { active.forEach { runCatching { it.cancel() } } }
+        } catch(_: Exception) {
+            active.forEach { runCatching { it.cancel() } }
+        }
     }
 }

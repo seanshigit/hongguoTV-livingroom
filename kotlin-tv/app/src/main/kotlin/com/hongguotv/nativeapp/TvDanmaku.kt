@@ -212,6 +212,11 @@ class TvDanmaku(
     /** Instant notification from MainActivity Player.Listener (runs on UI thread). */
     fun notifyPlayerStateChanged(discontinuity: Boolean = false) {
         if (!active || destroyed) return
+        val next = identity()
+        if (next != key) {
+            reset()
+            key = next
+        }
         pushPlayerSample(discontinuity = discontinuity, forceRespawn = false)
         if (discontinuity) {
             main.removeCallbacks(tick)

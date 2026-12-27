@@ -36,6 +36,8 @@ class PlaybackDeviceSession(
 ) {
     companion object {
         val shared = PlaybackDeviceSession()
+        private const val MAX_PREWARMED = 2
+        private val PREWARM_TTL_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(90)
     }
 
     internal data class Profile(val values: Map<String, String>, val cookie: String)
@@ -44,28 +46,44 @@ class PlaybackDeviceSession(
     private var ready: Profile? = null
     private val refreshNanos = java.util.ArrayDeque<Long>()
     private val prewarmLock = Any()
-    private var prewarmed: Pair<Long, Profile>? = null
+    private val prewarmed = java.util.ArrayDeque<Pair<Long, Profile>>(MAX_PREWARMED)
     private var prewarming = false
 
+    private fun prunePrewarmedLocked(now: Long) {
+        while (prewarmed.isNotEmpty() && now - prewarmed.first.first !in 0..PREWARM_TTL_NANOS) {
+            prewarmed.removeFirst()
+        }
+    }
+
     /**
-     * Pre-registers one fresh one-time anonymous identity off the playback critical path
-     * so the next episode's [freshProfile] returns in 0ms without reusing any prior identity.
+     * Pre-registers up to 2 fresh one-time anonymous identities off the playback critical path
+     * so subsequent [freshProfile] calls return in 0ms without reusing any prior identity.
      */
     fun prewarmFreshProfile(http: OkHttpClient) {
         synchronized(prewarmLock) {
             if (prewarming) return
-            val existing = prewarmed
-            val now = clockNanos()
-            if (existing != null && now - existing.first in 0..java.util.concurrent.TimeUnit.SECONDS.toNanos(90)) return
-            prewarmed = null
+            prunePrewarmedLocked(clockNanos())
+            if (prewarmed.size >= MAX_PREWARMED) return
             prewarming = true
         }
-        val registered = runCatching { registerFresh(http) }.getOrNull()
-        synchronized(prewarmLock) {
-            prewarming = false
-            if (registered != null && prewarmed == null) {
-                prewarmed = clockNanos() to registered
+        try {
+            while (true) {
+                val needed = synchronized(prewarmLock) {
+                    prunePrewarmedLocked(clockNanos())
+                    prewarmed.size < MAX_PREWARMED
+                }
+                if (!needed) break
+                val registered = runCatching { registerFresh(http) }.getOrNull() ?: break
+                synchronized(prewarmLock) {
+                    val now = clockNanos()
+                    prunePrewarmedLocked(now)
+                    if (prewarmed.size < MAX_PREWARMED) {
+                        prewarmed.addLast(now to registered)
+                    }
+                }
             }
+        } finally {
+            synchronized(prewarmLock) { prewarming = false }
         }
     }
 
@@ -99,10 +117,8 @@ class PlaybackDeviceSession(
     internal fun freshProfile(http: OkHttpClient): Profile {
         if (Thread.currentThread().isInterrupted) throw InterruptedIOException("播放请求已取消")
         val cached = synchronized(prewarmLock) {
-            val slot = prewarmed
-            prewarmed = null
-            val now = clockNanos()
-            if (slot != null && now - slot.first in 0..java.util.concurrent.TimeUnit.SECONDS.toNanos(90)) slot.second else null
+            prunePrewarmedLocked(clockNanos())
+            if (prewarmed.isNotEmpty()) prewarmed.removeFirst().second else null
         }
         if (cached != null) return cached
         return registerFresh(http)

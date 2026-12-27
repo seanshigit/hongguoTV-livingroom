@@ -139,12 +139,23 @@ class PlaybackCache internal constructor(
         evicted.forEach { it.delete() }
     }
 
-    fun read(key: String, start: Long, length: Int): ByteArray? {
+    fun read(key: String, start: Long, length: Int): ByteArray? =
+        readRange(key, start, length, allowPartial = false)
+
+    /**
+     * Reads the longest contiguous cached prefix starting at [start] up to [maxLength] bytes,
+     * returning null if byte [start] itself is not cached or cannot be read.
+     */
+    fun readPrefix(key: String, start: Long, maxLength: Int): ByteArray? =
+        readRange(key, start, maxLength, allowPartial = true)
+
+    private fun readRange(key: String, start: Long, length: Int, allowPartial: Boolean): ByteArray? {
         require(start >= 0 && length > 0)
-        val requestedEnd = start + length
-        if (requestedEnd < start) return null
+        if (!allowPartial && start > Long.MAX_VALUE - length) return null
+        val requestedEnd = if (start > Long.MAX_VALUE - length) Long.MAX_VALUE else start + length
         val hash = keyHash(key)
         val plan = ArrayList<ReadSlice>(4)
+        var plannedLength = 0
 
         var initEvicted: List<File> = emptyList()
         try {
@@ -176,7 +187,9 @@ class PlaybackCache internal constructor(
                     }
                     if (bestPending != null && (bestDisk == null || bestPending.end >= bestDisk.end)) {
                         val chunk = minOf(requestedEnd, bestPending.end) - cursor
-                        if (chunk <= 0 || chunk > Int.MAX_VALUE) return null
+                        if (chunk <= 0 || chunk > Int.MAX_VALUE) {
+                            if (allowPartial && outputOffset > 0) break else return null
+                        }
                         plan += ReadSlice(
                             entry = null,
                             pendingBytes = bestPending.bytes,
@@ -187,9 +200,14 @@ class PlaybackCache internal constructor(
                         cursor += chunk
                         outputOffset += chunk.toInt()
                     } else {
-                        val chosen = bestDisk ?: return null
+                        val chosen = bestDisk
+                        if (chosen == null) {
+                            if (allowPartial && outputOffset > 0) break else return null
+                        }
                         val chunk = minOf(requestedEnd, chosen.end) - cursor
-                        if (chunk <= 0 || chunk > Int.MAX_VALUE || chosen.end - chosen.start > chosen.sizeBytes) return null
+                        if (chunk <= 0 || chunk > Int.MAX_VALUE || chosen.end - chosen.start > chosen.sizeBytes) {
+                            if (allowPartial && outputOffset > 0) break else return null
+                        }
                         plan += ReadSlice(
                             entry = chosen,
                             pendingBytes = null,
@@ -201,6 +219,8 @@ class PlaybackCache internal constructor(
                         outputOffset += chunk.toInt()
                     }
                 }
+                if (outputOffset <= 0) return null
+                plannedLength = outputOffset
                 for (i in plan.indices) {
                     plan[i].entry?.let { byName[it.name] }
                 }
@@ -209,7 +229,7 @@ class PlaybackCache internal constructor(
             initEvicted.forEach { it.delete() }
         }
 
-        val result = ByteArray(length)
+        val result = ByteArray(plannedLength)
         for (i in plan.indices) {
             val slice = plan[i]
             val mem = slice.pendingBytes
@@ -230,7 +250,7 @@ class PlaybackCache internal constructor(
             if (!ok) {
                 // Drop stale index entry if external storage cleanup removed or truncated the file.
                 synchronized(lock) { removeEntryLocked(entry.name, expected = entry) }
-                return null
+                return if (allowPartial && slice.outputOffset > 0) result.copyOf(slice.outputOffset) else null
             }
         }
         return result
@@ -325,7 +345,6 @@ class PlaybackCache internal constructor(
         val active = synchronized(lock) {
             if (closed || limit == 0L || generation != expectedGen) return@synchronized false
             initEvicted = ensureSeededLocked()
-            root.mkdirs()
             true
         }
         initEvicted.forEach { it.delete() }
@@ -335,6 +354,7 @@ class PlaybackCache internal constructor(
             return
         }
 
+        if (!root.exists()) root.mkdirs()
         val target = File(root, targetName)
         val temp = File(root, ".$targetName.${Thread.currentThread().id}.${tempCounter.incrementAndGet()}.tmp")
         val written = runCatching {
@@ -357,7 +377,6 @@ class PlaybackCache internal constructor(
             if (closed || limit == 0L || generation != expectedGen || !stillStaged) {
                 discardTemp = true
             } else {
-                root.mkdirs()
                 val published = runCatching {
                     if (!temp.renameTo(target)) {
                         temp.copyTo(target, overwrite = true)

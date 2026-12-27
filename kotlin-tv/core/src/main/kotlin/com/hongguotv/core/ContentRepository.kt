@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.core
 
+import okhttp3.ConnectionPool
 import okhttp3.CookieJar
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
@@ -39,7 +41,13 @@ private class WebsitePageException: IOException("页面没有内容数据")
 internal const val MAX_CATALOG_PAGES = 1000
 
 class ContentRepository(
-    val http: OkHttpClient = OkHttpClient.Builder().connectTimeout(15,TimeUnit.SECONDS).readTimeout(30,TimeUnit.SECONDS).callTimeout(45,TimeUnit.SECONDS).build(),
+    val http: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
+        .dispatcher(Dispatcher().apply { maxRequests = 64; maxRequestsPerHost = 12 })
+        .connectTimeout(15,TimeUnit.SECONDS)
+        .readTimeout(30,TimeUnit.SECONDS)
+        .callTimeout(45,TimeUnit.SECONDS)
+        .build(),
     private val clock: () -> Long = System::currentTimeMillis,
     private val playbackSession: PlaybackDeviceSession = PlaybackDeviceSession(),
 ) {

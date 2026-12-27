@@ -96,4 +96,53 @@ class PreparedSlotTest {
             current.close()
         } finally { finish.countDown(); worker.join(2000) }
     }
+
+    @Test fun customCloserHandlesEvictionStaleCompletionMismatchExpiryAndClear() {
+        var now = 0L
+        val retired = mutableListOf<Resource>()
+        val slot = PreparedSlot<Resource>(clock = { now }, ttl = 100L, closer = { r -> retired += r; r.close() })
+
+        val r1 = Resource()
+        val t1 = slot.begin("ep1")
+        assertTrue(slot.complete(t1, "ep1", r1))
+
+        // Replacing via begin() routes r1 through custom closer.
+        val t2 = slot.begin("ep2")
+        assertEquals(listOf(r1), retired)
+        assertEquals(1, r1.closes)
+
+        // Stale completion routes straight through custom closer.
+        val stale = Resource()
+        assertFalse(slot.complete(t1, "ep1", stale))
+        assertEquals(listOf(r1, stale), retired)
+
+        // Mismatched take() evicts via custom closer.
+        val r2 = Resource()
+        assertTrue(slot.complete(t2, "ep2", r2))
+        assertNull(slot.take("ep3"))
+        assertEquals(listOf(r1, stale, r2), retired)
+
+        // Expired take() evicts via custom closer.
+        val r3 = Resource()
+        val t3 = slot.begin("ep3")
+        assertTrue(slot.complete(t3, "ep3", r3))
+        now = 101L
+        assertNull(slot.take("ep3"))
+        assertEquals(listOf(r1, stale, r2, r3), retired)
+
+        // Successful fresh take() transfers ownership without calling closer.
+        val r4 = Resource()
+        val t4 = slot.begin("ep4")
+        assertTrue(slot.complete(t4, "ep4", r4))
+        assertSame(r4, slot.take("ep4"))
+        assertEquals(0, r4.closes)
+        assertFalse(r4 in retired)
+
+        // clear() routes held item through custom closer.
+        val r5 = Resource()
+        val t5 = slot.begin("ep5")
+        assertTrue(slot.complete(t5, "ep5", r5))
+        slot.clear()
+        assertEquals(listOf(r1, stale, r2, r3, r5), retired)
+    }
 }

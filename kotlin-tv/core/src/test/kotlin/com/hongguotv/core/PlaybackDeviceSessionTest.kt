@@ -232,16 +232,69 @@ class PlaybackDeviceSessionTest {
             DeviceRegister.Registered((200 + calls).toString(), (300 + calls).toString())
         }
         val http = OkHttpClient()
+        // Prewarm tops up the 2-slot anonymous identity queue.
         session.prewarmFreshProfile(http)
-        assertEquals(1, calls)
-        // Consuming the prewarmed identity performs zero additional registration calls.
+        assertEquals(2, calls)
+        // Two back-to-back freshProfile() calls consume the 2 distinct prewarmed identities with 0 extra registrations.
         val first = session.freshProfile(http)
-        assertEquals("201", first.values["device_id"])
-        assertEquals(1, calls)
-        // A second consumption must still register a brand-new anonymous identity.
         val second = session.freshProfile(http)
+        assertEquals("201", first.values["device_id"])
         assertEquals("202", second.values["device_id"])
         assertEquals(2, calls)
+        // A third consumption registers a brand-new anonymous identity.
+        val third = session.freshProfile(http)
+        assertEquals("203", third.values["device_id"])
+        assertEquals(3, calls)
+    }
+
+    @Test
+    fun twoSlotPrewarmTopsUpPrunesExpiredAndNeverBlocksFreshProfile() {
+        val clock = AtomicLong(0L)
+        val calls = AtomicInteger()
+        val prewarmSlowEntered = CountDownLatch(1)
+        val releasePrewarm = CountDownLatch(1)
+        var blockOnCall = -1
+        val session = PlaybackDeviceSession(clockNanos = { clock.get() }) {
+            val n = calls.incrementAndGet()
+            if (n == blockOnCall) {
+                prewarmSlowEntered.countDown()
+                check(releasePrewarm.await(5, TimeUnit.SECONDS))
+            }
+            DeviceRegister.Registered((400 + n).toString(), (500 + n).toString())
+        }
+        val http = OkHttpClient()
+
+        // Initial prewarm fills 2 slots; repeated prewarm while fresh performs 0 extra registrations.
+        session.prewarmFreshProfile(http)
+        assertEquals(2, calls.get())
+        clock.addAndGet(TimeUnit.SECONDS.toNanos(10))
+        session.prewarmFreshProfile(http)
+        assertEquals(2, calls.get())
+
+        // Consuming 1 slot then prewarming registers exactly 1 to top back up to 2.
+        assertEquals("401", session.freshProfile(http).values["device_id"])
+        session.prewarmFreshProfile(http)
+        assertEquals(3, calls.get())
+
+        // Advance past 90s TTL for slot "402" (created at t=0) while keeping "403" (created at t=10s) valid.
+        clock.set(TimeUnit.SECONDS.toNanos(95))
+        assertEquals("403", session.freshProfile(http).values["device_id"])
+        assertEquals(3, calls.get())
+
+        // While prewarmFreshProfile() is blocked in-flight, freshProfile() must NOT wait on prewarmLock.
+        blockOnCall = 4
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val prewarmFuture = pool.submit { session.prewarmFreshProfile(http) }
+            assertTrue(prewarmSlowEntered.await(5, TimeUnit.SECONDS))
+            val immediate = pool.submit<PlaybackDeviceSession.Profile> { session.freshProfile(http) }.get(2, TimeUnit.SECONDS)
+            assertEquals("405", immediate.values["device_id"])
+            releasePrewarm.countDown()
+            prewarmFuture.get(2, TimeUnit.SECONDS)
+        } finally {
+            releasePrewarm.countDown()
+            pool.shutdownNow()
+        }
     }
 
     @Test
@@ -277,7 +330,7 @@ class PlaybackDeviceSessionTest {
             pool.shutdownNow()
         }
 
-        // prewarmFreshProfile() reads clock inside prewarmLock so concurrent clock advances never wipe a fresh slot.
+        // prewarmFreshProfile() reads clock inside prewarmLock so concurrent clock advances never wipe fresh slots.
         val clock = AtomicLong(0L)
         val prewarmCalls = AtomicInteger()
         val prewarmSession = PlaybackDeviceSession(clockNanos = { clock.get() }) {
@@ -286,16 +339,16 @@ class PlaybackDeviceSessionTest {
             DeviceRegister.Registered((700 + n).toString(), (800 + n).toString())
         }
         prewarmSession.prewarmFreshProfile(http)
-        assertEquals(1, prewarmCalls.get())
-        // Subsequent prewarm while slot is fresh (within 90s) must keep existing slot without re-registering.
+        assertEquals(2, prewarmCalls.get())
+        // Subsequent prewarm while slots are fresh (within 90s) must keep existing slots without re-registering.
         clock.addAndGet(TimeUnit.SECONDS.toNanos(5))
         prewarmSession.prewarmFreshProfile(http)
-        assertEquals(1, prewarmCalls.get())
-        val consumed = prewarmSession.freshProfile(http)
-        assertEquals("701", consumed.values["device_id"])
-        assertEquals(1, prewarmCalls.get())
-        val next = prewarmSession.freshProfile(http)
-        assertEquals("702", next.values["device_id"])
         assertEquals(2, prewarmCalls.get())
+        assertEquals("701", prewarmSession.freshProfile(http).values["device_id"])
+        assertEquals("702", prewarmSession.freshProfile(http).values["device_id"])
+        assertEquals(2, prewarmCalls.get())
+        val next = prewarmSession.freshProfile(http)
+        assertEquals("703", next.values["device_id"])
+        assertEquals(3, prewarmCalls.get())
     }
 }

@@ -27,4 +27,38 @@ class PlaybackComfortTest {
         assertTrue(runCatching { timer.afterEpisodes(11) }.isFailure)
         assertEquals(VideoFrameMode.FIT,VideoFrameMode.fromStored("unknown"))
     }
+    @Test fun `stopsAfterCurrentEpisode is non-mutating and matches episodeEnded`() {
+        var now = 1_000L
+        val timer = SleepTimer { now }
+        assertFalse(timer.stopsAfterCurrentEpisode())
+
+        timer.afterEpisodes(2)
+        assertFalse(timer.stopsAfterCurrentEpisode())
+        assertEquals(2, timer.episodesLeft)
+        assertFalse(timer.episodeEnded())
+        assertEquals(1, timer.episodesLeft)
+        assertTrue(timer.stopsAfterCurrentEpisode())
+        // Non-mutating: repeated checks keep episodesLeft == 1 until episodeEnded() fires.
+        assertTrue(timer.stopsAfterCurrentEpisode())
+        assertEquals(1, timer.episodesLeft)
+        assertTrue(timer.episodeEnded())
+        assertFalse(timer.active)
+        assertFalse(timer.stopsAfterCurrentEpisode())
+
+        timer.afterMinutes(1)
+        now += 59_999L
+        assertFalse(timer.stopsAfterCurrentEpisode())
+        now += 1L
+        assertTrue(timer.stopsAfterCurrentEpisode())
+        // Non-mutating: timer remains active until poll() or episodeEnded() consumes it.
+        assertTrue(timer.active)
+        assertTrue(timer.episodeEnded())
+        assertFalse(timer.active)
+        assertFalse(timer.stopsAfterCurrentEpisode())
+
+        timer.afterEpisodes(1)
+        assertTrue(timer.stopsAfterCurrentEpisode())
+        timer.cancel()
+        assertFalse(timer.stopsAfterCurrentEpisode())
+    }
 }

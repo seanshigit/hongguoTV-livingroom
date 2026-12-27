@@ -16,6 +16,8 @@ class SleepTimer(private val now: ()->Long) {
     fun afterEpisodes(count: Int) { require(count in 1..10); cancel(); episodesLeft=count }
     fun remainingMillis()=deadline?.let { (it-now()).coerceAtLeast(0) }
     fun poll(): Boolean { if(deadline?.let { now()>=it }!=true) return false; cancel(); return true }
+    /** Non-mutating check matching [episodeEnded]: true when playback must stop after the current episode. */
+    fun stopsAfterCurrentEpisode(): Boolean = episodesLeft==1 || deadline?.let { now()>=it }==true
     fun episodeEnded(): Boolean {
         if(poll()) return true
         if(episodesLeft<=0) return false

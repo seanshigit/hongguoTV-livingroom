@@ -105,4 +105,62 @@ class LowEndPlaybackTest {
             Thread.interrupted()
         }
     }
+
+    @Test fun readyForEarlyPrefetchGatesStartupAndTriggersOnHealthyBufferOrFileTail() {
+        // Blocked during initial 2.5s startup even with huge forward buffer.
+        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(1_000, 180_000, 30_000, 2_499, 1f))
+        // Blocked when forward buffer < 10s and not near end.
+        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(5_000, 180_000, 14_999, 3_000, 1f))
+        // Enabled once elapsed >= 2.5s and forward buffer >= 10s.
+        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(5_000, 180_000, 15_000, 2_500, 1f))
+        // Short episode buffered to tail (bufferedMs >= durationMs - 1500).
+        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(2_500, 8_000, 6_500, 2_500, 1f))
+        // Near end with low forward buffer still triggers via nearEnd().
+        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(155_000, 180_000, 157_000, 3_000, 1f))
+        // Unknown duration (0 or negative): triggers on >= 10s buffer, blocks below.
+        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(3_000, 0, 13_000, 2_500, 1f))
+        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(3_000, 0, 10_000, 2_500, 1f))
+        // NaN/0 speed never crashes; healthy buffer still enables, low buffer stays false.
+        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(3_000, 180_000, 15_000, 2_500, Float.NaN))
+        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(160_000, 180_000, 162_000, 3_000, Float.NaN))
+        // Negative bufferedMs (TIME_UNSET) falls back to nearEnd() safely.
+        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(160_000, 180_000, Long.MIN_VALUE + 1, 3_000, 1f))
+        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(10_000, 180_000, Long.MIN_VALUE + 1, 3_000, 1f))
+    }
+
+    @Test fun cancelAsyncMarksCancelledSynchronouslyAndOffloadsCallCancel() {
+        val scope = RequestScope()
+        val cancelFinished = CountDownLatch(1)
+        val slowCall = FakeCall {
+            Thread.sleep(80)
+            cancelFinished.countDown()
+        }
+        val reading = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val worker = Thread {
+            scope.run {
+                RequestScope.execute(slowCall) {
+                    reading.countDown()
+                    finish.await(2, TimeUnit.SECONDS)
+                }
+            }
+        }
+        worker.start()
+        try {
+            assertTrue(reading.await(2, TimeUnit.SECONDS))
+            val t0 = System.nanoTime()
+            scope.cancelAsync(executor)
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+            assertTrue("cancelAsync must return immediately without waiting for slow Call.cancel(), took ${elapsedMs}ms", elapsedMs < 25.0)
+            // Scope is cancelled synchronously before executor runs.
+            assertThrows(IOException::class.java) { scope.run { RequestScope.ensureActive() } }
+            assertTrue(cancelFinished.await(2, TimeUnit.SECONDS))
+            assertTrue(slowCall.cancelled)
+        } finally {
+            finish.countDown()
+            worker.join(2000)
+            executor.shutdownNow()
+        }
+    }
 }
