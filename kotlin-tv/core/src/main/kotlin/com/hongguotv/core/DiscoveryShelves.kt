@@ -16,14 +16,64 @@ object DiscoveryShelves {
             Triple("scifi","科幻与奇幻",listOf("科幻","奇幻","魔幻","灾难")),
             Triple("action","动作与战争",listOf("动作","战争","热血","武侠")),
             Triple("horror","惊悚与志怪",listOf("惊悚","恐怖","志怪","灵异")))
+    private val topicCategorySlugs = mapOf(
+        "fantasy" to "fantasy",
+        "costume" to "costume",
+        "urban" to "urban",
+        "romance" to "romance",
+        "suspense" to "suspense",
+        "period" to "period",
+        "family" to "family",
+        "comedy" to "comedy",
+        "scifi" to "sci-fi",
+        "action" to "action",
+        "horror" to "horror",
+    )
+
+    private class ChannelCache(val snapshot: Array<Series>, val result: List<Shelf>)
+
+    @Volatile private var lastChannels: ChannelCache? = null
+
+    /** Maps a Home discovery topic key to its official [CatalogTaxonomy] category slug, or null. */
+    fun categorySlugFor(topicKey: String): String? = topicCategorySlugs[topicKey]
+
+    private fun matchesCache(items: List<Series>, snapshot: Array<Series>): Boolean {
+        val n = items.size
+        if (n != snapshot.size) return false
+        if (n > 0) {
+            val first = items[0]
+            val cachedFirst = snapshot[0]
+            if (first !== cachedFirst && first != cachedFirst) return false
+            if (n > 1) {
+                val last = items[n - 1]
+                val cachedLast = snapshot[n - 1]
+                if (last !== cachedLast && last != cachedLast) return false
+            }
+        }
+        for (i in 0 until n) {
+            val cur = items[i]
+            val old = snapshot[i]
+            if (cur !== old && cur != old) return false
+        }
+        return true
+    }
+
     /** Channels classify the whole loaded catalog, allowing genuine tag overlap. */
     fun channels(items: List<Series>): List<Shelf> {
-        val catalog=items.distinctBy { it.id }
-        if(catalog.isEmpty()) return emptyList()
-        return listOf(Shelf("hot","热门发现",catalog))+topics.mapNotNull { (key,title,words) ->
-            val matches=catalog.filter { item -> words.any { it in item.tags } }
-            if(matches.isEmpty()) null else Shelf(key,title,matches)
+        if (items.isEmpty()) return emptyList()
+        val cached = lastChannels
+        if (cached != null && matchesCache(items, cached.snapshot)) {
+            return cached.result
         }
+        val snapshot = items.toTypedArray()
+        val catalog = items.distinctBy { it.id }
+        if (catalog.isEmpty()) return emptyList()
+        val result = listOf(Shelf("hot", "热门发现", catalog)) + topics.mapNotNull { (key, title, words) ->
+            val matches = catalog.filter { item -> words.any { it in item.tags } }
+            if (matches.isEmpty()) null else Shelf(key, title, matches)
+        }
+        lastChannels = ChannelCache(snapshot, result)
+        return result
     }
     fun from(items: List<Series>): List<Shelf> {
         val remaining=items.distinctBy { it.id }.toMutableList()

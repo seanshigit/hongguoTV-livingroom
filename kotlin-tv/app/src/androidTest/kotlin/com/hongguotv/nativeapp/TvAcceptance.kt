@@ -151,14 +151,10 @@ class TvAcceptance: Instrumentation() {
                         all().filterIsInstance<TextView>().last { it.text.toString()=="搜索" && it.isFocusable }.performClick()
                     }
                     await("search results") { cardIds().isNotEmpty() && all().filterIsInstance<TextView>().any { it.text.toString().startsWith("找到 ") } }
-                    check(ui {
-                        val marker=all().filterIsInstance<TextView>().first { it.text.toString()=="第 1 页" }
-                        val bounds=android.graphics.Rect()
-                        marker.getGlobalVisibleRect(bounds) && bounds.height()==marker.height
-                    }) { "Search pagination is clipped at initial selection" }
-                    val pageOne=ui { cardIds() }
-                    check(pageOne.size<=24)
-                    ui { all().first { it.tag?.toString() in pageOne }.requestFocus() }
+                    check(ui { all().filterIsInstance<TextView>().none { it.text.toString()=="上一页" || it.text.toString()=="下一页" } }) { "Search must use pagination-free infinite waterfall" }
+                    val initialIds=ui { cardIds() }
+                    check(initialIds.isNotEmpty())
+                    ui { all().first { it.tag?.toString() in initialIds }.requestFocus() }
                     await("search posters") { all().filterIsInstance<ImageView>().count { it.isShown && it.drawable!=null }>=6 }
                     await("whole search card visible") {
                         val card=activity.currentFocus ?: return@await false
@@ -166,23 +162,11 @@ class TvAcceptance: Instrumentation() {
                         card.getGlobalVisibleRect(rect) && rect.height()==card.height
                     }
                     if(round==1) snapshot("search-1080p")
-                    val canPage=ui { all().filterIsInstance<TextView>().any { it.text.toString()=="下一页" && it.isEnabled } }
-                    if(canPage) {
-                        ui { all().last { it.tag?.toString() in pageOne }.requestFocus() }
-                        key(KeyEvent.KEYCODE_DPAD_DOWN)
-                        check(ui { (activity.currentFocus as? TextView)?.text?.toString()=="下一页" }) { "D-pad cannot enter search pagination" }
-                        if(round==1) snapshot("search-pagination-focus")
-                        key(KeyEvent.KEYCODE_DPAD_UP)
-                        check(ui { activity.currentFocus?.tag?.toString() in pageOne }) { "Pagination up cannot return to results" }
-                        key(KeyEvent.KEYCODE_DPAD_DOWN)
-                        check(ui { (activity.currentFocus as? TextView)?.text?.toString()=="下一页" })
-                        key(KeyEvent.KEYCODE_DPAD_CENTER)
-                        await("search page two") { all().filterIsInstance<TextView>().any { it.text.toString()=="第 2 页" } && cardIds().isNotEmpty() }
-                        check(ui { cardIds().intersect(pageOne).isEmpty() }) { "Search repeated IDs across pages" }
-                        ui { label("上一页").performClick() }
-                        await("search page one") { all().filterIsInstance<TextView>().any { it.text.toString()=="第 1 页" } && cardIds()==pageOne }
-                    }
-                    report.append("Round $round PASS: explicit channels, confirm-only switch, per-channel selection, D-pad grid, detail return, live search, pagination without duplicates\n")
+                    val firstFocused=ui { activity.currentFocus?.tag?.toString() }
+                    repeat(4) { key(KeyEvent.KEYCODE_DPAD_DOWN) }
+                    await("search waterfall deeper row") { activity.currentFocus?.tag?.toString()?.let { it!=firstFocused && it in cardIds() }==true }
+                    if(round==1) snapshot("search-waterfall-scroll")
+                    report.append("Round $round PASS: explicit channels, confirm-only switch, per-channel selection, D-pad grid, detail return, live infinite-waterfall search without pagination bars\n")
                     ui { label("首页").performClick() }
                     await("search return to channel") { homeReady() }
                     check(ui { home().capturePosition().focus==second.focus }) { "Search return lost home selection" }
@@ -270,7 +254,7 @@ class TvAcceptance: Instrumentation() {
             report.append("PASS: home remains operable with 1.4x text and no clipped channel labels\n")
             ui { label("搜索").performClick(); all().filterIsInstance<EditText>().single().setText("修仙"); all().filterIsInstance<TextView>().last { it.text.toString()=="搜索" && it.isFocusable }.performClick() }
             await("large search") { cardIds().isNotEmpty() && all().filterIsInstance<TextView>().any { it.text.toString().startsWith("找到 ") } }
-            check(ui { val marker=all().filterIsInstance<TextView>().first { it.text.toString()=="第 1 页" }; val rect=android.graphics.Rect(); marker.getGlobalVisibleRect(rect) && rect.height()==marker.height }) { "Large search pagination clipped" }
+            check(ui { all().filterIsInstance<TextView>().none { it.text.toString()=="上一页" || it.text.toString()=="下一页" } }) { "Large search should not show pagination buttons" }
             ui { all().first { it.tag?.toString() in cardIds() }.requestFocus() }
             await("large search posters") {
                 val visible=all().filterIsInstance<ImageView>().filter { image -> val rect=android.graphics.Rect(); image.parent?.parent is View && (image.parent?.parent as View).tag?.toString() in cardIds() && image.getGlobalVisibleRect(rect) }
@@ -282,7 +266,7 @@ class TvAcceptance: Instrumentation() {
             key(KeyEvent.KEYCODE_DPAD_DOWN)
             await("last large search row") { activity.currentFocus?.tag?.toString()?.let { it!=before && it in cardIds() }==true }
             snapshot("search-large-last-row")
-            report.append("PASS: search pagination visible with 1.4x text\n")
+            report.append("PASS: search infinite waterfall visible with 1.4x text\n")
             File(targetContext.getExternalFilesDir(null),"acceptance/report.txt").writeText(report.toString())
             finish(if(blocked) Activity.RESULT_CANCELED else Activity.RESULT_OK,Bundle().apply { putString("stream",report.toString()) })
         } catch(e: Throwable) {

@@ -121,8 +121,10 @@ class GaplessSwitchingAuditTest {
             src.contains("main.postDelayed(showBufferingRunnable,250L)"),
         )
         assertTrue(
-            "playEpisode must guard artwork.cancelPage(clearMemory=true) with if(!reuse)",
-            playBody.contains("if(!reuse) artwork.cancelPage(clearMemory=true)"),
+            "playEpisode must preserve RAM artwork cache (clearMemory=false) across switches and only trim on lowRam",
+            playBody.contains("if(!reuse)") &&
+                playBody.contains("artwork.cancelPage(clearMemory=false)") &&
+                playBody.contains("if(artwork.isLowRam) artwork.trimMemory("),
         )
         assertTrue(
             "prewarmDetailEpisode must construct RemoteVideo with repository.http and call warm(prefetchHttp)",

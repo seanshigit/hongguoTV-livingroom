@@ -35,6 +35,9 @@ class ArtworkLoader(context: Context) {
         private const val MAX_PENDING = 32
         private const val MAX_BYTES = 4 * 1024 * 1024
 
+        /** Nearest-64px bucketing collapses 238/256/258/272px grids onto one shared 256px bitmap key. */
+        internal fun bucketPx(px: Int): Int = (((px + 32) / 64) * 64).coerceIn(64, 1024)
+
         internal fun readBoundedArtwork(
             input: InputStream,
             contentLength: Long,
@@ -98,10 +101,13 @@ class ArtworkLoader(context: Context) {
 
     private val main = Handler(Looper.getMainLooper())
     private val lowRam = context.applicationContext.getSystemService(ActivityManager::class.java)?.isLowRamDevice == true
-    private val cacheBytes = (if (lowRam) 4 else 8) * 1024 * 1024
+    internal val isLowRam: Boolean get() = lowRam
+    private val cacheBytes = if (lowRam) 6 * 1024 * 1024
+    else ((Runtime.getRuntime().maxMemory() / 12L).coerceIn(12L * 1024 * 1024, 24L * 1024 * 1024)).toInt()
     private val cache = object : LruCache<Key, Bitmap>(cacheBytes) {
         override fun sizeOf(key: Key, value: Bitmap) = value.allocationByteCount
     }
+    private val lastKeyByUrl = LruCache<String, Key>(512)
     private val disk = ArtworkCache(File(context.applicationContext.cacheDir, "artwork-v1"))
     // This client owns its dispatcher and pool; cancelling artwork never cancels video or catalog calls.
     private val http = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
@@ -121,29 +127,67 @@ class ArtworkLoader(context: Context) {
 
     init { repeat(workerCount) { workers.execute(::work) } }
 
+    private fun bucketKey(url: String, width: Int, height: Int): Key {
+        val scale = min(1.0, 1024.0 / max(width, height))
+        val w = bucketPx(max(1, (width * scale).toInt()))
+        val h = bucketPx(max(1, (height * scale).toInt()))
+        return Key(url, w, h)
+    }
+
+    /** O(1) exact-bucket RAM lookup; returns null if not cached or dimensions unavailable. */
+    fun getCached(url: String, width: Int, height: Int): Bitmap? {
+        if (closed || url.isBlank() || width <= 0 || height <= 0) return null
+        return cache.get(bucketKey(url, width, height))
+    }
+
+    /** O(1) any-size RAM lookup via lastKeyByUrl (0 LruCache.snapshot() copies). */
+    fun getCachedAnySize(url: String): Bitmap? {
+        if (closed || url.isBlank()) return null
+        val key = synchronized(lastKeyByUrl) { lastKeyByUrl.get(url) } ?: return null
+        return cache.get(key)
+    }
+
     /** Size defaults to the laid-out content bounds, including the detail page's portrait artwork. */
     fun load(view: ImageView, url: String, priority: Int = PRIORITY_VISIBLE, widthPx: Int = 0, heightPx: Int = 0) {
         if (closed) return
+        val clampedPriority = priority.coerceIn(PRIORITY_FOCUSED, PRIORITY_PREFETCH)
         val previous = bindings[view]
         if (previous != null && previous.owner == owner && previous.url == url && previous.width == widthPx && previous.height == heightPx) {
-            previous.priority = priority.coerceIn(PRIORITY_FOCUSED, PRIORITY_PREFETCH)
+            previous.priority = clampedPriority
             previous.failed = null
             request(previous)
             return
         }
+        val prevUrl = previous?.url
         if (previous != null) unbind(previous)
-        view.setImageDrawable(null)
-        if (url.isBlank()) return
-        val binding = Binding(view, owner, url, priority.coerceIn(PRIORITY_FOCUSED, PRIORITY_PREFETCH), widthPx, heightPx)
+        if (url.isBlank()) {
+            view.setImageDrawable(null)
+            return
+        }
+        val targetW = if (widthPx > 0) widthPx else view.width - view.paddingLeft - view.paddingRight
+        val targetH = if (heightPx > 0) heightPx else view.height - view.paddingTop - view.paddingBottom
+        val exactKey = if (targetW > 0 && targetH > 0) bucketKey(url, targetW, targetH) else null
+        val exactHit = exactKey?.let { cache.get(it) }
+        val anyHit = if (exactHit == null) getCachedAnySize(url) else null
+        when {
+            exactHit != null -> view.setImageBitmap(exactHit)
+            anyHit != null -> view.setImageBitmap(anyHit)
+            url != prevUrl || view.drawable != null -> view.setImageDrawable(null)
+        }
+        val binding = Binding(view, owner, url, clampedPriority, widthPx, heightPx)
         binding.layout = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> request(binding) }
         binding.attach = object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) { request(binding) }
             override fun onViewDetachedFromWindow(v: View) { unbind(binding) }
         }
+        if (exactHit != null) {
+            binding.key = exactKey
+            binding.applied = exactKey
+        }
         bindings[view] = binding
         view.addOnLayoutChangeListener(binding.layout)
         view.addOnAttachStateChangeListener(binding.attach)
-        request(binding)
+        if (exactHit == null) request(binding)
     }
 
     private fun request(binding: Binding) {
@@ -152,9 +196,8 @@ class ArtworkLoader(context: Context) {
         val width = if (binding.width > 0) binding.width else view.width - view.paddingLeft - view.paddingRight
         val height = if (binding.height > 0) binding.height else view.height - view.paddingTop - view.paddingBottom
         if (width <= 0 || height <= 0) return
-        // A malformed layout cannot ask an old TV to allocate a full-screen, multi-megapixel thumbnail.
-        val scale = min(1.0, 1024.0 / max(width, height))
-        val key = Key(binding.url, max(1, (width * scale).toInt()), max(1, (height * scale).toInt()))
+        // Nearest-64px bucketed key shares decoded bitmaps across Home, Category, Ranking, and Search grids.
+        val key = bucketKey(binding.url, width, height)
         if (binding.key != key) { detachJob(binding); binding.key = key; binding.failed = null }
         if (binding.applied == key || binding.failed == key) return
         cache.get(key)?.let { bitmap -> view.setImageBitmap(bitmap); binding.applied = key; return }
@@ -226,7 +269,10 @@ class ArtworkLoader(context: Context) {
             jobs.values.toList().also { list -> list.forEach(::cancelLocked); signal.notifyAll() }
         }
         cancelled.forEach { it.call?.cancel() }
-        if (clearMemory) cache.evictAll()
+        if (clearMemory) {
+            cache.evictAll()
+            synchronized(lastKeyByUrl) { lastKeyByUrl.evictAll() }
+        }
     }
 
     fun cancelAll(clearMemory: Boolean = false) = cancelPage(clearMemory)
@@ -234,7 +280,10 @@ class ArtworkLoader(context: Context) {
     @Suppress("DEPRECATION") // Android 8 devices still report the running-memory pressure levels.
     fun trimMemory(level: Int) {
         when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> cache.evictAll()
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+                cache.evictAll()
+                synchronized(lastKeyByUrl) { lastKeyByUrl.evictAll() }
+            }
             level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> cache.trimToSize(cacheBytes / 2)
         }
     }
@@ -263,10 +312,17 @@ class ArtworkLoader(context: Context) {
             } catch (_: InterruptedException) { return } ?: return
             val bitmap = try {
                 if (job.cancelled) null else cache.get(job.key) ?: fetch(job)
-            } catch (_: Exception) { null } catch (_: OutOfMemoryError) { cache.evictAll(); null }
+            } catch (_: Exception) { null } catch (_: OutOfMemoryError) {
+                cache.evictAll()
+                synchronized(lastKeyByUrl) { lastKeyByUrl.evictAll() }
+                null
+            }
             val listeners = synchronized(signal) {
                 if (jobs[job.key] === job) jobs.remove(job.key)
-                if (!job.cancelled && !closed && bitmap != null) cache.put(job.key, bitmap)
+                if (!job.cancelled && !closed && bitmap != null) {
+                    cache.put(job.key, bitmap)
+                    synchronized(lastKeyByUrl) { lastKeyByUrl.put(job.key.url, job.key) }
+                }
                 job.listeners.toList().also { job.listeners.clear() }
             }
             if (!job.cancelled && !closed) main.post {

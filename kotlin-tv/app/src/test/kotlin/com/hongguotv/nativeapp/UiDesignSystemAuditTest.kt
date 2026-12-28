@@ -124,6 +124,7 @@ class UiDesignSystemAuditTest {
         val tvStyleSrc = readSource("TvStyle.kt")
         val episodeSrc = readSource("EpisodePanel.kt")
         val mainSrc = readSource("MainActivity.kt")
+        val waterfallSrc = readSource("PosterWaterfallView.kt")
         val toolsSrc = readSource("TvTools.kt")
         val stylesXml = readStylesXml()
 
@@ -141,9 +142,9 @@ class UiDesignSystemAuditTest {
         val episodeFocusFg = if (episodeSrc.contains("accentFocusTextColor")) onAccent else text
         val episodePanelContrast = contrastRatio(episodeFocusFg, accent)
 
-        val mainLines = mainSrc.lines()
-        val rankStart = mainLines.indexOfFirst { it.contains("val rankLabel=") }.coerceAtLeast(0)
-        val rankSnippet = mainLines.subList(rankStart, min(mainLines.size, rankStart + 5)).joinToString("\n")
+        val rankLines = (waterfallSrc + "\n" + mainSrc).lines()
+        val rankStart = rankLines.indexOfFirst { it.contains("val rankLabel =") || it.contains("val rankLabel=") }.coerceAtLeast(0)
+        val rankSnippet = rankLines.subList(rankStart, min(rankLines.size, rankStart + 8)).joinToString("\n")
         val rankTop3Fg = if (rankSnippet.contains("onAccent")) onAccent else text
         val rankTop3Contrast = contrastRatio(rankTop3Fg, accent)
 
@@ -305,7 +306,7 @@ class UiDesignSystemAuditTest {
     @Test
     fun auditM5TypographyAndFocusTargets() {
         val tvStyleConsts = parseTvStyleIntConstants(readSource("TvStyle.kt"))
-        val uiFiles = listOf("HomeScreen.kt", "MainActivity.kt", "TvTools.kt", "EpisodePanel.kt", "AppUpdater.kt")
+        val uiFiles = listOf("HomeScreen.kt", "PosterWaterfallView.kt", "MainActivity.kt", "TvTools.kt", "EpisodePanel.kt", "AppUpdater.kt")
         val text12Regex = Regex("""(?:textSize\s*=\s*12f|(?:\blabel|\btext)\s*\([^;\n]*?,\s*12f\b|if\s*\([^)]*\)\s*12f\b)""")
         val sites12sp = mutableListOf<String>()
         val undersizedTargets = mutableListOf<String>()
@@ -357,6 +358,7 @@ class UiDesignSystemAuditTest {
     fun auditM6FontScale14xBudgetAndTvAcceptanceInvariants() {
         val mainSrc = readSource("MainActivity.kt")
         val homeSrc = readSource("HomeScreen.kt")
+        val waterfallSrc = readSource("PosterWaterfallView.kt")
         val toolsSrc = readSource("TvTools.kt")
         val styleSrc = readSource("TvStyle.kt")
 
@@ -371,7 +373,7 @@ class UiDesignSystemAuditTest {
         val previewDp = 5.0 + 8.0 + (20.0 * fontScale * lineHeightFactor) // compact=true, metadata=false
         val foundSp = if (mainSrc.contains(""""找到 ${'$'}foundCount""") && mainSrc.lineSequence().any { it.contains("找到 ") && it.contains(",12f,") }) 12.0 else 14.0
         val foundCountDp = (2.0 * foundSp * fontScale * lineHeightFactor) + 6.0
-        val pagingDp = 50.0
+        val pagingDp = 0.0 // Pagination-free infinite waterfall (no 上一页/下一页 bar)
         val scrollHeightDp = usableHeightDp - topNavDp - searchRowDp - previewDp - foundCountDp - pagingDp
 
         val badgeSp = if (mainSrc.lineSequence().any { it.contains("val badge=text(") && it.contains(",12f,") }) 12.0 else 13.0
@@ -382,9 +384,9 @@ class UiDesignSystemAuditTest {
         val desiredPosterDp = (cardWidthDp - 8.0) / TvStyle.POSTER_ASPECT
         val fittedPosterDp = min(desiredPosterDp, max(48.0, scrollHeightDp - cardCaptionDp - 10.0))
 
-        // Count any scaleX / scaleY usage on cards in HomeScreen or MainActivity.
+        // Count any scaleX / scaleY usage on cards in HomeScreen, PosterWaterfallView, or MainActivity.
         val scaleRegex = Regex("""\bscale[XY]\b""")
-        val scaleMatches = scaleRegex.findAll(homeSrc).count() + scaleRegex.findAll(mainSrc).count()
+        val scaleMatches = scaleRegex.findAll(homeSrc).count() + scaleRegex.findAll(waterfallSrc).count() + scaleRegex.findAll(mainSrc).count()
 
         // Verify all critical TvAcceptance invariants are intact.
         val invariants = mapOf(
@@ -401,11 +403,14 @@ class UiDesignSystemAuditTest {
                     focusIdx >= 0 && !extractBraceBlock(blk, focusIdx).contains("showChannel(")
                 }
             },
-            "catalogCardTag" to mainSrc.contains("card.tag=item.id"),
-            "posterParentChain" to (mainSrc.contains("val artwork=FrameLayout(this); card.addView(artwork") && mainSrc.contains("artwork.addView(image")),
+            "catalogCardTag" to (mainSrc.contains("card.tag=item.id") || waterfallSrc.contains("holder.card.tag = item.key")),
+            "posterParentChain" to (
+                (mainSrc.contains("val artwork=FrameLayout(this); card.addView(artwork") && mainSrc.contains("artwork.addView(image")) ||
+                    (waterfallSrc.contains("val artwork = FrameLayout(ctx)") && waterfallSrc.contains("card.addView(artwork") && waterfallSrc.contains("artwork.addView(image"))
+                ),
             "navTabs" to listOf("首页", "搜索", "排行榜", "收藏", "最近观看", "设置").all { mainSrc.contains("\"$it\"") },
             "detailLabels" to (mainSrc.contains("\"开始观看\"") && mainSrc.contains("\"继续第 ")),
-            "pagingLabels" to (mainSrc.contains("\"上一页\"") && mainSrc.contains("\"下一页\"")),
+            "waterfallGrid" to (mainSrc.contains("PosterWaterfallView") && !mainSrc.contains("\"上一页\"") && !mainSrc.contains("\"下一页\"")),
             "playerLabels" to (mainSrc.contains("\"下一集\"") && mainSrc.contains("\"返回详情\"")),
             "tvToolsAlertDialog" to toolsSrc.contains("AlertDialog.Builder"),
             "tvStyleCaptionHeight" to styleSrc.contains("fun captionHeight("),

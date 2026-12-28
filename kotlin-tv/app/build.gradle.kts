@@ -19,8 +19,8 @@ android {
         minSdk = 26
         targetSdk = 36
         testInstrumentationRunner = System.getenv("HONGGUOTV_TEST_RUNNER") ?: "com.hongguotv.nativeapp.TvAcceptance"
-        versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: if (sideBySide) 35 else 60
-        versionName = System.getenv("HONGGUOTV_VERSION_NAME") ?: if (sideBySide) "0.14.20-playbackfix" else "0.14.45-local"
+        versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: if (sideBySide) 35 else 61
+        versionName = System.getenv("HONGGUOTV_VERSION_NAME") ?: if (sideBySide) "0.14.20-playbackfix" else "0.14.46-local"
         manifestPlaceholders["appLabel"] = if (sideBySide) "红果客厅影院 兼容版" else "红果客厅影院"
         buildConfigField("boolean", "SIDE_BY_SIDE", sideBySide.toString())
     }
@@ -43,6 +43,7 @@ android {
 }
 dependencies {
     implementation("androidx.core:core:1.8.0")
+    implementation("androidx.recyclerview:recyclerview:1.3.0")
     implementation("com.google.zxing:core:3.5.3")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

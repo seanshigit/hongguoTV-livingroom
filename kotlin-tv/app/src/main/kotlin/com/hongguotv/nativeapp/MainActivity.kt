@@ -24,6 +24,7 @@ import androidx.media3.exoplayer.source.preload.DefaultPreloadManager
 import androidx.media3.exoplayer.source.preload.PreloadException
 import androidx.media3.exoplayer.source.preload.PreloadManagerListener
 import androidx.media3.ui.PlayerView
+import androidx.recyclerview.widget.RecyclerView
 import com.hongguotv.core.*
 import java.io.File
 import java.util.concurrent.Executors
@@ -149,17 +150,68 @@ class MainActivity: Activity() {
     private var collectionReturn: CatalogState?=null
     private var collectionFocus=""
     private var collectionBack: View?=null
-    private val pageSize=20
-    private var catalogScroll: ScrollView?=null
-    private var catalogBody: LinearLayout?=null
     private var homePosition: HomeScreen.Position?=null
-    private var catalogPageKey=""
-    private val scrollPositions=mutableMapOf<String,Int>()
-    private val catalogCards=linkedMapOf<String,View>()
-    private val cardImages=linkedMapOf<String,Pair<ImageView,String>>()
     private var prefetchAttemptAt=0L
     private var prefetchAttempts=0
+    private val sharedCardPool by lazy { RecyclerView.RecycledViewPool().apply { setMaxRecycledViews(0,30) } }
+    private var catalogShell: LinearLayout?=null
+    private var catalogShellTopRow: LinearLayout?=null
+    private var catalogTypeRow: LinearLayout?=null
+    private var catalogTypeDock: LinearLayout?=null
+    private var catalogTypeHint: TextView?=null
+    private var catalogTabHost: FrameLayout?=null
+    private var catalogShellFontScale=0f
+    private var catalogShellWidthPx=0
     private var homeScreen: HomeScreen?=null
+    private var categoryPane: LinearLayout?=null
+    private var categoryWaterfall: PosterWaterfallView?=null
+    private var categoryPreview: SeriesPreview?=null
+    private var categoryRailScroll: ScrollView?=null
+    private var categoryRail: LinearLayout?=null
+    private var categoryRailBuiltLib: CategoryLibrary?=null
+    private var rankingPane: LinearLayout?=null
+    private var rankingTitleView: TextView?=null
+    private var rankingBoardRow: LinearLayout?=null
+    private var rankingBoardBuiltGroup: RankGroup?=null
+    private var rankingWaterfall: PosterWaterfallView?=null
+    private var rankingPreview: SeriesPreview?=null
+    private var searchPane: LinearLayout?=null
+    private var searchWaterfall: PosterWaterfallView?=null
+    private var searchPreview: SeriesPreview?=null
+    private var searchSummaryView: TextView?=null
+    private var favoritesPane: LinearLayout?=null
+    private var favoritesHeaderRow: LinearLayout?=null
+    private var favoritesWaterfall: PosterWaterfallView?=null
+    private var favoritesPreview: SeriesPreview?=null
+    private var historyPane: LinearLayout?=null
+    private var historyHeaderRow: LinearLayout?=null
+    private var historyAccountHint: TextView?=null
+    private var historyWaterfall: PosterWaterfallView?=null
+    private var historyPreview: SeriesPreview?=null
+    private var settingsPane: ScrollView?=null
+    private var collectionPane: LinearLayout?=null
+    private var collectionWaterfall: PosterWaterfallView?=null
+    private var collectionPreview: SeriesPreview?=null
+    private var collectionTitleView: TextView?=null
+    private var activeWaterfall: PosterWaterfallView?=null
+    private val feedCursors=mutableMapOf<String,WaterfallCursor>()
+    private fun cursorFor(key: String)=feedCursors.getOrPut(key) { WaterfallCursor() }
+    private var activeFeedKey=""
+    private var renderedCategoryKey=""
+    private var renderedRankingKey=""
+    private var activeMoreCursor: WaterfallCursor?=null
+    private var homePrewarmStarted=false
+    private var coldSwitchRunnable: Runnable?=null
+    private var feedWorkScope: RequestScope?=null
+    private var feedWorkJob: java.util.concurrent.Future<*>?=null
+    private var moreWorkScope: RequestScope?=null
+    private var moreWorkJob: java.util.concurrent.Future<*>?=null
+    private var homeHydrateScope: RequestScope?=null
+    private var homeHydrateJob: java.util.concurrent.Future<*>?=null
+    private val searchSeenIds=LinkedHashSet<String>()
+    private var searchNextPage=1
+    private var searchLoadingMore=false
+    private var seasonResolvedForId=""
     private var selectionPreview: SeriesPreview?=null
     private var homeFromCache=false
     private var homeUpdateCount=0
@@ -190,14 +242,11 @@ class MainActivity: Activity() {
     private var nextSeasonWarmScope: RequestScope? = null
     private var nextSeasonWarmId = ""
     private lateinit var favoriteMonitor: FavoriteMonitor
-    private val favoriteBadges=mutableMapOf<String,TextView>()
     private var favoriteStatus: TextView?=null
     private var favoriteCheck: TextView?=null
     private var favoriteFolderButton: TextView?=null
     private var tabAccountButton: TextView?=null
     private var favoriteFolderFilter: String?=null
-    private var homeUpdates: TextView?=null
-    private val resumeCards=mutableListOf<View>()
     private var episodePanel: EpisodePanel?=null
     private val recovery=RecoveryBudget()
     private var retryPending=false
@@ -257,7 +306,6 @@ class MainActivity: Activity() {
     private var loadedPages=1
     private var catalogNotice=""
     private var foundCount=0
-    private var lastSearchPage=1
     private data class CatalogState(val page: Int,val items: List<Series>,val hasMore: Boolean,val ranking: ComicRanking?,val loadedPages: Int=1,val notice: String="",val foundCount: Int=items.size,val totalPages: Int?=null)
     private var committedSearchState: CatalogState?=null
     private var ranking: ComicRanking?=null
@@ -266,14 +314,12 @@ class MainActivity: Activity() {
     private var selectedRankBoard: RankBoard=CatalogTaxonomy.DEFAULT_COMIC_RANK
     private var rankBoardInitialized=false
     private val lastRankBoardByGroup=mutableMapOf<RankGroup,RankBoard>()
-    private val rankPageCache=LinkedHashMap<String,CatalogPage>()
     private val rankGroupButtons=mutableMapOf<RankGroup,TextView>()
     private val rankBoardButtons=mutableMapOf<String,TextView>()
     private var categoryLibrary=CategoryLibrary.COMIC
     private var categoryLibraryInitialized=false
     private var selectedCategorySlug: String?=null
     private var categoryTotalPages: Int?=null
-    private val categoryPageCache=LinkedHashMap<String,CatalogPage>()
     private val categoryLibraryButtons=mutableMapOf<CategoryLibrary,TextView>()
     private val categoryRailButtons=linkedMapOf<String,TextView>()
     private var categoryRefresh: View?=null
@@ -459,8 +505,8 @@ class MainActivity: Activity() {
             restoreStoppedPage=false
             when(screen) {
                 "player" -> playEpisode(episodeIndex,startPosition,autoplay=false)
-                "detail" -> if(detail!=null) showDetail(false) else pendingDetail?.let { openDetail(it,directPlayback,autoplay=false) } ?: showCatalog()
-                else -> { showCatalog(load=!localCatalog() && catalog.isEmpty() && tabNeedsInitialLoad()); rebuiltCatalog=true }
+                "detail" -> if(detail!=null) showDetail(false) else pendingDetail?.let { openDetail(it,directPlayback,autoplay=false) } ?: showCatalog(restoring=true)
+                else -> { showCatalog(load=!localCatalog() && catalog.isEmpty() && tabNeedsInitialLoad(),restoring=true); rebuiltCatalog=true }
             }
         } else {
             val waiting=deferredWork; deferredWork=null; waiting?.apply?.invoke()
@@ -486,6 +532,7 @@ class MainActivity: Activity() {
         }
     }
     private fun base(title: String?=null): LinearLayout {
+        detachCatalogShell()
         root.removeAllViews(); root.setBackgroundColor(bg)
         val container=column(); val horizontal=dp(widthDp()*.05f); val vertical=(resources.displayMetrics.heightPixels*.05f).toInt()
         container.setPadding(horizontal,vertical,horizontal,vertical); root.addView(container,FrameLayout.LayoutParams(-1,-1))
@@ -501,7 +548,33 @@ class MainActivity: Activity() {
         }
         artwork.load(view,url,if(focused) ArtworkLoader.PRIORITY_FOCUSED else ArtworkLoader.PRIORITY_VISIBLE)
     }
+    private fun loadCardCover(view: ImageView,url: String,priority: Int,widthPx: Int,heightPx: Int) {
+        artwork.load(view,url,priority,widthPx,heightPx)
+    }
+    private fun cancelColdSwitch() {
+        coldSwitchRunnable?.let { main.removeCallbacks(it) }
+        coldSwitchRunnable=null
+    }
+    private fun cancelMoreWork(sync: Boolean=false) {
+        if(sync) moreWorkScope?.cancel() else moreWorkScope?.cancelAsync(io)
+        moreWorkScope=null; moreWorkJob?.cancel(true); moreWorkJob=null
+        activeMoreCursor?.loadingMore=false; activeMoreCursor=null
+        searchLoadingMore=false
+    }
+    private fun cancelFeedWork(sync: Boolean=false) {
+        cancelColdSwitch()
+        if(sync) {
+            feedWorkScope?.cancel(); homeHydrateScope?.cancel()
+        } else {
+            feedWorkScope?.cancelAsync(io); homeHydrateScope?.cancelAsync(io)
+        }
+        feedWorkScope=null; feedWorkJob?.cancel(true); feedWorkJob=null
+        homeHydrateScope=null; homeHydrateJob?.cancel(true); homeHydrateJob=null
+        cancelMoreWork(sync)
+        feedCursors.values.forEach { it.loadingMore=false }
+    }
     private fun cancelWork(sync: Boolean=false) {
+        cancelFeedWork(sync)
         deferredWork?.discard?.invoke(); deferredWork=null
         if(sync) workScope?.cancel() else workScope?.cancelAsync(io)
         workScope=null
@@ -509,19 +582,35 @@ class MainActivity: Activity() {
         (io as? java.util.concurrent.ThreadPoolExecutor)?.purge()
     }
     private fun invalidatePage() {
-        generation++; cancelWork(); artwork.cancelPage()
+        generation++; cancelWork(); artwork.cancelPage(clearMemory=false)
     }
-    private fun releaseCatalogViews() {
+    /** Detaches cached catalogShell from root without destroying Views (0 ghost View.GONE nodes in decorView). */
+    private fun detachCatalogShell() {
         homeScreen?.let { homePosition=it.capturePosition() }
-        catalogScroll?.let { scrollPositions[catalogPageKey]=it.scrollY }
-        catalogBody=null
-        homeScreen=null; selectionPreview=null; catalogScroll=null
+        val shell=catalogShell ?: return
+        (shell.parent as? ViewGroup)?.removeView(shell)
+    }
+    private fun clearCachedCatalogViews() {
+        detachCatalogShell()
+        catalogTabHost?.removeAllViews()
+        catalogShell=null; catalogShellTopRow=null; catalogTypeRow=null; catalogTypeDock=null; catalogTypeHint=null; catalogTabHost=null
+        catalogShellFontScale=0f; catalogShellWidthPx=0
+        renderedCategoryKey=""; renderedRankingKey=""
+        homeScreen=null; selectionPreview=null; activeWaterfall=null
+        categoryPane=null; categoryWaterfall=null; categoryPreview=null; categoryRailScroll=null; categoryRail=null; categoryRailBuiltLib=null
+        rankingPane=null; rankingTitleView=null; rankingBoardRow=null; rankingBoardBuiltGroup=null; rankingWaterfall=null; rankingPreview=null
+        searchPane=null; searchWaterfall=null; searchPreview=null; searchSummaryView=null
+        favoritesPane=null; favoritesHeaderRow=null; favoritesWaterfall=null; favoritesPreview=null
+        historyPane=null; historyHeaderRow=null; historyAccountHint=null; historyWaterfall=null; historyPreview=null
+        settingsPane=null
+        collectionPane=null; collectionWaterfall=null; collectionPreview=null; collectionTitleView=null
         nav.clear(); typeButtons.clear(); searchInput=null; searchButton=null; searchStatus=null; searchActions.clear()
         historyManage=null; rankRefresh=null; rankSubtitle=null; rankGroupButtons.clear(); rankBoardButtons.clear()
         categoryLibraryButtons.clear(); categoryRailButtons.clear(); categoryRefresh=null; categoryStatus=null
-        collectionBack=null; favoriteBadges.clear()
-        favoriteStatus=null; favoriteCheck=null; favoriteFolderButton=null; tabAccountButton=null; homeUpdates=null; accountButton=null; resumeCards.clear()
-        catalogCards.clear(); cardImages.clear()
+        collectionBack=null; favoriteStatus=null; favoriteCheck=null; favoriteFolderButton=null; tabAccountButton=null; accountButton=null
+    }
+    private fun releaseCatalogViews() {
+        detachCatalogShell()
     }
     private fun <T> work(action: ()->T,done: (T)->Unit,failed: (Throwable)->Unit) {
         cancelWork()
@@ -551,14 +640,6 @@ class MainActivity: Activity() {
         parent.addView(text(detail,TvStyle.TEXT_META_SP,muted))
         return addButton(parent,"重试",onClick=retry).apply { requestFocus() }
     }
-    private fun putBoundedCache(cache: LinkedHashMap<String,CatalogPage>,key: String,value: CatalogPage,maxEntries: Int=24) {
-        cache.remove(key)
-        cache[key]=value
-        while(cache.size>maxEntries) {
-            val eldest=cache.keys.firstOrNull() ?: break
-            cache.remove(eldest)
-        }
-    }
     private fun tabNeedsInitialLoad(target: NavTab=tab): Boolean = when(target) {
         NavTab.HOME,NavTab.CATEGORY,NavTab.RANKING -> true
         NavTab.SEARCH -> query.isNotBlank()
@@ -568,31 +649,11 @@ class MainActivity: Activity() {
         val slug=selectedCategorySlug ?: return "全部"
         return repository.categories(categoryLibrary).firstOrNull { it.slug==slug }?.name ?: slug
     }
-    private fun categoryStatusText(loading: Boolean=false): String {
+    private fun categoryStatusText(loading: Boolean=false,loadedCount: Int=0): String {
         val activeName=activeCategoryName()
         return if(loading) "${categoryLibrary.label} · $activeName · 加载中…"
-        else "${categoryLibrary.label} · $activeName · 共 ${categoryTotalPages ?: "?"} 页"
-    }
-    private fun captureFocusedControl(): String? {
-        if(categoryRefresh?.hasFocus()==true) return "catrefresh"
-        if(rankRefresh?.hasFocus()==true) return "rankrefresh"
-        categoryLibraryButtons.entries.firstOrNull { it.value.hasFocus() }?.let { return "catlib:${it.key.slug}" }
-        categoryRailButtons.entries.firstOrNull { it.value.hasFocus() }?.let { return "cat:${it.key}" }
-        rankGroupButtons.entries.firstOrNull { it.value.hasFocus() }?.let { return "rankgroup:${it.key.id}" }
-        rankBoardButtons.entries.firstOrNull { it.value.hasFocus() }?.let { return "rankboard:${it.key}" }
-        return null
-    }
-    private fun requestControlFocus(control: String?): Boolean {
-        if(control.isNullOrBlank()) return false
-        return when {
-            control=="catrefresh" -> categoryRefresh?.requestFocus()==true
-            control=="rankrefresh" -> rankRefresh?.requestFocus()==true
-            control.startsWith("catlib:") -> categoryLibraryButtons.entries.firstOrNull { it.key.slug==control.removePrefix("catlib:") }?.value?.requestFocus()==true
-            control.startsWith("cat:") -> categoryRailButtons[control.removePrefix("cat:")]?.requestFocus()==true
-            control.startsWith("rankgroup:") -> rankGroupButtons.entries.firstOrNull { it.key.id==control.removePrefix("rankgroup:") }?.value?.requestFocus()==true
-            control.startsWith("rankboard:") -> rankBoardButtons[control.removePrefix("rankboard:")]?.requestFocus()==true
-            else -> false
-        }
+        else if(loadedCount>0) "${categoryLibrary.label} · $activeName · 已载入 $loadedCount 部"
+        else "${categoryLibrary.label} · $activeName"
     }
     private fun saveCurrentTabState() {
         val currentToSave=if(tab==NavTab.SEARCH && catalog.isEmpty()) {
@@ -600,7 +661,24 @@ class MainActivity: Activity() {
         } else {
             CatalogState(page,catalog,hasMore,ranking,loadedPages,catalogNotice,foundCount,if(tab==NavTab.CATEGORY) categoryTotalPages else null)
         }
-        tabState[tab]=currentToSave; tabFocus[tab]=catalogFocus
+        tabState[tab]=currentToSave
+        val capturedFocus=when {
+            tab==NavTab.HOME && collection==null -> homeScreen?.capturePosition()?.also { homePosition=it }?.focus ?: catalogFocus
+            activeWaterfall!=null -> activeWaterfall?.captureFocusedKey().orEmpty().ifBlank { catalogFocus }
+            else -> catalogFocus
+        }
+        tabFocus[tab]=capturedFocus
+        val renderedMatches=when {
+            activeFeedKey.startsWith("cat:") -> renderedCategoryKey==activeFeedKey
+            activeFeedKey.startsWith("rank:") -> renderedRankingKey==activeFeedKey
+            else -> true
+        }
+        if(renderedMatches && activeFeedKey.isNotEmpty() && (activeWaterfall?.currentItemCount() ?: 0)>0) {
+            cursorFor(activeFeedKey).apply {
+                focusKey=capturedFocus
+                scrollPos=activeWaterfall?.captureFocusedIndex() ?: scrollPos
+            }
+        }
     }
     private fun openCategoryBrowser(targetLibrary: CategoryLibrary) {
         leaveCollection()
@@ -618,7 +696,7 @@ class MainActivity: Activity() {
             val saved=tabState[NavTab.CATEGORY]
             page=saved?.page ?: 1; catalog=saved?.items ?: emptyList(); hasMore=saved?.hasMore ?: false; ranking=saved?.ranking; catalogFocus=tabFocus[NavTab.CATEGORY].orEmpty()
             loadedPages=saved?.loadedPages ?: 1; catalogNotice=saved?.notice.orEmpty(); foundCount=saved?.foundCount ?: 0; categoryTotalPages=saved?.totalPages
-            showCatalog(load=catalog.isEmpty(),focusControl="grid")
+            showCatalog(load=true,focusControl="grid")
         }
     }
     private fun switchTab(next: NavTab) {
@@ -637,7 +715,7 @@ class MainActivity: Activity() {
         val saved=tabState[next]; page=saved?.page ?: 1; catalog=saved?.items ?: emptyList(); hasMore=saved?.hasMore ?: false; ranking=saved?.ranking; catalogFocus=tabFocus[next].orEmpty()
         loadedPages=saved?.loadedPages ?: 1; catalogNotice=saved?.notice.orEmpty(); foundCount=saved?.foundCount ?: 0
         if(next==NavTab.CATEGORY) categoryTotalPages=saved?.totalPages
-        showCatalog(load=(catalog.isEmpty() && tabNeedsInitialLoad(next)),focusControl=if(next==NavTab.CATEGORY && catalog.isEmpty()) "grid" else null)
+        showCatalog(load=tabNeedsInitialLoad(next),focusNav=(next==NavTab.SETTINGS))
     }
     private fun switchContentType(type: ContentType) {
         if(library.contentType==type) return
@@ -646,8 +724,8 @@ class MainActivity: Activity() {
         library.contentType=type
         searchCatalog=newSearchCatalog()
         committedSearchState=null
+        searchSeenIds.clear(); searchNextPage=1; searchLoadingMore=false
         for(targetTab in listOf(NavTab.HOME,NavTab.SEARCH)) { tabState.remove(targetTab); tabFocus.remove(targetTab) }
-        releaseCatalogViews()
         page=1; catalog=emptyList(); hasMore=false; ranking=null; catalogFocus=""; homePosition=null
         showCatalog(load=(tab==NavTab.HOME || (tab==NavTab.SEARCH && query.isNotBlank())),focusType=true)
     }
@@ -674,43 +752,33 @@ class MainActivity: Activity() {
                 if(status.signedIn && favoriteFolderFilter!=null) account.favoritesForFolder(favoriteFolderFilter) else library.favorites()
             } else library.history().map { it.series }
     }
-    private fun showCatalog(load: Boolean=false,focusNav: Boolean=false,focusType: Boolean=false,forceRefresh: Boolean=false,focusControl: String?=null) {
-        if(tab==NavTab.CATEGORY && !categoryLibraryInitialized) {
-            categoryLibrary=CategoryLibrary.fromContentType(library.contentType)
-            categoryLibraryInitialized=true
+    private fun maybeStartPrewarm() {
+        if(homePrewarmStarted || networkMetered() || !networkAvailable()) return
+        homePrewarmStarted=true
+        val catLib=if(categoryLibraryInitialized) categoryLibrary else CategoryLibrary.fromContentType(library.contentType)
+        val rankGroup=if(rankBoardInitialized) selectedRankBoard.group else CatalogTaxonomy.defaultBoard(library.contentType).group
+        repository.prewarmCatalogFeeds(library.contentType,catLib,rankGroup)
+    }
+    private fun ensureCatalogShell(): LinearLayout {
+        val curScale=resources.configuration.fontScale
+        val curWidth=resources.displayMetrics.widthPixels
+        if(catalogShell!=null && (catalogShellFontScale!=curScale || catalogShellWidthPx!=curWidth)) {
+            clearCachedCatalogViews()
         }
-        if(tab==NavTab.RANKING && !rankBoardInitialized) {
-            selectedRankBoard=CatalogTaxonomy.defaultBoard(library.contentType)
-            lastRankBoardByGroup[selectedRankBoard.group]=selectedRankBoard
-            rankBoardInitialized=true
-        }
-        val previousSearch=if(tab==NavTab.SEARCH && catalog.isNotEmpty()) CatalogState(lastSearchPage,catalog,hasMore,ranking,loadedPages,catalogNotice,foundCount) else null
-        initialCatalogPending=false; restoreStoppedPage=false; pendingDetail=null
-        var needsNetwork=load
-        if(load) {
-            val categoryKey=if(tab==NavTab.CATEGORY) "${categoryLibrary.slug}:${selectedCategorySlug.orEmpty()}:$page" else ""
-            val rankKey=if(tab==NavTab.RANKING) "${selectedRankBoard.slug}:$page" else ""
-            val cachedCategory=if(tab==NavTab.CATEGORY && !forceRefresh) categoryPageCache[categoryKey] else null
-            val cachedRank=if(tab==NavTab.RANKING && !forceRefresh) rankPageCache[rankKey] else null
-            if(cachedCategory!=null) {
-                catalog=cachedCategory.items; hasMore=cachedCategory.hasMore; ranking=null; homeFromCache=false
-                loadedPages=cachedCategory.loadedPages; catalogNotice=cachedCategory.notice; foundCount=cachedCategory.foundCount; categoryTotalPages=cachedCategory.totalPages
-                needsNetwork=false
-            } else if(cachedRank!=null) {
-                catalog=cachedRank.items; hasMore=cachedRank.hasMore; ranking=cachedRank.ranking; homeFromCache=false
-                loadedPages=cachedRank.loadedPages; catalogNotice=cachedRank.notice; foundCount=cachedRank.foundCount
-                needsNetwork=false
-            } else {
-                // Never cache a new page number with the previous page's results while a request is pending.
-                val cached=if(tab==NavTab.HOME && page==1) library.cachedHome(library.contentType) else null
-                catalog=cached?.items ?: emptyList(); hasMore=cached?.hasMore ?: false; ranking=null; homeFromCache=cached!=null
-                loadedPages=cached?.loadedPages ?: 1; catalogNotice=""; foundCount=0
-                if(tab==NavTab.CATEGORY) categoryTotalPages=null
+        val existing=catalogShell
+        if(existing!=null) {
+            if(existing.parent!==root) {
+                root.removeAllViews(); root.setBackgroundColor(bg)
+                root.addView(existing,FrameLayout.LayoutParams(-1,-1))
             }
+            syncShellChrome()
+            return existing
         }
-        invalidatePage(); cancelPrefetch(); screen="catalog"; releaseCatalogViews(); val container=base()
-        if(foreground && library.isLoaded && accountReady && !favoriteMonitor.running) main.post { if(foreground && accountReady && screen=="catalog") favoriteMonitor.check() }
-        val largeTop=resources.configuration.fontScale>1.2f
+        catalogShellFontScale=curScale; catalogShellWidthPx=curWidth
+        val container=column()
+        val horizontal=dp(widthDp()*.05f); val vertical=(resources.displayMetrics.heightPixels*.05f).toInt()
+        container.setPadding(horizontal,vertical,horizontal,vertical)
+        val largeTop=curScale>1.2f
         val top=row().apply { setPadding(0,0,0,dp(8)) }
         val brand=row()
         brand.addView(ImageView(this).apply { setImageResource(com.hongguotv.nativeapp.R.drawable.app_icon) },lp(dp(30),dp(30)).apply { rightMargin=dp(8) })
@@ -722,6 +790,7 @@ class MainActivity: Activity() {
         val navDock=row().apply { setPadding(dp(4),dp(4),dp(4),dp(4)); background=TvStyle.panelBackground(this@MainActivity,radiusDp=TvStyle.RADIUS_PANEL) }
         val tabs=NavTab.entries
         val navPadH=dp(if(largeTop) 8 else 12)
+        nav.clear()
         tabs.forEachIndexed { index,navTab ->
             val selectedTab=navTab==tab
             val item=button(navTab.label,selectedTab) { switchTab(navTab) }
@@ -740,351 +809,404 @@ class MainActivity: Activity() {
             nav+=item
         }
         top.addView(navDock,lp(-2,-2))
+        top.addView(Space(this),lp(0,1).apply { weight=1f })
         container.addView(top)
         container.addView(View(this).apply { setBackgroundColor(TvStyle.outline) },lp(-1,dp(1)).apply { bottomMargin=dp(8) })
-        if(tab==NavTab.SETTINGS) {
-            val scroll=ScrollView(this); val body=column(); scroll.addView(body); container.addView(scroll,lp(-1,0).apply { weight=1f })
-            settings(body); if(focusNav) nav[tab.ordinal].requestFocus(); return
-        }
-        if(tab==NavTab.HOME || tab==NavTab.SEARCH) {
-            val types=row().apply { setPadding(0,dp(6),0,dp(6)) }
-            if(!inlineContentFilters()) types.addView(text("片库",TvStyle.TEXT_META_SP,muted),lp(-2,-2).apply { rightMargin=dp(10) })
-            val typeDock=row().apply { setPadding(dp(3),dp(3),dp(3),dp(3)); background=TvStyle.panelBackground(this@MainActivity,radiusDp=TvStyle.RADIUS_MD) }
-            val entries=ContentType.entries
-            val typePadH=dp(if(largeTop) 9 else 12)
-            entries.forEachIndexed { idx,type ->
-                val selectedType=library.contentType==type
-                val btn=button(type.label,selectedType) { switchContentType(type) }.apply {
-                    isSelected=selectedType; nextFocusUpId=nav[tab.ordinal].id
-                    textSize=TvStyle.TEXT_META_SP; maxLines=1; minHeight=dp(TvStyle.MIN_TARGET_DP); setPadding(typePadH,dp(8),typePadH,dp(8))
-                    background=TvStyle.accentPillBackground(this@MainActivity,normalFill=Color.TRANSPARENT,radiusDp=8)
-                    setTextColor(TvStyle.accentFocusTextColor(defaultColor=muted,selectedColor=accent))
-                    setTypeface(null,if(selectedType) Typeface.BOLD else Typeface.NORMAL)
-                }
-                typeDock.addView(btn,lp(-2,-2).apply { if(idx<entries.lastIndex) rightMargin=dp(3) })
-                typeButtons[type]=btn
+
+        val typeDock=row().apply { setPadding(dp(3),dp(3),dp(3),dp(3)); background=TvStyle.panelBackground(this@MainActivity,radiusDp=TvStyle.RADIUS_MD) }
+        val entries=ContentType.entries
+        val typePadH=dp(if(largeTop) 9 else 12)
+        typeButtons.clear()
+        entries.forEachIndexed { idx,type ->
+            val selectedType=library.contentType==type
+            val btn=button(type.label,selectedType) { switchContentType(type) }.apply {
+                isSelected=selectedType
+                textSize=TvStyle.TEXT_META_SP; maxLines=1; minHeight=dp(TvStyle.MIN_TARGET_DP); setPadding(typePadH,dp(8),typePadH,dp(8))
+                background=TvStyle.accentPillBackground(this@MainActivity,normalFill=Color.TRANSPARENT,radiusDp=8)
+                setTextColor(TvStyle.accentFocusTextColor(defaultColor=muted,selectedColor=accent))
+                setTypeface(null,if(selectedType) Typeface.BOLD else Typeface.NORMAL)
             }
+            typeDock.addView(btn,lp(-2,-2).apply { if(idx<entries.lastIndex) rightMargin=dp(3) })
+            typeButtons[type]=btn
+        }
+        val typeRow=row().apply { setPadding(0,dp(6),0,dp(6)) }
+        typeRow.addView(text("片库",TvStyle.TEXT_META_SP,muted),lp(-2,-2).apply { rightMargin=dp(10) })
+        val typeHint=text("长按确认 · 管理片单",TvStyle.TEXT_META_SP,muted).apply { setPadding(dp(14),0,0,0) }
+        val host=FrameLayout(this)
+        container.addView(host,lp(-1,0).apply { weight=1f })
+
+        catalogShell=container; catalogShellTopRow=top; catalogTypeRow=typeRow; catalogTypeDock=typeDock; catalogTypeHint=typeHint; catalogTabHost=host
+        root.removeAllViews(); root.setBackgroundColor(bg)
+        root.addView(container,FrameLayout.LayoutParams(-1,-1))
+        syncShellChrome()
+        return container
+    }
+    private fun syncShellChrome() {
+        val shell=catalogShell ?: return
+        val top=catalogShellTopRow ?: return
+        val dock=catalogTypeDock ?: return
+        val typeRow=catalogTypeRow ?: return
+        val hint=catalogTypeHint ?: return
+        NavTab.entries.forEachIndexed { idx,navTab ->
+            val btn=nav.getOrNull(idx) as? TextView ?: return@forEachIndexed
+            val selected=navTab==tab
+            btn.isSelected=selected
+            btn.setTypeface(null,if(selected || btn.hasFocus()) Typeface.BOLD else Typeface.NORMAL)
+        }
+        ContentType.entries.forEach { type ->
+            val btn=typeButtons[type] as? TextView ?: return@forEach
+            val selected=library.contentType==type
+            btn.isSelected=selected
+            btn.setTypeface(null,if(selected || btn.hasFocus()) Typeface.BOLD else Typeface.NORMAL)
+            btn.nextFocusUpId=nav.getOrNull(tab.ordinal)?.id ?: btn.id
+        }
+        val showTypeDock=tab==NavTab.HOME || tab==NavTab.SEARCH
+        (dock.parent as? ViewGroup)?.removeView(dock)
+        (hint.parent as? ViewGroup)?.removeView(hint)
+        (typeRow.parent as? ViewGroup)?.removeView(typeRow)
+        if(showTypeDock) {
             if(inlineContentFilters()) {
-                top.addView(Space(this),lp(0,1).apply { weight=1f })
-                top.addView(typeDock,lp(-2,-2))
+                top.addView(dock,lp(-2,-2))
             } else {
-                types.addView(typeDock,lp(-2,-2))
-                if(tab==NavTab.HOME) types.addView(text("长按确认 · 管理片单",TvStyle.TEXT_META_SP,muted).apply { setPadding(dp(14),0,0,0) })
-                container.addView(types)
+                typeRow.addView(dock,lp(-2,-2))
+                if(tab==NavTab.HOME) typeRow.addView(hint,lp(-2,-2))
+                shell.addView(typeRow,2)
             }
-            nav.forEach { it.nextFocusDownId=typeButtons.getValue(library.contentType).id }
-        }
-        if(tab==NavTab.SEARCH) {
-            val searchRow=row(); val input=EditText(this).apply { id=View.generateViewId(); hint="输入完整剧名，或试试题材关键词"; setText(query); textSize=16f; setTextColor(white); setHintTextColor(muted); isSingleLine=true; maxLines=1; filters=arrayOf(android.text.InputFilter.LengthFilter(80)); imeOptions=android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH; setPadding(dp(14),0,dp(14),0); background=TvStyle.inputBackground(this@MainActivity) }
-            searchRow.addView(input,lp(0,dp(45)).apply { weight=1f; rightMargin=dp(10) })
-            fun search() { val next=input.text.toString().trim(); if(next.isBlank()) { input.requestFocus(); return }; runSearch(next) }
-            searchInput=input; searchButton=addButton(searchRow,"搜索") { search() }; input.nextFocusUpId=typeButtons.getValue(library.contentType).id; searchButton?.nextFocusUpId=input.nextFocusUpId
-            lateinit var recent: TextView
-            recent=addButton(searchRow,"历史") { showSearchHistory(recent) }; recent.nextFocusUpId=input.nextFocusUpId
-            lateinit var phone: TextView
-            phone=addButton(searchRow,"手机输入") { (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(input.windowToken,0); tvTools.phoneInput(phone) { runSearch(it) } }; phone.nextFocusUpId=input.nextFocusUpId
-            searchActions.addAll(listOf(recent,phone))
-            typeButtons.values.forEach { it.nextFocusDownId=input.id }
-            input.setOnEditorActionListener { _,_,_-> search(); true }; container.addView(searchRow)
-            if(inlineContentFilters()) nav.forEach { it.nextFocusDownId=input.id }
-        } else if(tab==NavTab.CATEGORY) {
-            val heading=row().apply { setPadding(0,dp(4),0,dp(8)) }
-            heading.addView(text("内容分类",if(largeTop) 19f else 22f).apply {
-                setTypeface(null,Typeface.BOLD); maxLines=1; ellipsize=TextUtils.TruncateAt.END
-            },lp(-2,-2).apply { rightMargin=dp(12) })
-            val libDock=row().apply { setPadding(dp(3),dp(3),dp(3),dp(3)); background=TvStyle.panelBackground(this@MainActivity,radiusDp=TvStyle.RADIUS_MD) }
-            val libEntries=CategoryLibrary.entries
-            val libPadH=dp(if(largeTop) 10 else 14)
-            libEntries.forEachIndexed { idx,lib ->
-                val selectedLib=lib==categoryLibrary
-                val btn=button(lib.label,selectedLib) {
-                    if(categoryLibrary!=lib) {
-                        categoryLibrary=lib; categoryLibraryInitialized=true; selectedCategorySlug=null
-                        page=1; catalogFocus=""; categoryTotalPages=null
-                        showCatalog(load=true,focusControl="catlib:${lib.slug}")
-                    }
-                }.apply {
-                    isSelected=selectedLib; nextFocusUpId=nav[NavTab.CATEGORY.ordinal].id
-                    textSize=TvStyle.TEXT_META_SP; maxLines=1; minHeight=dp(TvStyle.MIN_TARGET_DP); setPadding(libPadH,dp(8),libPadH,dp(8))
-                    background=TvStyle.accentPillBackground(this@MainActivity,normalFill=Color.TRANSPARENT,radiusDp=8)
-                    setTextColor(TvStyle.accentFocusTextColor(defaultColor=muted,selectedColor=accent))
-                    setTypeface(null,if(selectedLib) Typeface.BOLD else Typeface.NORMAL)
-                    setOnFocusChangeListener { _,focused ->
-                        setTypeface(null,if(focused || lib==categoryLibrary) Typeface.BOLD else Typeface.NORMAL)
-                        TvStyle.applyFocusElevation(this,focused)
-                    }
-                }
-                libDock.addView(btn,lp(-2,-2).apply { if(idx<libEntries.lastIndex) rightMargin=dp(3) })
-                categoryLibraryButtons[lib]=btn
+            typeButtons[library.contentType]?.id?.let { typeId ->
+                nav.forEach { it.nextFocusDownId=typeId }
             }
-            heading.addView(libDock,lp(-2,-2))
-            categoryStatus=text(categoryStatusText(loading=needsNetwork),TvStyle.TEXT_META_SP,muted).apply {
-                maxLines=1; ellipsize=TextUtils.TruncateAt.END; gravity=Gravity.END or Gravity.CENTER_VERTICAL
-            }
-            heading.addView(categoryStatus,lp(0,-2).apply { weight=1f; leftMargin=dp(12); rightMargin=dp(10) })
-            categoryRefresh=addButton(heading,"刷新分类") {
-                val prefix="${categoryLibrary.slug}:${selectedCategorySlug.orEmpty()}:"
-                categoryPageCache.keys.removeAll { it.startsWith(prefix) }
-                page=1; catalogFocus=""; categoryTotalPages=null
-                showCatalog(load=true,forceRefresh=true,focusControl="grid")
-            }.apply {
-                textSize=TvStyle.TEXT_META_SP; minHeight=dp(TvStyle.MIN_TARGET_DP); nextFocusUpId=nav[NavTab.CATEGORY.ordinal].id
-                (layoutParams as? LinearLayout.LayoutParams)?.rightMargin=0
-            }
-            container.addView(heading)
-            val headerRow=libEntries.mapNotNull { categoryLibraryButtons[it] }+listOfNotNull(categoryRefresh)
-            headerRow.forEachIndexed { idx,btn ->
-                btn.nextFocusUpId=nav[NavTab.CATEGORY.ordinal].id
-                btn.nextFocusLeftId=headerRow.getOrNull(idx-1)?.id ?: btn.id
-                btn.nextFocusRightId=headerRow.getOrNull(idx+1)?.id ?: btn.id
-            }
-            val activeLibBtn=categoryLibraryButtons[categoryLibrary] ?: nav[NavTab.CATEGORY.ordinal]
-            nav.forEach { it.nextFocusDownId=activeLibBtn.id }
-        } else if(tab==NavTab.RANKING) {
-            val heading=row().apply { setPadding(0,dp(4),0,dp(6)) }
-            heading.addView(text(selectedRankBoard.title,if(largeTop) 19f else 22f).apply {
-                setTypeface(null,Typeface.BOLD); maxLines=1; ellipsize=TextUtils.TruncateAt.END
-            },lp(-2,-2).apply { rightMargin=dp(12) })
-            val groupDock=row().apply { setPadding(dp(3),dp(3),dp(3),dp(3)); background=TvStyle.panelBackground(this@MainActivity,radiusDp=TvStyle.RADIUS_MD) }
-            val groups=RankGroup.entries
-            val groupPadH=dp(if(largeTop) 9 else 13)
-            groups.forEachIndexed { idx,group ->
-                val selectedGroup=group==selectedRankBoard.group
-                val btn=button(group.label,selectedGroup) {
-                    if(selectedRankBoard.group!=group) {
-                        selectedRankBoard=lastRankBoardByGroup[group] ?: CatalogTaxonomy.boardsFor(group).first()
-                        lastRankBoardByGroup[group]=selectedRankBoard
-                        page=1; catalogFocus=""
-                        showCatalog(load=true,focusControl="rankgroup:${group.id}")
-                    }
-                }.apply {
-                    isSelected=selectedGroup; nextFocusUpId=nav[NavTab.RANKING.ordinal].id
-                    textSize=TvStyle.TEXT_META_SP; maxLines=1; minHeight=dp(TvStyle.MIN_TARGET_DP); setPadding(groupPadH,dp(7),groupPadH,dp(7))
-                    background=TvStyle.accentPillBackground(this@MainActivity,normalFill=Color.TRANSPARENT,radiusDp=8)
-                    setTextColor(TvStyle.accentFocusTextColor(defaultColor=muted,selectedColor=accent))
-                    setTypeface(null,if(selectedGroup) Typeface.BOLD else Typeface.NORMAL)
-                    setOnFocusChangeListener { _,focused ->
-                        setTypeface(null,if(focused || group==selectedRankBoard.group) Typeface.BOLD else Typeface.NORMAL)
-                        TvStyle.applyFocusElevation(this,focused)
-                    }
-                }
-                groupDock.addView(btn,lp(-2,-2).apply { if(idx<groups.lastIndex) rightMargin=dp(3) })
-                rankGroupButtons[group]=btn
-            }
-            heading.addView(groupDock,lp(-2,-2))
-            heading.addView(Space(this),lp(0,1).apply { weight=1f })
-            rankRefresh=addButton(heading,"刷新榜单") {
-                val prefix="${selectedRankBoard.slug}:"
-                rankPageCache.keys.removeAll { it.startsWith(prefix) }
-                page=1; catalogFocus=""
-                showCatalog(load=true,forceRefresh=true,focusControl="rankrefresh")
-            }.apply {
-                textSize=TvStyle.TEXT_META_SP; minHeight=dp(TvStyle.MIN_TARGET_DP); nextFocusUpId=nav[NavTab.RANKING.ordinal].id
-                (layoutParams as? LinearLayout.LayoutParams)?.rightMargin=0
-            }
-            container.addView(heading)
-            val boardScroll=HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled=false; clipToPadding=false }
-            val boardRow=row().apply { setPadding(0,dp(2),0,dp(4)) }
-            val boards=CatalogTaxonomy.boardsFor(selectedRankBoard.group)
-            val boardPadH=dp(if(largeTop) 11 else 14)
-            boards.forEachIndexed { idx,board ->
-                val selectedBoard=board.slug==selectedRankBoard.slug
-                val btn=button(board.shortLabel,selectedBoard) {
-                    if(selectedRankBoard.slug!=board.slug) {
-                        selectedRankBoard=board
-                        lastRankBoardByGroup[board.group]=board
-                        page=1; catalogFocus=""
-                        showCatalog(load=true,focusControl="rankboard:${board.slug}")
-                    }
-                }.apply {
-                    isSelected=selectedBoard
-                    textSize=TvStyle.TEXT_META_SP; maxLines=1; minHeight=dp(TvStyle.MIN_TARGET_DP); setPadding(boardPadH,dp(7),boardPadH,dp(7))
-                    background=TvStyle.dialogActionBackground(this@MainActivity)
-                    setTextColor(TvStyle.accentFocusTextColor())
-                    setTypeface(null,if(selectedBoard) Typeface.BOLD else Typeface.NORMAL)
-                    setOnFocusChangeListener { _,focused ->
-                        setTypeface(null,if(focused || board.slug==selectedRankBoard.slug) Typeface.BOLD else Typeface.NORMAL)
-                        TvStyle.applyFocusElevation(this,focused)
-                    }
-                }
-                boardRow.addView(btn,lp(-2,-2).apply { if(idx<boards.lastIndex) rightMargin=dp(8) })
-                rankBoardButtons[board.slug]=btn
-            }
-            boardScroll.addView(boardRow)
-            container.addView(boardScroll,lp(-1,-2))
-            val defaultSub="官方榜单 · ${selectedRankBoard.title}"
-            rankSubtitle=text(if(needsNetwork) "正在读取${selectedRankBoard.title}…" else ranking?.updatedText?.ifBlank { defaultSub } ?: defaultSub,TvStyle.TEXT_META_SP,muted)
-                .apply { setPadding(0,dp(2),0,dp(6)) }
-            container.addView(rankSubtitle)
-            val activeGroupBtn=rankGroupButtons[selectedRankBoard.group]!!
-            val activeBoardBtn=rankBoardButtons[selectedRankBoard.slug]!!
-            val row1=groups.mapNotNull { rankGroupButtons[it] }+listOfNotNull(rankRefresh)
-            row1.forEachIndexed { idx,btn ->
-                btn.nextFocusUpId=nav[NavTab.RANKING.ordinal].id
-                btn.nextFocusDownId=activeBoardBtn.id
-                btn.nextFocusLeftId=row1.getOrNull(idx-1)?.id ?: btn.id
-                btn.nextFocusRightId=row1.getOrNull(idx+1)?.id ?: btn.id
-            }
-            val row2=boards.mapNotNull { rankBoardButtons[it.slug] }
-            row2.forEachIndexed { idx,btn ->
-                btn.nextFocusUpId=activeGroupBtn.id
-                btn.nextFocusDownId=rankRefresh!!.id
-                btn.nextFocusLeftId=row2.getOrNull(idx-1)?.id ?: btn.id
-                btn.nextFocusRightId=row2.getOrNull(idx+1)?.id ?: btn.id
-            }
-            nav.forEach { it.nextFocusDownId=activeGroupBtn.id }
-        } else if(tab==NavTab.FAVORITES || tab==NavTab.HISTORY) {
-            val status=account.status()
-            val heading=row().apply { setPadding(0,dp(14),0,dp(6)) }
-            heading.addView(text(if(tab==NavTab.FAVORITES) "我的收藏" else "接着上次看",25f).apply { setTypeface(null,Typeface.BOLD) },lp(0,-2).apply { weight=1f })
-            if(tab==NavTab.FAVORITES && status.signedIn && status.folders.isNotEmpty()) {
-                val filterLabel=when(favoriteFolderFilter) {
-                    null -> "全部"
-                    CloudFavoritesState.UNFILED_FOLDER -> "未分类"
-                    else -> favoriteFolderFilter!!
-                }
-                favoriteFolderButton=addButton(heading,"收藏夹：$filterLabel") {
-                    val labels=mutableListOf("全部")
-                    val values=mutableListOf<String?>(null)
-                    if(status.hasUnfiledFavorites) { labels+="未分类"; values+=CloudFavoritesState.UNFILED_FOLDER }
-                    status.folders.forEach { folder -> labels+=folder; values+=folder }
-                    tvTools.choose("筛选官方收藏夹",labels,favoriteFolderButton,{ index ->
-                        favoriteFolderFilter=values[index]
-                        page=1; catalogFocus=""; showCatalog()
-                    })
-                }.apply { nextFocusUpId=nav[tab.ordinal].id }
-            }
-            tabAccountButton=addButton(heading,if(status.signedIn) "红果账号 · ${status.name}" else "扫码登录同步") {
-                tvTools.account(account,tabAccountButton)
-            }.apply { nextFocusUpId=nav[tab.ordinal].id }
-            if(tab==NavTab.FAVORITES) {
-                favoriteCheck=addButton(heading,"检查更新") { favoriteMonitor.check(force=true) }.apply { nextFocusUpId=nav[tab.ordinal].id }
-            }
-            if(tab==NavTab.HISTORY && library.history().isNotEmpty()) {
-                historyManage=addButton(heading,"管理记录") {
-                    val rows=library.history()
-                    tvTools.choose("选择要管理的观看记录",rows.map { it.series.title },historyManage,{ index -> manageHistory(rows[index].series,historyManage) },"清空记录") {
-                        tvTools.confirm("清空观看记录","将删除本机所有观看进度，收藏会保留。",historyManage) { library.clearHistory(); catalogFocus=""; showCatalog() }
-                    }
-                }.apply { nextFocusUpId=nav[tab.ordinal].id }
-            }
-            container.addView(heading)
-            val headingButtons=listOfNotNull(favoriteFolderButton,tabAccountButton,favoriteCheck,historyManage)
-            headingButtons.firstOrNull()?.let { first -> nav.forEach { it.nextFocusDownId=first.id } }
-            if(tab==NavTab.FAVORITES) {
-                favoriteStatus=text(favoriteStatusText(),TvStyle.TEXT_META_SP,muted).apply { setPadding(0,0,0,dp(6)) }; container.addView(favoriteStatus)
-            } else if(tab==NavTab.HISTORY) {
-                val accountHint=if(status.signedIn) "云端已登录：${status.name} · ${status.message}" else "本机记录 · 点击右上角「扫码登录同步」同步红果观看历史"
-                container.addView(text(accountHint,TvStyle.TEXT_META_SP,muted).apply { setPadding(0,0,0,dp(6)) })
-            }
-        }
-        val body=column(); catalogBody=body; container.addView(body,lp(-1,0).apply { weight=1f })
-        if(localCatalog()) {
-            catalog=localItems(); ranking=null; page=page.coerceIn(1,maxOf(1,(catalog.size+pageSize-1)/pageSize)); hasMore=page*pageSize<catalog.size
-        }
-        if(needsNetwork) {
-            if(tab==NavTab.HOME) catalogGrid(body,focusNav,focusType,loading=true)
-            else if(tab==NavTab.CATEGORY) renderCategoryBrowser(body,focusNav,focusControl,loading=true)
-            else {
-                if(tab==NavTab.SEARCH) { searchStatus=text("正在查找“$query”…",17f,muted).apply { setPadding(0,dp(28),0,dp(18)) }; body.addView(searchStatus) }
-                else message(body,if(tab==NavTab.RANKING) "正在加载${selectedRankBoard.title}…" else "正在加载…")
-                if(focusControl=="rankrefresh") {
-                    rankRefresh?.requestFocus()
-                } else if(focusControl=="grid" && tab==NavTab.RANKING) {
-                    (rankBoardButtons[selectedRankBoard.slug] ?: nav[tab.ordinal]).requestFocus()
-                } else if(!requestControlFocus(focusControl)) {
-                    if(focusType) typeButtons[library.contentType]?.requestFocus() else nav[tab.ordinal].requestFocus()
-                }
-            }
-            val requestTab=tab; val requestPage=page; val requestQuery=query; val requestType=library.contentType
-            val requestCategoryLibrary=categoryLibrary; val requestCategorySlug=selectedCategorySlug
-            val requestRankBoard=selectedRankBoard
-            work({
-                when(requestTab) {
-                    NavTab.HOME -> if(requestPage==1) repository.discover(requestType) else repository.home(requestPage,requestType)
-                    NavTab.CATEGORY -> repository.categoryPage(requestCategoryLibrary,requestCategorySlug,requestPage)
-                    NavTab.RANKING -> repository.ranking(requestRankBoard,requestPage)
-                    else -> searchCatalog.page(requestQuery,requestPage,requestType)
-                }
-            }, { result ->
-                if(requestTab==NavTab.HOME && requestPage==1) library.cacheHome(requestType,result.items,result.hasMore,result.loadedPages)
-                if(requestTab==NavTab.HOME && requestPage==1 && (homeFromCache || tvTools.showing || updater.showing)) {
-                    homeScreen?.refresh?.text="热门已更新 · 按确认查看"
-                    homeScreen?.refresh?.setOnClickListener { catalog=result.items; hasMore=result.hasMore; ranking=result.ranking; loadedPages=result.loadedPages; catalogNotice=result.notice; foundCount=result.foundCount; showCatalog() }
-                } else {
-                    catalog=result.items; hasMore=result.hasMore; ranking=result.ranking
-                    loadedPages=result.loadedPages; catalogNotice=result.notice; foundCount=result.foundCount
-                    if(requestTab==NavTab.CATEGORY) {
-                        categoryTotalPages=result.totalPages
-                        putBoundedCache(categoryPageCache,"${requestCategoryLibrary.slug}:${requestCategorySlug.orEmpty()}:$requestPage",result)
-                        categoryStatus?.text=categoryStatusText(loading=false)
-                    } else if(requestTab==NavTab.RANKING) {
-                        putBoundedCache(rankPageCache,"${requestRankBoard.slug}:$requestPage",result)
-                        rankSubtitle?.text=ranking?.updatedText?.ifBlank { "官方榜单 · ${requestRankBoard.title}" } ?: "官方榜单 · ${requestRankBoard.title}"
-                    } else if(requestTab==NavTab.SEARCH) {
-                        lastSearchPage=requestPage
-                        committedSearchState=CatalogState(requestPage,catalog,hasMore,ranking,loadedPages,catalogNotice,foundCount)
-                    }
-                    val keepNav=nav.any { it.hasFocus() }; val keepType=typeButtons.values.any { it.hasFocus() }
-                    val liveControl=captureFocusedControl()
-                    val resolvedControl=when {
-                        focusControl=="grid" && liveControl=="cat:${requestCategorySlug.orEmpty()}" -> "grid"
-                        focusControl=="grid" && liveControl=="rankboard:${requestRankBoard.slug}" -> null
-                        focusControl=="rankrefresh" && liveControl==null -> null
-                        else -> liveControl ?: focusControl
-                    }
-                    body.removeAllViews()
-                    if(requestTab==NavTab.CATEGORY) renderCategoryBrowser(body,keepNav || focusNav,resolvedControl)
-                    else catalogGrid(body,keepNav || focusNav,keepType || focusType,focusControl=resolvedControl)
-                }
-            }, { problem ->
-                if(requestTab==NavTab.HOME && requestPage==1) {
-                    homeScreen?.refresh?.text=if(catalog.isNotEmpty()) "当前显示上次内容 · 联网后按确认刷新" else "热门暂时无法加载 · 按确认重试"
-                    homeScreen?.refresh?.setOnClickListener { showCatalog(true) }
-                    return@work
-                }
-                catalog=emptyList(); hasMore=false; ranking=null
-                if(requestTab==NavTab.CATEGORY) {
-                    categoryTotalPages=null
-                    categoryStatus?.text="${requestCategoryLibrary.label} · ${activeCategoryName()} · 加载失败"
-                    body.removeAllViews()
-                    renderCategoryBrowser(body,focusNav=false,focusControl=null,loading=false,errorProblem=problem)
-                    return@work
-                }
-                if(requestTab==NavTab.RANKING) rankSubtitle?.text="${requestRankBoard.title}加载失败"
-                if(problem is SearchSessionExpiredException) {
-                    page=1; catalogFocus=""
-                    Toast.makeText(this,"搜索结果已过期，已回到第 1 页刷新",Toast.LENGTH_LONG).show()
-                    showCatalog(true)
-                } else {
-                    body.removeAllViews()
-                    if(requestTab==NavTab.SEARCH && previousSearch!=null) {
-                        page=previousSearch.page; catalog=previousSearch.items; hasMore=previousSearch.hasMore; foundCount=previousSearch.foundCount
-                        catalogNotice="下一页加载失败，当前结果已保留"
-                        val retry=addButton(body,"下一页加载失败 · 按确认重试") { page=requestPage; showCatalog(true) }
-                        catalogGrid(body,false); retry.requestFocus()
-                    } else {
-                        val retryBtn=error(body,problem) { showCatalog(load=true,forceRefresh=true) }
-                        if(requestTab==NavTab.RANKING) {
-                            rankBoardButtons[selectedRankBoard.slug]?.let { retryBtn.nextFocusUpId=it.id }
-                        }
-                    }
-                    if(resumeCards.isNotEmpty()) resumeCards.first().requestFocus()
-                }
-            })
-        } else if(tab==NavTab.CATEGORY) {
-            renderCategoryBrowser(body,focusNav,focusControl)
-        } else {
-            catalogGrid(body,focusNav,focusType,focusControl=focusControl)
         }
     }
-    private fun renderCategoryBrowser(body: LinearLayout,focusNav: Boolean,focusControl: String?=null,loading: Boolean=false,errorProblem: Throwable?=null) {
-        resumeCards.clear(); catalogCards.clear(); cardImages.clear(); collectionBack=null; categoryRailButtons.clear()
-        catalogPageKey="cat:${categoryLibrary.slug}:${selectedCategorySlug.orEmpty()}:$page"
+    private fun attachTabPane(pane: View) {
+        val host=catalogTabHost ?: return
+        if(host.childCount==1 && host.getChildAt(0)===pane) return
+        host.removeAllViews()
+        (pane.parent as? ViewGroup)?.removeView(pane)
+        host.addView(pane,FrameLayout.LayoutParams(-1,-1))
+    }
+    private fun showCatalog(load: Boolean=false,focusNav: Boolean=false,focusType: Boolean=false,forceRefresh: Boolean=false,focusControl: String?=null,restoring: Boolean=false) {
+        if(tab==NavTab.CATEGORY && !categoryLibraryInitialized) {
+            categoryLibrary=CategoryLibrary.fromContentType(library.contentType)
+            categoryLibraryInitialized=true
+        }
+        if(tab==NavTab.RANKING && !rankBoardInitialized) {
+            selectedRankBoard=CatalogTaxonomy.defaultBoard(library.contentType)
+            lastRankBoardByGroup[selectedRankBoard.group]=selectedRankBoard
+            rankBoardInitialized=true
+        }
+        val wasRestoreStopped=restoreStoppedPage
+        initialCatalogPending=false; restoreStoppedPage=false; pendingDetail=null
+        val returningToCatalog=screen!="catalog" || restoring || wasRestoreStopped
+        cancelFeedWork()
+        cancelPrefetch()
+        screen="catalog"
+        ensureCatalogShell()
+        if(foreground && library.isLoaded && accountReady && !favoriteMonitor.running) {
+            main.post { if(foreground && accountReady && screen=="catalog") favoriteMonitor.check() }
+        }
+        if(collection!=null) {
+            showCollectionTab(focusNav,returningToCatalog)
+            return
+        }
+        when(tab) {
+            NavTab.HOME -> showHomeTab(load,focusNav,focusType,forceRefresh,returningToCatalog)
+            NavTab.CATEGORY -> showCategoryTab(load,focusNav,focusControl,forceRefresh,returningToCatalog)
+            NavTab.RANKING -> showRankingTab(load,focusNav,focusControl,forceRefresh,returningToCatalog)
+            NavTab.SEARCH -> showSearchTab(load,focusNav,focusType,returningToCatalog)
+            NavTab.FAVORITES -> showFavoritesTab(focusNav,returningToCatalog)
+            NavTab.HISTORY -> showHistoryTab(focusNav,returningToCatalog)
+            NavTab.SETTINGS -> showSettingsTab(focusNav)
+        }
+    }
+    private fun showSettingsTab(focusNav: Boolean) {
+        activeWaterfall=null; selectionPreview=null; activeFeedKey=""
+        val scroll=ScrollView(this); val body=column(); scroll.addView(body)
+        settingsPane=scroll
+        attachTabPane(scroll)
+        settings(body)
+        if(focusNav) nav[NavTab.SETTINGS.ordinal].requestFocus()
+    }
+    private fun showHomeTab(load: Boolean,focusNav: Boolean,focusType: Boolean,forceRefresh: Boolean,returning: Boolean) {
+        val homeKey=FeedKeys.home(library.contentType)
+        activeFeedKey=homeKey
+        val existingHome=homeScreen
+        val home=if(existingHome!=null) {
+            existingHome
+        } else {
+            val preview=SeriesPreview(
+                context=this,
+                compact=false,
+                metadata=true,
+                onLoadCover=::loadCover,
+                getCachedThumb={ url -> artwork.getCachedAnySize(url) },
+            )
+            selectionPreview=preview
+            val top=if(inlineContentFilters()) nav[NavTab.HOME.ordinal] else typeButtons.getValue(library.contentType)
+            HomeScreen(
+                context=this,
+                top=top,
+                preview=preview,
+                loadCover=::loadCardCover,
+                selected={ item,label -> preview.show(item,if(label.startsWith("第 ")) selectionStatus(item) else listOf(label,selectionStatus(item)).filter { it.isNotBlank() }.joinToString(" · ")) },
+                open={ item,resume -> openDetail(item,resume) },
+                actions=::quickActions,
+                remember={ catalogFocus=it },
+                connectTop={ id ->
+                    typeButtons.values.forEach { it.nextFocusDownId=id }
+                    if(inlineContentFilters()) nav.forEach { it.nextFocusDownId=id }
+                },
+                sharedPool=sharedCardPool,
+                onChannelActivated={ shelfKey -> onHomeChannelActivated(shelfKey) },
+                onNearBottom={ shelfKey,focusedPos,count,cols -> onHomeChannelNearBottom(shelfKey,focusedPos,count,cols) },
+            ).also { homeScreen=it }
+        }
+        activeWaterfall=null
+        attachTabPane(home)
+        val cachedFeed=if(!forceRefresh) repository.peekFeed(homeKey) else null
+        var needsNetwork=load || forceRefresh
+        if(cachedFeed!=null) {
+            catalog=cachedFeed.items; hasMore=cachedFeed.hasMore; ranking=null; homeFromCache=false
+            loadedPages=cachedFeed.loadedPages; catalogNotice=cachedFeed.notice; foundCount=cachedFeed.items.size
+            needsNetwork=false
+            maybeStartPrewarm()
+        } else if(needsNetwork) {
+            val diskCached=if(!forceRefresh) library.cachedHome(library.contentType) else null
+            if(diskCached!=null) {
+                catalog=diskCached.items; hasMore=diskCached.hasMore; ranking=null; homeFromCache=true
+                loadedPages=diskCached.loadedPages; catalogNotice=""; foundCount=diskCached.items.size
+            } else if(catalog.isEmpty()) {
+                homeFromCache=false; hasMore=false; loadedPages=1; catalogNotice=""; foundCount=0
+            }
+        }
+        homeUpdateCount=library.updatedFavorites()
+        val requestGridFocus=!focusNav && !focusType
+        if(existingHome!=null && homePosition!=null && !forceRefresh && !needsNetwork) {
+            home.updateShelves(homeShelves(),requestFocus=requestGridFocus)
+            home.reloadArtwork()
+            if(returning) home.refreshSelection()
+        } else {
+            home.render(
+                shelves=homeShelves(),
+                focus=catalogFocus,
+                requestFocus=requestGridFocus,
+                more=null,
+                position=homePosition,
+                openCategories={ openCategoryBrowser(CategoryLibrary.fromContentType(library.contentType)) },
+            )
+            if(returning) { home.reloadArtwork(); home.refreshSelection() }
+        }
+        home.refresh.text=if(needsNetwork) {
+            if(homeFromCache) "已显示上次内容 · 正在更新片库…" else "正在发现好故事…"
+        } else {
+            "刷新片库 · 已载入 ${catalog.size} 部"+(if(catalogNotice.isBlank()) "" else " · $catalogNotice")
+        }
+        home.refresh.setOnClickListener { showCatalog(load=true,forceRefresh=true) }
+        typeButtons.values.forEach { it.nextFocusDownId=home.firstId() }
+        if(inlineContentFilters()) nav.forEach { it.nextFocusDownId=home.firstId() }
+        if(focusNav) nav[NavTab.HOME.ordinal].requestFocus()
+        else if(focusType) typeButtons.getValue(library.contentType).requestFocus()
+
+        val hot=catalog.filterNot { it.id in library.hidden() }
+        if(hot.isNotEmpty() && !homeContentLogged) {
+            homeContentLogged=true
+            home.post { android.util.Log.i("HongguoTV","Home content ready cached=$homeFromCache elapsedMs=${android.os.SystemClock.elapsedRealtime()-activityStarted}") }
+        }
+        if(launchStarted>0) {
+            val started=launchStarted; launchStarted=0
+            home.post { android.util.Log.i("HongguoTV","Home displayed cached=$homeFromCache elapsedMs=${android.os.SystemClock.elapsedRealtime()-started}") }
+        }
+        if(!needsNetwork) return
+
+        val reqType=library.contentType
+        val cursor=cursorFor(homeKey); val seq=cursor.nextRequest()
+        val scope=RequestScope(); feedWorkScope=scope
+        feedWorkJob=io.submit {
+            try {
+                val snap=scope.run { repository.loadWaterfallInitial(homeKey,force=forceRefresh) }
+                main.post {
+                    if(isDestroyed || !cursor.isCurrent(seq)) return@post
+                    library.cacheHome(reqType,snap.items,snap.hasMore,snap.loadedPages)
+                    maybeStartPrewarm()
+                    if(screen!="catalog" || tab!=NavTab.HOME || library.contentType!=reqType) return@post
+                    if((homeFromCache || tvTools.showing || updater.showing) && !forceRefresh) {
+                        home.refresh.text="热门已更新 · 按确认查看"
+                        home.refresh.setOnClickListener {
+                            catalog=snap.items; hasMore=snap.hasMore; ranking=null; loadedPages=snap.loadedPages
+                            catalogNotice=snap.notice; foundCount=snap.items.size; homeFromCache=false
+                            home.updateShelves(homeShelves(),requestFocus=false)
+                            home.refresh.text="刷新片库 · 已载入 ${catalog.size} 部"
+                            home.refresh.setOnClickListener { showCatalog(load=true,forceRefresh=true) }
+                        }
+                    } else {
+                        catalog=snap.items; hasMore=snap.hasMore; ranking=null; loadedPages=snap.loadedPages
+                        catalogNotice=snap.notice; foundCount=snap.items.size; homeFromCache=false
+                        val keepNav=nav.any { it.hasFocus() }; val keepType=typeButtons.values.any { it.hasFocus() }
+                        home.updateShelves(homeShelves(),requestFocus=!keepNav && !keepType)
+                        home.refresh.text="刷新片库 · 已载入 ${catalog.size} 部"+(if(catalogNotice.isBlank()) "" else " · $catalogNotice")
+                        home.refresh.setOnClickListener { showCatalog(load=true,forceRefresh=true) }
+                    }
+                }
+            } catch(_: Exception) {
+                main.post {
+                    if(isDestroyed || !cursor.isCurrent(seq) || screen!="catalog" || tab!=NavTab.HOME) return@post
+                    home.refresh.text=if(catalog.isNotEmpty()) "当前显示上次内容 · 联网后按确认刷新" else "热门暂时无法加载 · 按确认重试"
+                    home.refresh.setOnClickListener { showCatalog(load=true,forceRefresh=true) }
+                }
+            }
+        }
+    }
+    private fun onHomeChannelActivated(shelfKey: String) {
+        val slug=DiscoveryShelves.categorySlugFor(shelfKey) ?: return
+        val catLib=CategoryLibrary.fromContentType(library.contentType)
+        val feedKey=FeedKeys.category(catLib,slug)
+        val cached=repository.peekFeed(feedKey)
+        if(cached!=null) {
+            val hidden=library.hidden()
+            val added=cached.items.filterNot { it.id in hidden }.map { HomeScreen.Entry(it,it.badge.ifBlank { "查看剧集" }) }
+            homeScreen?.appendChannelEntries(shelfKey,added)
+            if(cached.hasMore) repository.prefetchNextSlice(feedKey)
+            return
+        }
+        if(networkMetered() || !networkAvailable()) return
+        homeHydrateScope?.cancelAsync(io); homeHydrateJob?.cancel(true)
+        val scope=RequestScope(); homeHydrateScope=scope
+        val reqType=library.contentType
+        homeHydrateJob=io.submit {
+            val snap=runCatching { scope.run { repository.loadWaterfallInitial(feedKey) } }.getOrNull() ?: return@submit
+            main.post {
+                if(isDestroyed || homeHydrateScope!==scope || screen!="catalog" || tab!=NavTab.HOME || library.contentType!=reqType) return@post
+                val hidden=library.hidden()
+                val added=snap.items.filterNot { it.id in hidden }.map { HomeScreen.Entry(it,it.badge.ifBlank { "查看剧集" }) }
+                homeScreen?.appendChannelEntries(shelfKey,added)
+            }
+        }
+    }
+    private fun onHomeChannelNearBottom(shelfKey: String,focusedPos: Int,currentCount: Int,columns: Int) {
+        if(networkMetered() || !networkAvailable()) return
+        val reqType=library.contentType
+        if(shelfKey=="hot") {
+            val homeKey=FeedKeys.home(reqType)
+            val snapNow=repository.peekFeed(homeKey) ?: return
+            val cursor=cursorFor(homeKey)
+            if(!WaterfallCursor.shouldLoadMore(focusedPos,currentCount,columns,snapNow.hasMore,cursor.loadingMore)) return
+            cancelMoreWork()
+            cursor.loadingMore=true
+            activeMoreCursor=cursor
+            val scope=RequestScope(); moreWorkScope=scope
+            moreWorkJob=io.submit {
+                try {
+                    val nextSnap=scope.run { repository.loadWaterfallMore(homeKey) }
+                    main.post {
+                        if(moreWorkScope!==scope) return@post
+                        if(activeMoreCursor===cursor) activeMoreCursor=null
+                        cursor.loadingMore=false
+                        if(isDestroyed || screen!="catalog" || tab!=NavTab.HOME || library.contentType!=reqType) return@post
+                        catalog=nextSnap.items; hasMore=nextSnap.hasMore; loadedPages=nextSnap.loadedPages
+                        val hidden=library.hidden()
+                        val entries=nextSnap.items.filterNot { it.id in hidden }.map { HomeScreen.Entry(it,it.badge.ifBlank { "查看剧集" }) }
+                        homeScreen?.appendChannelEntries("hot",entries)
+                        homeScreen?.refresh?.text="刷新片库 · 已载入 ${catalog.size} 部"
+                    }
+                } catch(_: Exception) {
+                    main.post {
+                        if(moreWorkScope!==scope) return@post
+                        if(activeMoreCursor===cursor) activeMoreCursor=null
+                        cursor.loadingMore=false
+                    }
+                }
+            }
+            return
+        }
+        val slug=DiscoveryShelves.categorySlugFor(shelfKey) ?: return
+        val catLib=CategoryLibrary.fromContentType(reqType)
+        val feedKey=FeedKeys.category(catLib,slug)
+        val snapNow=repository.peekFeed(feedKey) ?: return
+        val cursor=cursorFor(feedKey)
+        if(!WaterfallCursor.shouldLoadMore(focusedPos,currentCount,columns,snapNow.hasMore,cursor.loadingMore)) return
+        cancelMoreWork()
+        cursor.loadingMore=true
+        activeMoreCursor=cursor
+        val scope=RequestScope(); moreWorkScope=scope
+        moreWorkJob=io.submit {
+            try {
+                val nextSnap=scope.run { repository.loadWaterfallMore(feedKey) }
+                main.post {
+                    if(moreWorkScope!==scope) return@post
+                    if(activeMoreCursor===cursor) activeMoreCursor=null
+                    cursor.loadingMore=false
+                    if(isDestroyed || screen!="catalog" || tab!=NavTab.HOME || library.contentType!=reqType) return@post
+                    val hidden=library.hidden()
+                    val entries=nextSnap.items.filterNot { it.id in hidden }.map { HomeScreen.Entry(it,it.badge.ifBlank { "查看剧集" }) }
+                    homeScreen?.appendChannelEntries(shelfKey,entries)
+                }
+            } catch(_: Exception) {
+                main.post {
+                    if(moreWorkScope!==scope) return@post
+                    if(activeMoreCursor===cursor) activeMoreCursor=null
+                    cursor.loadingMore=false
+                }
+            }
+        }
+    }
+    private fun ensureCategoryPane(): LinearLayout {
+        categoryPane?.let { return it }
         val large=resources.configuration.fontScale>1.2f
         val railWidth=if(large) 172 else 156
+        val paneRoot=column()
+        val heading=row().apply { setPadding(0,dp(4),0,dp(8)) }
+        heading.addView(text("内容分类",if(large) 19f else 22f).apply {
+            setTypeface(null,Typeface.BOLD); maxLines=1; ellipsize=TextUtils.TruncateAt.END
+        },lp(-2,-2).apply { rightMargin=dp(12) })
+        val libDock=row().apply { setPadding(dp(3),dp(3),dp(3),dp(3)); background=TvStyle.panelBackground(this@MainActivity,radiusDp=TvStyle.RADIUS_MD) }
+        val libEntries=CategoryLibrary.entries
+        val libPadH=dp(if(large) 10 else 14)
+        categoryLibraryButtons.clear()
+        libEntries.forEachIndexed { idx,lib ->
+            val selectedLib=lib==categoryLibrary
+            val btn=button(lib.label,selectedLib) {
+                if(categoryLibrary!=lib) {
+                    categoryLibrary=lib; categoryLibraryInitialized=true; selectedCategorySlug=null
+                    rebuildCategoryRail()
+                    paintCategoryHeader()
+                    activateCategoryFeed(null,forceRefresh=false,wantGridFocus=false,debounceMs=80L)
+                }
+            }.apply {
+                isSelected=selectedLib; nextFocusUpId=nav[NavTab.CATEGORY.ordinal].id
+                textSize=TvStyle.TEXT_META_SP; maxLines=1; minHeight=dp(TvStyle.MIN_TARGET_DP); setPadding(libPadH,dp(8),libPadH,dp(8))
+                background=TvStyle.accentPillBackground(this@MainActivity,normalFill=Color.TRANSPARENT,radiusDp=8)
+                setTextColor(TvStyle.accentFocusTextColor(defaultColor=muted,selectedColor=accent))
+                setTypeface(null,if(selectedLib) Typeface.BOLD else Typeface.NORMAL)
+                setOnFocusChangeListener { _,focused ->
+                    setTypeface(null,if(focused || lib==categoryLibrary) Typeface.BOLD else Typeface.NORMAL)
+                    TvStyle.applyFocusElevation(this,focused)
+                }
+            }
+            libDock.addView(btn,lp(-2,-2).apply { if(idx<libEntries.lastIndex) rightMargin=dp(3) })
+            categoryLibraryButtons[lib]=btn
+        }
+        heading.addView(libDock,lp(-2,-2))
+        val statusView=text(categoryStatusText(),TvStyle.TEXT_META_SP,muted).apply {
+            maxLines=1; ellipsize=TextUtils.TruncateAt.END; gravity=Gravity.END or Gravity.CENTER_VERTICAL
+        }
+        categoryStatus=statusView
+        heading.addView(statusView,lp(0,-2).apply { weight=1f; leftMargin=dp(12); rightMargin=dp(10) })
+        val refreshBtn=addButton(heading,"刷新分类") {
+            activateCategoryFeed(selectedCategorySlug,forceRefresh=true,wantGridFocus=true)
+        }.apply {
+            textSize=TvStyle.TEXT_META_SP; minHeight=dp(TvStyle.MIN_TARGET_DP); nextFocusUpId=nav[NavTab.CATEGORY.ordinal].id
+            (layoutParams as? LinearLayout.LayoutParams)?.rightMargin=0
+        }
+        categoryRefresh=refreshBtn
+        paneRoot.addView(heading)
+        val headerRow=libEntries.mapNotNull { categoryLibraryButtons[it] }+listOf(refreshBtn)
+        headerRow.forEachIndexed { idx,btn ->
+            btn.nextFocusUpId=nav[NavTab.CATEGORY.ordinal].id
+            btn.nextFocusLeftId=headerRow.getOrNull(idx-1)?.id ?: btn.id
+            btn.nextFocusRightId=headerRow.getOrNull(idx+1)?.id ?: btn.id
+        }
+
         val split=row().apply { gravity=Gravity.TOP; clipChildren=false }
-        body.addView(split,lp(-1,0).apply { weight=1f })
+        paneRoot.addView(split,lp(-1,0).apply { weight=1f })
         val side=column().apply {
             setPadding(dp(8),dp(8),dp(8),dp(8))
             background=TvStyle.panelBackground(this@MainActivity)
@@ -1092,11 +1214,80 @@ class MainActivity: Activity() {
         side.addView(text("官方题材",TvStyle.TEXT_META_SP,muted).apply {
             setPadding(dp(8),dp(2),0,dp(8)); setTypeface(null,Typeface.BOLD)
         })
-        val railScroll=ScrollView(this).apply { isVerticalScrollBarEnabled=false }
-        val rail=column()
-        railScroll.addView(rail)
-        side.addView(railScroll,lp(-1,0).apply { weight=1f })
+        val rScroll=ScrollView(this).apply { isVerticalScrollBarEnabled=false }
+        val rCol=column()
+        rScroll.addView(rCol)
+        side.addView(rScroll,lp(-1,0).apply { weight=1f })
         split.addView(side,lp(dp(railWidth),-1).apply { rightMargin=dp(16) })
+        categoryRailScroll=rScroll; categoryRail=rCol
+
+        val rightPane=column()
+        split.addView(rightPane,lp(0,-1).apply { weight=1f })
+        val preview=SeriesPreview(this,compact=false,metadata=true,onLoadCover=::loadCover,getCachedThumb={ url -> artwork.getCachedAnySize(url) })
+        categoryPreview=preview
+        rightPane.addView(preview,lp(-1,-2).apply { bottomMargin=dp(8) })
+        val cols=if(large || widthDp()<900) 4 else 5
+        val wf=PosterWaterfallView(
+            context=this,
+            columns=cols,
+            reservedWidthDp=railWidth+16,
+            gapDp=12,
+            verticalChromeDp=if(large) 210 else 190,
+            loadCover=::loadCardCover,
+            sharedPool=sharedCardPool,
+        ).apply {
+            onLeftEdgeFocus={ categoryRailButtons[selectedCategorySlug.orEmpty()] ?: categoryRailButtons.values.firstOrNull() }
+            onTopEdgeFocus={ categoryLibraryButtons[categoryLibrary] ?: nav[NavTab.CATEGORY.ordinal] }
+            onCardFocused={ card,idx,_ ->
+                if(renderedCategoryKey==activeFeedKey) {
+                    catalogFocus=card.series.id
+                    cursorFor(activeFeedKey).apply { focusKey=card.key; scrollPos=idx }
+                    preview.show(card.series,selectionStatus(card.series))
+                }
+            }
+            onCardClicked={ card,_ -> catalogFocus=card.series.id; openDetail(card.series,false) }
+            onCardLongClicked={ card,v -> catalogFocus=card.series.id; quickActions(card.series,v) }
+            onNearBottom={ focusedPos,total -> loadCategoryMore(focusedPos,total) }
+        }
+        categoryWaterfall=wf
+        rightPane.addView(wf,lp(-1,0).apply { weight=1f })
+        categoryPane=paneRoot
+        return paneRoot
+    }
+    private fun paintCategoryHeader() {
+        CategoryLibrary.entries.forEach { lib ->
+            val btn=categoryLibraryButtons[lib] ?: return@forEach
+            val selected=lib==categoryLibrary
+            btn.isSelected=selected
+            btn.setTypeface(null,if(selected || btn.hasFocus()) Typeface.BOLD else Typeface.NORMAL)
+        }
+        val activeLibBtn=categoryLibraryButtons[categoryLibrary] ?: nav[NavTab.CATEGORY.ordinal]
+        nav.forEach { it.nextFocusDownId=activeLibBtn.id }
+    }
+    private fun paintCategoryRail() {
+        val activeKey=selectedCategorySlug.orEmpty()
+        categoryRailButtons.forEach { (key,btn) ->
+            val selected=key==activeKey
+            btn.isSelected=selected
+            btn.setTypeface(null,if(selected || btn.hasFocus()) Typeface.BOLD else Typeface.NORMAL)
+        }
+        val activeBtn=categoryRailButtons[activeKey] ?: categoryRailButtons.values.firstOrNull() ?: return
+        categoryRailScroll?.post {
+            val rScroll=categoryRailScroll ?: return@post
+            if(activeBtn.isAttachedToWindow && rScroll.height>0) {
+                val targetY=(activeBtn.top-(rScroll.height-activeBtn.height)/2).coerceAtLeast(0)
+                rScroll.scrollTo(0,targetY)
+            }
+        }
+    }
+    private fun rebuildCategoryRail() {
+        if(categoryRailBuiltLib==categoryLibrary && categoryRailButtons.isNotEmpty()) {
+            paintCategoryRail()
+            return
+        }
+        val rail=categoryRail ?: return
+        rail.removeAllViews(); categoryRailButtons.clear()
+        categoryRailBuiltLib=categoryLibrary
         val categories=listOf<Pair<String?,String>>(null to "全部")+repository.categories(categoryLibrary).map { it.slug to it.name }
         val activeLibBtn=categoryLibraryButtons[categoryLibrary] ?: nav[NavTab.CATEGORY.ordinal]
         categories.forEach { (catSlug,catName) ->
@@ -1117,16 +1308,19 @@ class MainActivity: Activity() {
                 }
                 setOnClickListener {
                     if(selectedCategorySlug!=catSlug) {
-                        selectedCategorySlug=catSlug; page=1; catalogFocus=""; categoryTotalPages=null
-                        showCatalog(load=true,focusControl="cat:$key")
+                        selectedCategorySlug=catSlug
+                        paintCategoryRail()
+                        activateCategoryFeed(catSlug,forceRefresh=false,wantGridFocus=false,debounceMs=80L)
                     } else {
-                        (catalogCards[catalogFocus] ?: catalogCards.values.firstOrNull())?.requestFocus()
+                        categoryWaterfall?.requestCardFocus(cursorFor(activeFeedKey).focusKey)
                     }
                 }
                 setOnKeyListener { _,code,event ->
                     if(code==KeyEvent.KEYCODE_DPAD_RIGHT) {
                         if(event.action==KeyEvent.ACTION_DOWN) {
-                            (catalogCards[catalogFocus] ?: catalogCards.values.firstOrNull() ?: categoryRefresh)?.requestFocus()
+                            if(categoryWaterfall?.requestCardFocus(cursorFor(activeFeedKey).focusKey)!=true) {
+                                categoryRefresh?.requestFocus()
+                            }
                         }
                         true
                     } else false
@@ -1136,300 +1330,841 @@ class MainActivity: Activity() {
             categoryRailButtons[key]=btn
         }
         val railList=categoryRailButtons.values.toList()
-        val activeRailBtn=categoryRailButtons[selectedCategorySlug.orEmpty()] ?: railList.first()
         railList.forEachIndexed { idx,btn ->
             btn.nextFocusUpId=railList.getOrNull(idx-1)?.id ?: activeLibBtn.id
             btn.nextFocusDownId=railList.getOrNull(idx+1)?.id ?: btn.id
             btn.nextFocusLeftId=btn.id
             btn.nextFocusRightId=categoryRefresh?.id ?: activeLibBtn.id
         }
-        railScroll.post {
-            if(activeRailBtn.isAttachedToWindow && railScroll.height>0) {
-                val targetY=(activeRailBtn.top-(railScroll.height-activeRailBtn.height)/2).coerceAtLeast(0)
-                railScroll.scrollTo(0,targetY)
-            }
-        }
-        val pane=column()
-        split.addView(pane,lp(0,-1).apply { weight=1f })
-        val preview=SeriesPreview(this,compact=false,metadata=true,onLoadCover=::loadCover)
-        selectionPreview=preview
-        pane.addView(preview,lp(-1,-2).apply { bottomMargin=dp(8) })
-        val scroll=ScrollView(this).apply { isFillViewport=false; isVerticalScrollBarEnabled=false; clipToPadding=false }
-        catalogScroll=scroll
-        val list=column(); scroll.addView(list)
-        pane.addView(scroll,lp(-1,0).apply { weight=1f })
-        if(errorProblem!=null) {
-            preview.show(null,"")
-            val retryBtn=error(list,errorProblem) { showCatalog(load=true,forceRefresh=true,focusControl="grid") }
-            retryBtn.nextFocusLeftId=activeRailBtn.id
-            retryBtn.nextFocusUpId=activeLibBtn.id
-            railList.forEach { it.nextFocusRightId=retryBtn.id }
-            categoryLibraryButtons.values.forEach { it.nextFocusDownId=retryBtn.id }
-            categoryRefresh?.nextFocusDownId=retryBtn.id
-            return
-        }
-        val displayed=catalog
-        displayed.firstOrNull()?.let { preview.show(it,selectionStatus(it)) } ?: preview.show(null,"")
-        if(displayed.isEmpty()) {
-            message(list,if(loading) "正在加载「${activeCategoryName()}」…" else "该分类暂无可显示的剧集，可切换其他题材或刷新重试。")
-            val emptyActions=mutableListOf<View>()
-            if(!loading && page>1) emptyActions+=addButton(list,"上一页") { page--; catalogFocus=""; showCatalog(load=true,focusControl="grid") }
-            if(!loading && hasMore) emptyActions+=addButton(list,"下一页") { page++; catalogFocus=""; showCatalog(load=true,focusControl="grid") }
-            val rightFallback=emptyActions.firstOrNull()?.id ?: categoryRefresh?.id ?: activeLibBtn.id
-            railList.forEach { it.nextFocusRightId=rightFallback }
-            emptyActions.forEach { it.nextFocusLeftId=activeRailBtn.id; it.nextFocusUpId=activeLibBtn.id }
-            categoryLibraryButtons.values.forEach { it.nextFocusDownId=activeRailBtn.id }
-            categoryRefresh?.nextFocusDownId=emptyActions.firstOrNull()?.id ?: activeRailBtn.id
-            when {
-                focusNav -> nav[NavTab.CATEGORY.ordinal].requestFocus()
-                focusControl=="grid" -> activeRailBtn.requestFocus()
-                requestControlFocus(focusControl) -> Unit
-                else -> activeRailBtn.requestFocus()
-            }
-            return
-        }
-        var restoringScroll=true
-        val cards=mutableListOf<View>()
-        val columns=if(large || widthDp()<900) 4 else 5
-        val gap=dp(12)
-        val width=((resources.displayMetrics.widthPixels*.9f-dp(railWidth+16)-gap*(columns-1))/columns).toInt().coerceAtLeast(dp(80))
-        displayed.chunked(columns).forEach { items ->
-            val line=row(); line.gravity=Gravity.TOP
-            items.forEachIndexed { columnIndex,item ->
-                val card=column(); card.setPadding(dp(6),dp(6),dp(6),dp(9)); focusStyle(card); card.background=TvStyle.cardBackground(this); card.contentDescription=item.title; card.tag=item.id; catalogCards[item.id]=card
-                val artwork=FrameLayout(this); card.addView(artwork,lp(-1,((width-dp(12))/TvStyle.POSTER_ASPECT).toInt()))
-                val image=ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; background=TvStyle.shape(this@MainActivity,bg,radius=TvStyle.RADIUS_SM,borderDp=0); clipToOutline=true; importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO }; artwork.addView(image,FrameLayout.LayoutParams(-1,-1)); cardImages[item.id]=image to item.cover
-                card.addView(text(item.title,14f).apply { maxLines=2; minLines=2; ellipsize=TextUtils.TruncateAt.END; setPadding(dp(3),dp(7),dp(3),0) },lp(-1,-2).apply { weight=1f })
-                val badge=text(item.badge,TvStyle.TEXT_BADGE_SP,muted).apply { maxLines=1; minLines=1; minHeight=dp(19); ellipsize=TextUtils.TruncateAt.END; setPadding(dp(3),0,0,0) }
-                card.addView(badge,lp(-1,-2))
-                card.setOnClickListener { catalogFocus=item.id; openDetail(item,false) }
-                card.setOnLongClickListener { catalogFocus=item.id; quickActions(item,card); true }
-                card.setOnKeyListener { _,key,event ->
-                    when {
-                        key==KeyEvent.KEYCODE_MENU -> { if(event.action==KeyEvent.ACTION_UP) { catalogFocus=item.id; quickActions(item,card) }; true }
-                        key==KeyEvent.KEYCODE_DPAD_LEFT && columnIndex==0 -> { if(event.action==KeyEvent.ACTION_DOWN) activeRailBtn.requestFocus(); true }
-                        key==KeyEvent.KEYCODE_DPAD_DOWN && cards.indexOf(card)/columns==cards.lastIndex/columns -> {
-                            val target=card.rootView.findViewById<View>(card.nextFocusDownId)
-                            if(target!=null && target!==card && target.isFocusable) { if(event.action==KeyEvent.ACTION_DOWN) target.requestFocus(); true } else false
-                        }
-                        else -> false
-                    }
-                }
-                card.setOnFocusChangeListener { _,focused ->
-                    TvStyle.applyFocusElevation(card,focused)
-                    if(focused) {
-                        catalogFocus=item.id
-                        railList.forEach { it.nextFocusRightId=card.id }
-                        if(!restoringScroll) loadCover(image,item.cover)
-                        preview.show(item,selectionStatus(item))
-                        if(!restoringScroll) scroll.post { scroll.smoothScrollTo(0,when { line.top<scroll.scrollY -> line.top; line.bottom>scroll.scrollY+scroll.height -> (line.bottom-scroll.height).coerceAtLeast(0); else -> scroll.scrollY }) }
-                    }
-                }
-                line.addView(card,lp(width,-1).apply { if(columnIndex<columns-1) rightMargin=gap }); cards+=card
-            }
-            list.addView(line,lp(-1,-2).apply { bottomMargin=dp(10) })
-        }
-        val paging=row().apply { gravity=Gravity.CENTER }
-        val prev=addButton(paging,"上一页") { if(page>1) { page--; catalogFocus=""; showCatalog(load=true,focusControl="grid") } }.apply { isEnabled=page>1; isFocusable=page>1; alpha=if(page>1) 1f else .4f }
-        paging.addView(text(if(categoryTotalPages!=null) "第 $page / $categoryTotalPages 页" else "第 $page 页",TvStyle.TEXT_META_SP,muted).apply { gravity=Gravity.CENTER },lp(dp(if(categoryTotalPages!=null) 135 else 95),dp(44)))
-        val next=addButton(paging,"下一页") { if(hasMore) { page++; catalogFocus=""; showCatalog(load=true,focusControl="grid") } }.apply { isEnabled=hasMore; isFocusable=hasMore; alpha=if(hasMore) 1f else .4f }
-        pane.addView(paging,lp(-1,dp(50)))
-        listOf(prev,next).forEach { it.nextFocusUpId=cards.last().id; it.nextFocusDownId=it.id }
-        prev.nextFocusLeftId=activeRailBtn.id
-        prev.nextFocusRightId=if(next.isFocusable) next.id else prev.id
-        next.nextFocusLeftId=if(prev.isFocusable) prev.id else activeRailBtn.id
-        next.nextFocusRightId=next.id
-        cards.forEachIndexed { index,card ->
-            card.nextFocusLeftId=if(index%columns==0) activeRailBtn.id else cards[index-1].id
-            card.nextFocusRightId=if(index%columns==columns-1 || index==cards.lastIndex) card.id else cards[index+1].id
-            card.nextFocusUpId=if(index<columns) activeLibBtn.id else cards[index-columns].id
-            card.nextFocusDownId=if(index+columns<cards.size) cards[index+columns].id else if(index/columns<cards.lastIndex/columns) cards.last().id else next.takeIf { it.isFocusable }?.id ?: prev.takeIf { it.isFocusable }?.id ?: card.id
-        }
-        val preferredCard=cards[displayed.indexOfFirst { it.id==catalogFocus }.coerceAtLeast(0)]
-        val targetGridId=(catalogCards[catalogFocus] ?: cards.first()).id
-        railList.forEach { it.nextFocusRightId=targetGridId }
-        categoryLibraryButtons.values.forEach { it.nextFocusDownId=targetGridId }
-        categoryRefresh?.nextFocusDownId=targetGridId
-        when {
-            focusNav -> nav[NavTab.CATEGORY.ordinal].requestFocus()
-            focusControl=="grid" -> (catalogCards[catalogFocus] ?: preferredCard).requestFocus()
-            requestControlFocus(focusControl) -> Unit
-            else -> (catalogCards[catalogFocus] ?: preferredCard).requestFocus()
-        }
-        val savedScroll=scrollPositions[catalogPageKey]
-        scroll.viewTreeObserver.addOnGlobalLayoutListener(object: ViewTreeObserver.OnGlobalLayoutListener {
-            override fun onGlobalLayout() {
-                if(catalogScroll!==scroll) { if(scroll.viewTreeObserver.isAlive) scroll.viewTreeObserver.removeOnGlobalLayoutListener(this); return }
-                if(scroll.height<=0) return
-                var changed=false
-                cards.chunked(columns).forEach { group ->
-                    val captions=group.maxOf { TvStyle.captionHeight(it as LinearLayout) }
-                    val target=minOf(((width-dp(12))/TvStyle.POSTER_ASPECT).toInt(),(scroll.height-captions-dp(10)).coerceAtLeast(dp(64)))
-                    group.forEach { card -> (card as LinearLayout).getChildAt(0).let { image ->
-                        if(image.layoutParams.height!=target) { changed=true; image.layoutParams=image.layoutParams.apply { height=target } }
-                    } }
-                }
-                if(changed) return
-                if(scroll.viewTreeObserver.isAlive) scroll.viewTreeObserver.removeOnGlobalLayoutListener(this)
-                savedScroll?.let { scroll.scrollTo(0,it) }
-                (cards.firstOrNull { it.hasFocus() }?.parent as? View)?.let { line ->
-                    val y=when {
-                        line.top<scroll.scrollY -> line.top
-                        line.bottom>scroll.scrollY+scroll.height -> if(line.height>=scroll.height) line.top else line.bottom-scroll.height
-                        else -> scroll.scrollY
-                    }
-                    scroll.scrollTo(0,y.coerceAtLeast(0))
-                }
-                restoringScroll=false
-                cardImages.values.forEach { (img,url) -> loadCover(img,url) }
-            }
-        })
+        paintCategoryRail()
     }
-    private fun catalogGrid(body: LinearLayout,focusNav: Boolean,focusType: Boolean=false,loading: Boolean=false,focusControl: String?=null) {
-        if(tab==NavTab.HOME && page==1 && collection==null) { renderHome(body,focusNav,focusType,loading); return }
-        if(tab==NavTab.CATEGORY) { renderCategoryBrowser(body,focusNav,focusControl,loading); return }
-        resumeCards.clear(); catalogCards.clear(); cardImages.clear(); collectionBack=null
-        if(collection!=null) {
-            val heading=row()
-            collectionBack=addButton(heading,"‹ 返回首页") { leaveCollection(); showCatalog() }.apply {
-                nextFocusUpId=typeButtons[library.contentType]?.id ?: nav[tab.ordinal].id
-                nextFocusDownId=id
-            }
-            heading.addView(text(when(collection) { "later" -> "稍后看"; "updates" -> "收藏有更新"; "hot" -> "全部热门"; "resume" -> "接着看"; else -> DiscoveryShelves.from(collectionReturn?.items.orEmpty()).firstOrNull { "topic:${it.key}"==collection }?.title ?: "片库" },22f))
-            body.addView(heading)
-            typeButtons.values.forEach { it.nextFocusDownId=collectionBack!!.id }
-        }
-        catalogPageKey=when(tab) {
-            NavTab.RANKING -> "rank:${selectedRankBoard.slug}:$page"
-            else -> "${tab.name}:${collection.orEmpty()}:$page:$query"
-        }
-        val compactPreview=tab==NavTab.SEARCH || (tab==NavTab.RANKING && resources.configuration.fontScale>1.2f)
-        val showPreviewMeta=if(tab==NavTab.SEARCH || tab==NavTab.RANKING) resources.configuration.fontScale<=1.2f else true
-        val preview=SeriesPreview(this,compact=compactPreview,metadata=showPreviewMeta); selectionPreview=preview; body.addView(preview,lp(-1,-2).apply { bottomMargin=dp(8) })
-        if(tab==NavTab.SEARCH && query.isNotBlank()) body.addView(text("找到 $foundCount 部${library.contentType.label} · ${if(hasMore) "可继续翻页" else "已全部展示"}"+(if(catalogNotice.isBlank()) "" else " · "+catalogNotice.replace(Regex("官网片库 · 已检索 \\d+ 部"),"搜索范围：官网公开片库")),TvStyle.TEXT_META_SP,muted).apply { maxLines=2; setPadding(0,0,0,dp(6)) })
-        val scroll=ScrollView(this).apply { isFillViewport=false; isVerticalScrollBarEnabled=false; clipToPadding=false }; catalogScroll=scroll
-        val list=column(); scroll.addView(list); body.addView(scroll,lp(-1,0).apply { weight=1f })
-        var restoringScroll=true
-        val displayed=if(localCatalog()) catalog.drop((page-1)*pageSize).take(pageSize) else if(tab==NavTab.HOME) catalog.filterNot { it.id in library.hidden() } else catalog
-        displayed.firstOrNull()?.let { preview.show(it,selectionStatus(it)) }
-        val supportsPaging=tab==NavTab.HOME || tab==NavTab.SEARCH || tab==NavTab.RANKING || localCatalog()
-        if(displayed.isEmpty()) {
-            message(list,if(loading) "正在加载推荐…" else when(tab) { NavTab.SEARCH -> if(query.isBlank()) "输入关键词，用遥控器确认搜索" else "没有找到相关${library.contentType.label}，换个关键词试试"; NavTab.FAVORITES -> "在剧集详情中选择收藏，喜欢的剧就会出现在这里"; NavTab.HISTORY -> "播放过的剧集会自动保存在这里"; else -> "本页没有更多内容" })
-            if(supportsPaging && page>1) addButton(list,"上一页") { page--; showCatalog(!localCatalog()) }
-            if(supportsPaging && hasMore) addButton(list,"下一页") { page++; showCatalog(!localCatalog()) }
-            if(resumeCards.isNotEmpty()) {
-                typeButtons.values.forEach { it.nextFocusDownId=resumeCards.first().id }
-                resumeCards.forEach { it.nextFocusDownId=it.id }
-            }
-            if(requestControlFocus(focusControl)) return
-            if(focusType) typeButtons[library.contentType]?.requestFocus() else if(collectionBack!=null && !focusNav) collectionBack?.requestFocus() else if(focusNav || resumeCards.isEmpty()) nav[tab.ordinal].requestFocus() else resumeCards.first().requestFocus()
+    private fun toCategoryCards(items: List<Series>): List<PosterWaterfallView.CardItem> = items.map { item ->
+        PosterWaterfallView.CardItem(
+            key=item.id,
+            series=item,
+            badgeText=item.badge,
+            contentDesc=item.title,
+        )
+    }
+    private fun showCategoryTab(load: Boolean,focusNav: Boolean,focusControl: String?,forceRefresh: Boolean,returning: Boolean) {
+        val pane=ensureCategoryPane()
+        selectionPreview=categoryPreview
+        activeWaterfall=categoryWaterfall
+        attachTabPane(pane)
+        paintCategoryHeader()
+        rebuildCategoryRail()
+        val key=FeedKeys.category(categoryLibrary,selectedCategorySlug)
+        val wantGrid=focusControl=="grid" || (!focusNav && focusControl==null)
+        if(returning && !forceRefresh && renderedCategoryKey==key && activeFeedKey==key && (categoryWaterfall?.currentItemCount() ?: 0)>0) {
+            categoryWaterfall?.rebindMissingCovers()
+            val curKey=cursorFor(key).focusKey
+            val previewItem=categoryWaterfall?.getItemByKey(curKey)?.series ?: categoryWaterfall?.getItem(0)?.series
+            categoryPreview?.show(previewItem,previewItem?.let(::selectionStatus).orEmpty())
+            if(focusNav) nav[NavTab.CATEGORY.ordinal].requestFocus()
+            else if(wantGrid) categoryWaterfall?.requestCardFocus(curKey)
             return
         }
-        val cards=mutableListOf<View>(); val count=if(resources.configuration.fontScale>1.2f) 5 else 6; val gap=dp(14); val width=((resources.displayMetrics.widthPixels*.9f-gap*(count-1))/count).toInt()
-        displayed.chunked(count).forEach { items ->
-            val line=row(); line.gravity=Gravity.TOP
-            items.forEachIndexed { columnIndex,item ->
-                val card=column(); card.setPadding(dp(6),dp(6),dp(6),dp(9)); focusStyle(card); card.background=TvStyle.cardBackground(this); card.contentDescription=item.title; card.tag=item.id; catalogCards[item.id]=card
-                val position=if(tab==NavTab.RANKING) ranking?.positions?.get(item.id) else null
-                val artwork=FrameLayout(this); card.addView(artwork,lp(-1,((width-dp(12))/TvStyle.POSTER_ASPECT).toInt()))
-                val image=ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; background=TvStyle.shape(this@MainActivity,bg,radius=TvStyle.RADIUS_SM,borderDp=0); clipToOutline=true; importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO }; artwork.addView(image,FrameLayout.LayoutParams(-1,-1)); cardImages[item.id]=image to item.cover
-                if(tab==NavTab.RANKING) {
-                    val rankLabel=position?.rank?.let { "第 $it 名" } ?: "名次暂无"
-                    val isTop3=(position?.rank ?: Int.MAX_VALUE)<=3
-                    artwork.addView(text(rankLabel,15f,if(isTop3) TvStyle.onAccent else white).apply { setTypeface(null,Typeface.BOLD); setPadding(dp(8),dp(5),dp(8),dp(5)); background=if(isTop3) TvStyle.shape(this@MainActivity,accent,radius=TvStyle.RADIUS_SM,borderDp=0) else TvStyle.shape(this@MainActivity,surface,TvStyle.outline,radius=TvStyle.RADIUS_SM,borderDp=TvStyle.HAIRLINE_DP) },FrameLayout.LayoutParams(-2,-2,Gravity.TOP or Gravity.START))
-                    card.contentDescription="$rankLabel，${item.title}，${position?.heat?.ifBlank { "热度暂无" } ?: "热度暂无"}"
-                }
-                card.addView(text(item.title,14f).apply { maxLines=2; minLines=2; ellipsize=TextUtils.TruncateAt.END; setPadding(dp(3),dp(7),dp(3),0) },lp(-1,-2).apply { weight=1f })
-                val progress=if(tab==NavTab.HISTORY || collection=="resume") library.progress(item.id) else null
-                val badge=text(if(tab==NavTab.FAVORITES) favoriteBadgeText(item.id) else if(tab==NavTab.RANKING) position?.heat?.ifBlank { "热度暂无" } ?: "热度暂无" else if(progress!=null) if(library.watched(item.id)) "整剧已看完" else "第 ${progress.episodeIndex+1} 集 · ${formatTime(progress.position)}" else item.badge,TvStyle.TEXT_BADGE_SP,if(tab==NavTab.RANKING || tab==NavTab.FAVORITES) accent else muted).apply { maxLines=1; minLines=1; minHeight=dp(19); ellipsize=TextUtils.TruncateAt.END; setPadding(dp(3),0,0,0) }
-                card.addView(badge,lp(-1,-2)); if(tab==NavTab.FAVORITES) favoriteBadges[item.id]=badge
-                card.setOnClickListener { catalogFocus=item.id; openDetail(item,tab==NavTab.HISTORY || collection=="resume" || collection=="updates") }
-                card.setOnLongClickListener { catalogFocus=item.id; quickActions(item,card); true }
-                card.setOnKeyListener { _,key,event ->
-                    if(key==KeyEvent.KEYCODE_MENU) { if(event.action==KeyEvent.ACTION_UP) { catalogFocus=item.id; quickActions(item,card) }; true }
-                    else if(key==KeyEvent.KEYCODE_DPAD_DOWN && cards.indexOf(card)/count==cards.lastIndex/count) {
-                        val target=card.rootView.findViewById<View>(card.nextFocusDownId)
-                        if(target!=null && target!==card && target.isFocusable) { if(event.action==KeyEvent.ACTION_DOWN) target.requestFocus(); true } else false
-                    } else false
-                }
-                card.setOnFocusChangeListener { _,focused -> TvStyle.applyFocusElevation(card,focused); if(focused) { catalogFocus=item.id; if(!restoringScroll) loadCover(image,item.cover); preview.show(item,selectionStatus(item)); if(!restoringScroll) scroll.post { scroll.smoothScrollTo(0,when { line.top<scroll.scrollY -> line.top; line.bottom>scroll.scrollY+scroll.height -> (line.bottom-scroll.height).coerceAtLeast(0); else -> scroll.scrollY }) } } }
-                // The row measures its tallest card, then stretches siblings to keep badges aligned.
-                line.addView(card,lp(width,-1).apply { if(columnIndex<count-1) rightMargin=gap }); cards+=card
-            }
-            list.addView(line,lp(-1,-2).apply { bottomMargin=dp(10) })
+        activateCategoryFeed(selectedCategorySlug,forceRefresh=forceRefresh || (load && repository.peekFeed(key)==null),wantGridFocus=wantGrid,focusNav=focusNav,debounceMs=0L)
+    }
+    private fun activateCategoryFeed(slug: String?,forceRefresh: Boolean,wantGridFocus: Boolean,focusNav: Boolean=false,debounceMs: Long=0L) {
+        val key=FeedKeys.category(categoryLibrary,slug)
+        activeFeedKey=key
+        val wf=categoryWaterfall ?: return
+        val preview=categoryPreview ?: return
+        val cursor=cursorFor(key)
+        val seq=cursor.nextRequest()
+        cancelFeedWork()
+        val cached=if(!forceRefresh) repository.peekFeed(key) else null
+        if(cached!=null) {
+            renderedCategoryKey=key
+            catalog=cached.items; hasMore=cached.hasMore; ranking=null; loadedPages=cached.loadedPages; categoryTotalPages=cached.totalPages
+            categoryStatus?.text=categoryStatusText(loading=false,loadedCount=cached.items.size)
+            val cards=toCategoryCards(cached.items)
+            wf.submitItems(cards,focusKey=cursor.focusKey.ifBlank { catalogFocus },scrollPos=cursor.scrollPos,requestFocus=wantGridFocus && !focusNav,emptyText="该分类暂无可显示的剧集，可切换其他题材或刷新重试。")
+            val previewItem=wf.getItemByKey(cursor.focusKey)?.series ?: cached.items.firstOrNull()
+            preview.show(previewItem,previewItem?.let(::selectionStatus).orEmpty())
+            wireCategoryHeaderFocusDown(wf)
+            if(focusNav) nav[NavTab.CATEGORY.ordinal].requestFocus()
+            if(cached.hasMore) repository.prefetchNextSlice(key)
+            return
         }
-        val paging=row(); paging.gravity=Gravity.CENTER
-        var prev: View?=null; var next: View?=null
-        if(supportsPaging) {
-            val pageFocusControl=if(tab==NavTab.RANKING) "grid" else null
-            prev=addButton(paging,"上一页") { if(page>1) { page--; catalogFocus=""; showCatalog(!localCatalog(),focusControl=pageFocusControl) } }.apply { isEnabled=page>1; isFocusable=page>1; alpha=if(page>1) 1f else .4f }
-            paging.addView(text(if(localCatalog()) "第 $page / ${maxOf(1,(catalog.size+pageSize-1)/pageSize)} 页" else if(tab==NavTab.RANKING && ranking!=null) "第 $page / ${ranking!!.totalPages} 页" else "第 $page 页",14f,muted).apply { gravity=Gravity.CENTER },lp(dp(if(tab==NavTab.RANKING) 135 else 95),dp(44)))
-            next=addButton(paging,"下一页") { if(hasMore) { page++; catalogFocus=""; showCatalog(!localCatalog(),focusControl=pageFocusControl) } }.apply { isEnabled=hasMore; isFocusable=hasMore; alpha=if(hasMore) 1f else .4f }
-            if(collection=="hot" && !hasMore && collectionReturn?.hasMore==true) {
-                next=addButton(paging,"下一批热门") { val nextPage=(collectionReturn?.loadedPages ?: 1)+1; collection=null; collectionReturn=null; page=nextPage; catalogFocus=""; showCatalog(true) }
-            }
-            body.addView(paging,lp(-1,dp(50)))
-            listOfNotNull(prev,next).forEach { it.nextFocusUpId=cards.last().id; it.nextFocusDownId=it.id }
-        }
-        val activeRankGroupBtn=if(tab==NavTab.RANKING) rankGroupButtons[selectedRankBoard.group] else null
-        val activeRankBoardBtn=if(tab==NavTab.RANKING) rankBoardButtons[selectedRankBoard.slug] else null
-        cards.forEachIndexed { index,card ->
-            card.nextFocusLeftId=if(index%count==0) card.id else cards[index-1].id
-            card.nextFocusRightId=if(index%count==count-1 || index==cards.lastIndex) card.id else cards[index+1].id
-            card.nextFocusUpId=if(index<count) (searchInput?.id ?: collectionBack?.id ?: activeRankBoardBtn?.id ?: typeButtons[library.contentType]?.id ?: rankRefresh?.id ?: favoriteFolderButton?.id ?: tabAccountButton?.id ?: favoriteCheck?.id ?: historyManage?.id ?: resumeCards.getOrNull(minOf(index,2))?.id ?: nav[tab.ordinal].id) else cards[index-count].id
-            card.nextFocusDownId=if(index+count<cards.size) cards[index+count].id else if(index/count<cards.lastIndex/count) cards.last().id else next?.takeIf { it.isFocusable }?.id ?: prev?.takeIf { it.isFocusable }?.id ?: card.id
-        }
-        nav.forEach { it.nextFocusDownId=if(tab==NavTab.SEARCH && inlineContentFilters()) searchInput!!.id else activeRankGroupBtn?.id ?: typeButtons[library.contentType]?.id ?: rankRefresh?.id ?: favoriteFolderButton?.id ?: tabAccountButton?.id ?: favoriteCheck?.id ?: historyManage?.id ?: cards.first().id }
-        if(tab==NavTab.RANKING) {
-            rankBoardButtons.values.forEach { it.nextFocusDownId=cards.first().id }
-        } else {
-            rankRefresh?.nextFocusDownId=cards.first().id
-        }
-        favoriteFolderButton?.nextFocusDownId=cards.first().id
-        tabAccountButton?.nextFocusDownId=cards.first().id
-        historyManage?.nextFocusDownId=cards.first().id
-        favoriteCheck?.nextFocusDownId=cards.first().id
-        collectionBack?.nextFocusDownId=cards.first().id
-        resumeCards.forEachIndexed { index,v -> v.nextFocusDownId=cards[minOf(index,cards.lastIndex)].id }
-        if(resumeCards.isNotEmpty()) cards.take(count).forEachIndexed { index,v -> v.nextFocusUpId=resumeCards[minOf(index,resumeCards.lastIndex)].id }
-        else homeUpdates?.let { updates -> updates.nextFocusUpId=typeButtons[library.contentType]?.id ?: nav[NavTab.HOME.ordinal].id; updates.nextFocusDownId=cards.first().id; cards.take(count).forEach { it.nextFocusUpId=updates.id } }
-        typeButtons.values.forEach { it.nextFocusDownId=searchInput?.id ?: collectionBack?.id ?: resumeCards.firstOrNull()?.id ?: homeUpdates?.id ?: cards.first().id }
-        searchInput?.nextFocusDownId=cards.first().id
-        searchButton?.nextFocusDownId=cards[minOf(4,cards.lastIndex)].id
-        searchActions.forEach { it.nextFocusDownId=cards[minOf(4,cards.lastIndex)].id }
-        if(requestControlFocus(focusControl)) Unit
-        else if(focusType) typeButtons[library.contentType]?.requestFocus() else if(focusNav) nav[tab.ordinal].requestFocus()
-        else if(resumeCards.isNotEmpty() && (catalogFocus.isEmpty() || catalogFocus.startsWith("resume:"))) (resumeCards.firstOrNull { it.tag==catalogFocus } ?: resumeCards.first()).requestFocus()
-        else cards[displayed.indexOfFirst { it.id==catalogFocus }.coerceAtLeast(0)].requestFocus()
-        val savedScroll=scrollPositions[catalogPageKey]
-        // Caption measurements are valid after layout, not merely after posting a runnable.
-        scroll.viewTreeObserver.addOnGlobalLayoutListener(object: ViewTreeObserver.OnGlobalLayoutListener {
-            override fun onGlobalLayout() {
-                if(catalogScroll!==scroll) { if(scroll.viewTreeObserver.isAlive) scroll.viewTreeObserver.removeOnGlobalLayoutListener(this); return }
-                if(scroll.height<=0) return
-                var changed=false
-                cards.chunked(count).forEach { group ->
-                    val captions=group.maxOf { TvStyle.captionHeight(it as LinearLayout) }
-                    val target=minOf(((width-dp(12))/TvStyle.POSTER_ASPECT).toInt(),(scroll.height-captions-dp(10)).coerceAtLeast(dp(48)))
-                    group.forEach { card -> (card as LinearLayout).getChildAt(0).let { image ->
-                        if(image.layoutParams.height!=target) { changed=true; image.layoutParams=image.layoutParams.apply { height=target } }
-                    } }
-                }
-                if(changed) return
-                if(scroll.viewTreeObserver.isAlive) scroll.viewTreeObserver.removeOnGlobalLayoutListener(this)
-                savedScroll?.let { scroll.scrollTo(0,it) }
-                (cards.firstOrNull { it.hasFocus() }?.parent as? View)?.let { line ->
-                    val y=when {
-                        line.top<scroll.scrollY -> line.top
-                        line.bottom>scroll.scrollY+scroll.height -> if(line.height>=scroll.height) line.top else line.bottom-scroll.height
-                        else -> scroll.scrollY
+        renderedCategoryKey=""
+        catalog=emptyList(); hasMore=false; ranking=null; loadedPages=1; categoryTotalPages=null
+        categoryStatus?.text=categoryStatusText(loading=true)
+        wf.submitItems(emptyList(),emptyText="正在加载「${activeCategoryName()}」…")
+        preview.show(null,"")
+        if(focusNav) nav[NavTab.CATEGORY.ordinal].requestFocus()
+        val runFetch=Runnable {
+            if(isDestroyed || !cursor.isCurrent(seq) || screen!="catalog" || tab!=NavTab.CATEGORY || activeFeedKey!=key) return@Runnable
+            val scope=RequestScope(); feedWorkScope=scope
+            feedWorkJob=io.submit {
+                try {
+                    val snap=scope.run { repository.loadWaterfallInitial(key,force=forceRefresh) }
+                    main.post {
+                        if(isDestroyed || !cursor.isCurrent(seq) || screen!="catalog" || tab!=NavTab.CATEGORY || activeFeedKey!=key) return@post
+                        renderedCategoryKey=key
+                        catalog=snap.items; hasMore=snap.hasMore; ranking=null; loadedPages=snap.loadedPages; categoryTotalPages=snap.totalPages
+                        categoryStatus?.text=categoryStatusText(loading=false,loadedCount=snap.items.size)
+                        val cards=toCategoryCards(snap.items)
+                        val keepRailOrNav=nav.any { it.hasFocus() } || categoryRailButtons.values.any { it.hasFocus() } || categoryLibraryButtons.values.any { it.hasFocus() }
+                        wf.submitItems(cards,focusKey=cursor.focusKey.ifBlank { catalogFocus },scrollPos=cursor.scrollPos,requestFocus=wantGridFocus && !keepRailOrNav,emptyText="该分类暂无可显示的剧集，可切换其他题材或刷新重试。")
+                        val previewItem=wf.getItemByKey(cursor.focusKey)?.series ?: snap.items.firstOrNull()
+                        preview.show(previewItem,previewItem?.let(::selectionStatus).orEmpty())
+                        wireCategoryHeaderFocusDown(wf)
                     }
-                    scroll.scrollTo(0,y.coerceAtLeast(0))
+                } catch(_: Exception) {
+                    main.post {
+                        if(isDestroyed || !cursor.isCurrent(seq) || screen!="catalog" || tab!=NavTab.CATEGORY || activeFeedKey!=key) return@post
+                        renderedCategoryKey=""
+                        categoryStatus?.text="${categoryLibrary.label} · ${activeCategoryName()} · 加载失败"
+                        wf.submitItems(emptyList(),emptyText="加载失败，请按「刷新分类」重试。")
+                    }
                 }
-                restoringScroll=false
-                cardImages.values.forEach { (img,url) -> loadCover(img,url) }
             }
-        })
+        }
+        coldSwitchRunnable=runFetch
+        if(forceRefresh || debounceMs<=0L) runFetch.run() else main.postDelayed(runFetch,debounceMs)
+    }
+    private fun wireCategoryHeaderFocusDown(wf: PosterWaterfallView) {
+        val activeRailBtn=categoryRailButtons[selectedCategorySlug.orEmpty()] ?: categoryRailButtons.values.firstOrNull()
+        wf.post {
+            val gridId=wf.firstFocusableId().takeIf { it!=View.NO_ID } ?: activeRailBtn?.id ?: return@post
+            categoryLibraryButtons.values.forEach { it.nextFocusDownId=gridId }
+            categoryRefresh?.nextFocusDownId=gridId
+            categoryRailButtons.values.forEach { it.nextFocusRightId=gridId }
+        }
+    }
+    private fun loadCategoryMore(focusedPos: Int,total: Int) {
+        val key=activeFeedKey
+        if(!key.startsWith("cat:") || tab!=NavTab.CATEGORY || renderedCategoryKey!=key) return
+        val wf=categoryWaterfall ?: return
+        val cursor=cursorFor(key)
+        val snapNow=repository.peekFeed(key) ?: return
+        if(!WaterfallCursor.shouldLoadMore(focusedPos,total,wf.columnCount(),snapNow.hasMore,cursor.loadingMore)) return
+        val seq=cursor.requestSeq
+        cancelMoreWork()
+        cursor.loadingMore=true
+        activeMoreCursor=cursor
+        val scope=RequestScope(); moreWorkScope=scope
+        moreWorkJob=io.submit {
+            try {
+                val nextSnap=scope.run { repository.loadWaterfallMore(key) }
+                main.post {
+                    if(moreWorkScope!==scope) return@post
+                    if(activeMoreCursor===cursor) activeMoreCursor=null
+                    cursor.loadingMore=false
+                    if(isDestroyed || !cursor.isCurrent(seq) || screen!="catalog" || tab!=NavTab.CATEGORY || activeFeedKey!=key || renderedCategoryKey!=key) return@post
+                    val oldCount=wf.currentItemCount()
+                    catalog=nextSnap.items; hasMore=nextSnap.hasMore; loadedPages=nextSnap.loadedPages; categoryTotalPages=nextSnap.totalPages
+                    if(nextSnap.items.size>oldCount) {
+                        val added=nextSnap.items.subList(oldCount,nextSnap.items.size)
+                        wf.appendItems(toCategoryCards(added))
+                    }
+                    categoryStatus?.text=categoryStatusText(loading=false,loadedCount=nextSnap.items.size)
+                }
+            } catch(_: Exception) {
+                main.post {
+                    if(moreWorkScope!==scope) return@post
+                    if(activeMoreCursor===cursor) activeMoreCursor=null
+                    cursor.loadingMore=false
+                }
+            }
+        }
+    }
+    private fun ensureRankingPane(): LinearLayout {
+        rankingPane?.let { return it }
+        val large=resources.configuration.fontScale>1.2f
+        val paneRoot=column()
+        val heading=row().apply { setPadding(0,dp(4),0,dp(6)) }
+        val titleView=text(selectedRankBoard.title,if(large) 19f else 22f).apply {
+            setTypeface(null,Typeface.BOLD); maxLines=1; ellipsize=TextUtils.TruncateAt.END
+        }
+        rankingTitleView=titleView
+        heading.addView(titleView,lp(-2,-2).apply { rightMargin=dp(12) })
+        val groupDock=row().apply { setPadding(dp(3),dp(3),dp(3),dp(3)); background=TvStyle.panelBackground(this@MainActivity,radiusDp=TvStyle.RADIUS_MD) }
+        val groups=RankGroup.entries
+        val groupPadH=dp(if(large) 9 else 13)
+        rankGroupButtons.clear()
+        groups.forEachIndexed { idx,grp ->
+            val selectedGroup=grp==selectedRankBoard.group
+            val btn=button(grp.label,selectedGroup) {
+                if(selectedRankBoard.group!=grp) {
+                    selectedRankBoard=lastRankBoardByGroup[grp] ?: CatalogTaxonomy.boardsFor(grp).first()
+                    lastRankBoardByGroup[grp]=selectedRankBoard
+                    rebuildRankingBoards()
+                    paintRankingGroups()
+                    activateRankingFeed(selectedRankBoard,forceRefresh=false,wantGridFocus=false,debounceMs=80L)
+                }
+            }.apply {
+                isSelected=selectedGroup; nextFocusUpId=nav[NavTab.RANKING.ordinal].id
+                textSize=TvStyle.TEXT_META_SP; maxLines=1; minHeight=dp(TvStyle.MIN_TARGET_DP); setPadding(groupPadH,dp(7),groupPadH,dp(7))
+                background=TvStyle.accentPillBackground(this@MainActivity,normalFill=Color.TRANSPARENT,radiusDp=8)
+                setTextColor(TvStyle.accentFocusTextColor(defaultColor=muted,selectedColor=accent))
+                setTypeface(null,if(selectedGroup) Typeface.BOLD else Typeface.NORMAL)
+                setOnFocusChangeListener { _,focused ->
+                    setTypeface(null,if(focused || grp==selectedRankBoard.group) Typeface.BOLD else Typeface.NORMAL)
+                    TvStyle.applyFocusElevation(this,focused)
+                }
+            }
+            groupDock.addView(btn,lp(-2,-2).apply { if(idx<groups.lastIndex) rightMargin=dp(3) })
+            rankGroupButtons[grp]=btn
+        }
+        heading.addView(groupDock,lp(-2,-2))
+        heading.addView(Space(this),lp(0,1).apply { weight=1f })
+        val refreshBtn=addButton(heading,"刷新榜单") {
+            activateRankingFeed(selectedRankBoard,forceRefresh=true,wantGridFocus=true)
+        }.apply {
+            textSize=TvStyle.TEXT_META_SP; minHeight=dp(TvStyle.MIN_TARGET_DP); nextFocusUpId=nav[NavTab.RANKING.ordinal].id
+            (layoutParams as? LinearLayout.LayoutParams)?.rightMargin=0
+        }
+        rankRefresh=refreshBtn
+        paneRoot.addView(heading)
+
+        val boardScroll=HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled=false; clipToPadding=false }
+        val bRow=row().apply { setPadding(0,dp(2),0,dp(4)) }
+        boardScroll.addView(bRow)
+        rankingBoardRow=bRow
+        paneRoot.addView(boardScroll,lp(-1,-2))
+
+        val sub=text("官方榜单 · ${selectedRankBoard.title}",TvStyle.TEXT_META_SP,muted).apply { setPadding(0,dp(2),0,dp(6)) }
+        rankSubtitle=sub
+        paneRoot.addView(sub)
+
+        val preview=SeriesPreview(this,compact=large,metadata=!large,onLoadCover=::loadCover,getCachedThumb={ url -> artwork.getCachedAnySize(url) })
+        rankingPreview=preview
+        paneRoot.addView(preview,lp(-1,-2).apply { bottomMargin=dp(8) })
+        val cols=if(large) 5 else 6
+        val wf=PosterWaterfallView(
+            context=this,
+            columns=cols,
+            reservedWidthDp=0,
+            gapDp=14,
+            verticalChromeDp=if(large) 235 else 245,
+            loadCover=::loadCardCover,
+            sharedPool=sharedCardPool,
+        ).apply {
+            onTopEdgeFocus={ rankBoardButtons[selectedRankBoard.slug] ?: nav[NavTab.RANKING.ordinal] }
+            onCardFocused={ card,idx,_ ->
+                if(renderedRankingKey==activeFeedKey) {
+                    catalogFocus=card.series.id
+                    cursorFor(activeFeedKey).apply { focusKey=card.key; scrollPos=idx }
+                    preview.show(card.series,selectionStatus(card.series))
+                }
+            }
+            onCardClicked={ card,_ -> catalogFocus=card.series.id; openDetail(card.series,false) }
+            onCardLongClicked={ card,v -> catalogFocus=card.series.id; quickActions(card.series,v) }
+            onNearBottom={ focusedPos,total -> loadRankingMore(focusedPos,total) }
+        }
+        rankingWaterfall=wf
+        paneRoot.addView(wf,lp(-1,0).apply { weight=1f })
+        rankingPane=paneRoot
+        return paneRoot
+    }
+    private fun paintRankingGroups() {
+        rankingTitleView?.text=selectedRankBoard.title
+        RankGroup.entries.forEach { grp ->
+            val btn=rankGroupButtons[grp] ?: return@forEach
+            val selected=grp==selectedRankBoard.group
+            btn.isSelected=selected
+            btn.setTypeface(null,if(selected || btn.hasFocus()) Typeface.BOLD else Typeface.NORMAL)
+        }
+        val activeGroupBtn=rankGroupButtons[selectedRankBoard.group] ?: nav[NavTab.RANKING.ordinal]
+        nav.forEach { it.nextFocusDownId=activeGroupBtn.id }
+    }
+    private fun paintRankingBoards() {
+        rankingTitleView?.text=selectedRankBoard.title
+        rankBoardButtons.forEach { (slug,btn) ->
+            val selected=slug==selectedRankBoard.slug
+            btn.isSelected=selected
+            btn.setTypeface(null,if(selected || btn.hasFocus()) Typeface.BOLD else Typeface.NORMAL)
+        }
+    }
+    private fun rebuildRankingBoards() {
+        if(rankingBoardBuiltGroup==selectedRankBoard.group && rankBoardButtons.isNotEmpty()) {
+            paintRankingBoards()
+            return
+        }
+        val bRow=rankingBoardRow ?: return
+        bRow.removeAllViews(); rankBoardButtons.clear()
+        rankingBoardBuiltGroup=selectedRankBoard.group
+        val large=resources.configuration.fontScale>1.2f
+        val boards=CatalogTaxonomy.boardsFor(selectedRankBoard.group)
+        val boardPadH=dp(if(large) 11 else 14)
+        boards.forEachIndexed { idx,board ->
+            val selectedBoard=board.slug==selectedRankBoard.slug
+            val btn=button(board.shortLabel,selectedBoard) {
+                if(selectedRankBoard.slug!=board.slug) {
+                    selectedRankBoard=board
+                    lastRankBoardByGroup[board.group]=board
+                    paintRankingBoards()
+                    activateRankingFeed(board,forceRefresh=false,wantGridFocus=false,debounceMs=80L)
+                } else {
+                    rankingWaterfall?.requestCardFocus(cursorFor(activeFeedKey).focusKey)
+                }
+            }.apply {
+                isSelected=selectedBoard
+                textSize=TvStyle.TEXT_META_SP; maxLines=1; minHeight=dp(TvStyle.MIN_TARGET_DP); setPadding(boardPadH,dp(7),boardPadH,dp(7))
+                background=TvStyle.dialogActionBackground(this@MainActivity)
+                setTextColor(TvStyle.accentFocusTextColor())
+                setTypeface(null,if(selectedBoard) Typeface.BOLD else Typeface.NORMAL)
+                setOnFocusChangeListener { _,focused ->
+                    setTypeface(null,if(focused || board.slug==selectedRankBoard.slug) Typeface.BOLD else Typeface.NORMAL)
+                    TvStyle.applyFocusElevation(this,focused)
+                }
+            }
+            bRow.addView(btn,lp(-2,-2).apply { if(idx<boards.lastIndex) rightMargin=dp(8) })
+            rankBoardButtons[board.slug]=btn
+        }
+        val activeGroupBtn=rankGroupButtons[selectedRankBoard.group]!!
+        val activeBoardBtn=rankBoardButtons[selectedRankBoard.slug] ?: rankBoardButtons.values.first()
+        val row1=RankGroup.entries.mapNotNull { rankGroupButtons[it] }+listOfNotNull(rankRefresh)
+        row1.forEachIndexed { idx,btn ->
+            btn.nextFocusUpId=nav[NavTab.RANKING.ordinal].id
+            btn.nextFocusDownId=activeBoardBtn.id
+            btn.nextFocusLeftId=row1.getOrNull(idx-1)?.id ?: btn.id
+            btn.nextFocusRightId=row1.getOrNull(idx+1)?.id ?: btn.id
+        }
+        val row2=boards.mapNotNull { rankBoardButtons[it.slug] }
+        row2.forEachIndexed { idx,btn ->
+            btn.nextFocusUpId=activeGroupBtn.id
+            btn.nextFocusLeftId=row2.getOrNull(idx-1)?.id ?: btn.id
+            btn.nextFocusRightId=row2.getOrNull(idx+1)?.id ?: btn.id
+        }
+        paintRankingBoards()
+    }
+    private fun toRankingCards(items: List<Series>,rankData: ComicRanking?): List<PosterWaterfallView.CardItem> = items.map { item ->
+        val pos=rankData?.positions?.get(item.id)
+        val label=pos?.rank?.let { "第 $it 名" } ?: "名次暂无"
+        val heat=pos?.heat?.ifBlank { "热度暂无" } ?: "热度暂无"
+        PosterWaterfallView.CardItem(
+            key=item.id,
+            series=item,
+            badgeText=heat,
+            badgeAccent=true,
+            rankNumber=pos?.rank,
+            rankLabel=label,
+            contentDesc="$label，${item.title}，$heat",
+        )
+    }
+    private fun showRankingTab(load: Boolean,focusNav: Boolean,focusControl: String?,forceRefresh: Boolean,returning: Boolean) {
+        val pane=ensureRankingPane()
+        selectionPreview=rankingPreview
+        activeWaterfall=rankingWaterfall
+        attachTabPane(pane)
+        paintRankingGroups()
+        rebuildRankingBoards()
+        val key=FeedKeys.ranking(selectedRankBoard)
+        val wantGrid=focusControl=="grid" || (!focusNav && focusControl==null)
+        if(returning && !forceRefresh && renderedRankingKey==key && activeFeedKey==key && (rankingWaterfall?.currentItemCount() ?: 0)>0) {
+            rankingWaterfall?.rebindMissingCovers()
+            val curKey=cursorFor(key).focusKey
+            val previewItem=rankingWaterfall?.getItemByKey(curKey)?.series ?: rankingWaterfall?.getItem(0)?.series
+            rankingPreview?.show(previewItem,previewItem?.let(::selectionStatus).orEmpty())
+            if(focusNav) nav[NavTab.RANKING.ordinal].requestFocus()
+            else if(wantGrid) rankingWaterfall?.requestCardFocus(curKey)
+            return
+        }
+        activateRankingFeed(selectedRankBoard,forceRefresh=forceRefresh || (load && repository.peekFeed(key)==null),wantGridFocus=wantGrid,focusNav=focusNav,debounceMs=0L)
+    }
+    private fun activateRankingFeed(board: RankBoard,forceRefresh: Boolean,wantGridFocus: Boolean,focusNav: Boolean=false,debounceMs: Long=0L) {
+        val key=FeedKeys.ranking(board)
+        activeFeedKey=key
+        val wf=rankingWaterfall ?: return
+        val preview=rankingPreview ?: return
+        val cursor=cursorFor(key)
+        val seq=cursor.nextRequest()
+        cancelFeedWork()
+        val cached=if(!forceRefresh) repository.peekFeed(key) else null
+        if(cached!=null) {
+            renderedRankingKey=key
+            catalog=cached.items; hasMore=cached.hasMore; ranking=cached.ranking; loadedPages=cached.loadedPages
+            val sub=cached.ranking?.updatedText?.ifBlank { "官方榜单 · ${board.title}" } ?: "官方榜单 · ${board.title}"
+            rankSubtitle?.text="$sub · 已载入 ${cached.items.size} 部"
+            wf.submitItems(toRankingCards(cached.items,cached.ranking),focusKey=cursor.focusKey.ifBlank { catalogFocus },scrollPos=cursor.scrollPos,requestFocus=wantGridFocus && !focusNav,emptyText="当前榜单暂无内容，请刷新重试。")
+            val previewItem=wf.getItemByKey(cursor.focusKey)?.series ?: cached.items.firstOrNull()
+            preview.show(previewItem,previewItem?.let(::selectionStatus).orEmpty())
+            wireRankingFocusDown(wf)
+            if(focusNav) nav[NavTab.RANKING.ordinal].requestFocus()
+            if(cached.hasMore) repository.prefetchNextSlice(key)
+            return
+        }
+        renderedRankingKey=""
+        catalog=emptyList(); hasMore=false; ranking=null; loadedPages=1
+        rankSubtitle?.text="正在读取${board.title}…"
+        wf.submitItems(emptyList(),emptyText="正在加载${board.title}…")
+        preview.show(null,"")
+        if(focusNav) nav[NavTab.RANKING.ordinal].requestFocus()
+        val runFetch=Runnable {
+            if(isDestroyed || !cursor.isCurrent(seq) || screen!="catalog" || tab!=NavTab.RANKING || activeFeedKey!=key) return@Runnable
+            val scope=RequestScope(); feedWorkScope=scope
+            feedWorkJob=io.submit {
+                try {
+                    val snap=scope.run { repository.loadWaterfallInitial(key,force=forceRefresh) }
+                    main.post {
+                        if(isDestroyed || !cursor.isCurrent(seq) || screen!="catalog" || tab!=NavTab.RANKING || activeFeedKey!=key) return@post
+                        renderedRankingKey=key
+                        catalog=snap.items; hasMore=snap.hasMore; ranking=snap.ranking; loadedPages=snap.loadedPages
+                        val sub=snap.ranking?.updatedText?.ifBlank { "官方榜单 · ${board.title}" } ?: "官方榜单 · ${board.title}"
+                        rankSubtitle?.text="$sub · 已载入 ${snap.items.size} 部"
+                        val keepControls=nav.any { it.hasFocus() } || rankGroupButtons.values.any { it.hasFocus() } || rankBoardButtons.values.any { it.hasFocus() }
+                        wf.submitItems(toRankingCards(snap.items,snap.ranking),focusKey=cursor.focusKey.ifBlank { catalogFocus },scrollPos=cursor.scrollPos,requestFocus=wantGridFocus && !keepControls,emptyText="当前榜单暂无内容，请刷新重试。")
+                        val previewItem=wf.getItemByKey(cursor.focusKey)?.series ?: snap.items.firstOrNull()
+                        preview.show(previewItem,previewItem?.let(::selectionStatus).orEmpty())
+                        wireRankingFocusDown(wf)
+                    }
+                } catch(_: Exception) {
+                    main.post {
+                        if(isDestroyed || !cursor.isCurrent(seq) || screen!="catalog" || tab!=NavTab.RANKING || activeFeedKey!=key) return@post
+                        renderedRankingKey=""
+                        rankSubtitle?.text="${board.title}加载失败"
+                        wf.submitItems(emptyList(),emptyText="榜单加载失败，请按「刷新榜单」重试。")
+                    }
+                }
+            }
+        }
+        coldSwitchRunnable=runFetch
+        if(forceRefresh || debounceMs<=0L) runFetch.run() else main.postDelayed(runFetch,debounceMs)
+    }
+    private fun wireRankingFocusDown(wf: PosterWaterfallView) {
+        wf.post {
+            val gridId=wf.firstFocusableId().takeIf { it!=View.NO_ID } ?: return@post
+            rankBoardButtons.values.forEach { it.nextFocusDownId=gridId }
+        }
+    }
+    private fun loadRankingMore(focusedPos: Int,total: Int) {
+        val key=activeFeedKey
+        if(!key.startsWith("rank:") || tab!=NavTab.RANKING || renderedRankingKey!=key) return
+        val wf=rankingWaterfall ?: return
+        val cursor=cursorFor(key)
+        val snapNow=repository.peekFeed(key) ?: return
+        if(!WaterfallCursor.shouldLoadMore(focusedPos,total,wf.columnCount(),snapNow.hasMore,cursor.loadingMore)) return
+        val seq=cursor.requestSeq
+        cancelMoreWork()
+        cursor.loadingMore=true
+        activeMoreCursor=cursor
+        val scope=RequestScope(); moreWorkScope=scope
+        moreWorkJob=io.submit {
+            try {
+                val nextSnap=scope.run { repository.loadWaterfallMore(key) }
+                main.post {
+                    if(moreWorkScope!==scope) return@post
+                    if(activeMoreCursor===cursor) activeMoreCursor=null
+                    cursor.loadingMore=false
+                    if(isDestroyed || !cursor.isCurrent(seq) || screen!="catalog" || tab!=NavTab.RANKING || activeFeedKey!=key || renderedRankingKey!=key) return@post
+                    val oldCount=wf.currentItemCount()
+                    catalog=nextSnap.items; hasMore=nextSnap.hasMore; ranking=nextSnap.ranking; loadedPages=nextSnap.loadedPages
+                    if(nextSnap.items.size>oldCount) {
+                        val added=nextSnap.items.subList(oldCount,nextSnap.items.size)
+                        wf.appendItems(toRankingCards(added,nextSnap.ranking))
+                    }
+                    val sub=nextSnap.ranking?.updatedText?.ifBlank { "官方榜单 · ${selectedRankBoard.title}" } ?: "官方榜单 · ${selectedRankBoard.title}"
+                    rankSubtitle?.text="$sub · 已载入 ${nextSnap.items.size} 部"
+                }
+            } catch(_: Exception) {
+                main.post {
+                    if(moreWorkScope!==scope) return@post
+                    if(activeMoreCursor===cursor) activeMoreCursor=null
+                    cursor.loadingMore=false
+                }
+            }
+        }
+    }
+    private fun ensureSearchPane(): LinearLayout {
+        searchPane?.let { return it }
+        val large=resources.configuration.fontScale>1.2f
+        val paneRoot=column()
+        val searchRow=row()
+        val input=EditText(this).apply {
+            id=View.generateViewId(); hint="输入完整剧名，或试试题材关键词"; setText(query)
+            textSize=16f; setTextColor(white); setHintTextColor(muted); isSingleLine=true; maxLines=1
+            filters=arrayOf(android.text.InputFilter.LengthFilter(80)); imeOptions=android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            setPadding(dp(14),0,dp(14),0); background=TvStyle.inputBackground(this@MainActivity)
+        }
+        searchRow.addView(input,lp(0,dp(45)).apply { weight=1f; rightMargin=dp(10) })
+        fun submitQuery() { val next=input.text.toString().trim(); if(next.isBlank()) { input.requestFocus(); return }; runSearch(next) }
+        searchInput=input
+        searchButton=addButton(searchRow,"搜索") { submitQuery() }
+        lateinit var recent: TextView
+        recent=addButton(searchRow,"历史") { showSearchHistory(recent) }
+        lateinit var phone: TextView
+        phone=addButton(searchRow,"手机输入") { (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(input.windowToken,0); tvTools.phoneInput(phone) { runSearch(it) } }
+        searchActions.clear(); searchActions.addAll(listOf(recent,phone))
+        input.setOnEditorActionListener { _,_,_ -> submitQuery(); true }
+        paneRoot.addView(searchRow)
+
+        val preview=SeriesPreview(this,compact=true,metadata=!large)
+        searchPreview=preview
+        paneRoot.addView(preview,lp(-1,-2).apply { topMargin=dp(6); bottomMargin=dp(6) })
+        val summary=text("",TvStyle.TEXT_META_SP,muted).apply { maxLines=2; setPadding(0,0,0,dp(6)); visibility=View.GONE }
+        searchSummaryView=summary; searchStatus=summary
+        paneRoot.addView(summary)
+
+        val cols=if(large) 5 else 6
+        val wf=PosterWaterfallView(
+            context=this,
+            columns=cols,
+            reservedWidthDp=0,
+            gapDp=14,
+            verticalChromeDp=if(large) 195 else 185,
+            loadCover=::loadCardCover,
+            sharedPool=sharedCardPool,
+        ).apply {
+            onTopEdgeFocus={ searchInput }
+            onCardFocused={ card,idx,_ ->
+                catalogFocus=card.series.id
+                cursorFor(activeFeedKey).apply { focusKey=card.key; scrollPos=idx }
+                preview.show(card.series,selectionStatus(card.series))
+            }
+            onCardClicked={ card,_ -> catalogFocus=card.series.id; openDetail(card.series,false) }
+            onCardLongClicked={ card,v -> catalogFocus=card.series.id; quickActions(card.series,v) }
+            onNearBottom={ focusedPos,total -> loadSearchMore(focusedPos,total) }
+        }
+        searchWaterfall=wf
+        paneRoot.addView(wf,lp(-1,0).apply { weight=1f })
+        searchPane=paneRoot
+        return paneRoot
+    }
+    private fun searchSummaryText(): String {
+        val tail=if(hasMore) "向下滑动自动加载更多" else "已全部展示"
+        val notice=if(catalogNotice.isBlank()) "" else " · "+catalogNotice.replace(Regex("官网片库 · 已检索 \\d+ 部"),"搜索范围：官网公开片库")
+        return "找到 $foundCount 部${library.contentType.label} · 已载入 ${catalog.size} 部 · $tail$notice"
+    }
+    private fun wireSearchFocus() {
+        val input=searchInput ?: return
+        val upId=if(inlineContentFilters()) nav[NavTab.SEARCH.ordinal].id else typeButtons[library.contentType]?.id ?: nav[NavTab.SEARCH.ordinal].id
+        input.nextFocusUpId=upId
+        searchButton?.nextFocusUpId=upId
+        searchActions.forEach { it.nextFocusUpId=upId }
+        if(inlineContentFilters()) nav.forEach { it.nextFocusDownId=input.id }
+        typeButtons.values.forEach { it.nextFocusDownId=input.id }
+        searchWaterfall?.post {
+            val gridId=searchWaterfall?.firstFocusableId()?.takeIf { it!=View.NO_ID } ?: return@post
+            input.nextFocusDownId=gridId
+            searchButton?.nextFocusDownId=gridId
+            searchActions.forEach { it.nextFocusDownId=gridId }
+        }
+    }
+    private fun showSearchTab(load: Boolean,focusNav: Boolean,focusType: Boolean,returning: Boolean) {
+        val pane=ensureSearchPane()
+        selectionPreview=searchPreview
+        activeWaterfall=searchWaterfall
+        searchStatus=searchSummaryView
+        attachTabPane(pane)
+        val searchKey="search:${library.contentType.storedValue}:$query"
+        activeFeedKey=searchKey
+        (searchInput as? EditText)?.let { if(it.text.toString()!=query) it.setText(query) }
+        wireSearchFocus()
+        val wf=searchWaterfall ?: return
+        if(returning && !load && catalog.isNotEmpty() && wf.currentItemCount()>0) {
+            wf.rebindMissingCovers()
+            val curKey=catalogFocus.ifBlank { cursorFor(searchKey).focusKey }
+            val previewItem=wf.getItemByKey(curKey)?.series ?: wf.getItem(0)?.series
+            searchPreview?.show(previewItem,previewItem?.let(::selectionStatus).orEmpty())
+            if(focusNav) nav[NavTab.SEARCH.ordinal].requestFocus()
+            else if(focusType) typeButtons[library.contentType]?.requestFocus()
+            else wf.requestCardFocus(curKey)
+            return
+        }
+        if(query.isBlank()) {
+            searchSummaryView?.visibility=View.GONE
+            searchPreview?.show(null,"")
+            wf.submitItems(emptyList(),emptyText="输入关键词，用遥控器确认搜索")
+            if(focusType) typeButtons[library.contentType]?.requestFocus()
+            else if(focusNav) nav[NavTab.SEARCH.ordinal].requestFocus()
+            else searchInput?.requestFocus()
+            return
+        }
+        if(!load && catalog.isNotEmpty()) {
+            searchSummaryView?.text=searchSummaryText(); searchSummaryView?.visibility=View.VISIBLE
+            wf.submitItems(toCategoryCards(catalog),focusKey=catalogFocus,requestFocus=!focusNav && !focusType)
+            wf.getItemByKey(catalogFocus)?.series?.let { searchPreview?.show(it,selectionStatus(it)) }
+            wireSearchFocus()
+            if(focusType) typeButtons[library.contentType]?.requestFocus()
+            else if(focusNav) nav[NavTab.SEARCH.ordinal].requestFocus()
+            return
+        }
+        loadSearchInitial(query,library.contentType,focusNav,focusType)
+    }
+    private fun loadSearchInitial(reqQuery: String,reqType: ContentType,focusNav: Boolean,focusType: Boolean) {
+        val searchKey="search:${reqType.storedValue}:$reqQuery"
+        val wf=searchWaterfall ?: return
+        val cursor=cursorFor(searchKey); val seq=cursor.nextRequest()
+        cancelFeedWork()
+        searchSeenIds.clear(); searchNextPage=1; searchLoadingMore=false
+        searchSummaryView?.text="正在查找“$reqQuery”…"; searchSummaryView?.visibility=View.VISIBLE
+        wf.submitItems(emptyList(),emptyText="正在查找“$reqQuery”…")
+        if(focusType) typeButtons[reqType]?.requestFocus()
+        else if(focusNav) nav[NavTab.SEARCH.ordinal].requestFocus()
+        val scope=RequestScope(); feedWorkScope=scope
+        feedWorkJob=io.submit {
+            try {
+                val result=scope.run { searchCatalog.page(reqQuery,1,reqType) }
+                main.post {
+                    if(isDestroyed || !cursor.isCurrent(seq) || screen!="catalog" || tab!=NavTab.SEARCH || query!=reqQuery || library.contentType!=reqType) return@post
+                    val added=WaterfallCursor.appendUnique(searchSeenIds,result.items)
+                    catalog=added; hasMore=result.hasMore; ranking=null; loadedPages=1; searchNextPage=2
+                    catalogNotice=result.notice; foundCount=result.foundCount
+                    committedSearchState=CatalogState(1,catalog,hasMore,null,1,catalogNotice,foundCount)
+                    searchSummaryView?.text=searchSummaryText(); searchSummaryView?.visibility=View.VISIBLE
+                    val keepTop=nav.any { it.hasFocus() } || typeButtons.values.any { it.hasFocus() }
+                    wf.submitItems(toCategoryCards(catalog),focusKey=catalogFocus,requestFocus=!keepTop && !focusNav && !focusType,emptyText="没有找到相关${reqType.label}，换个关键词试试")
+                    catalog.firstOrNull()?.let { searchPreview?.show(it,selectionStatus(it)) } ?: searchPreview?.show(null,"")
+                    wireSearchFocus()
+                }
+            } catch(_: Exception) {
+                main.post {
+                    if(isDestroyed || !cursor.isCurrent(seq) || screen!="catalog" || tab!=NavTab.SEARCH) return@post
+                    searchSummaryView?.text="搜索暂时失败，请确认重试"; searchSummaryView?.visibility=View.VISIBLE
+                    wf.submitItems(emptyList(),emptyText="搜索暂时无法加载，请检查网络后重试。")
+                }
+            }
+        }
+    }
+    private fun loadSearchMore(focusedPos: Int,total: Int) {
+        if(tab!=NavTab.SEARCH || query.isBlank() || !hasMore || searchLoadingMore) return
+        val wf=searchWaterfall ?: return
+        if(!WaterfallCursor.shouldLoadMore(focusedPos,total,wf.columnCount(),hasMore,searchLoadingMore)) return
+        val reqQuery=query; val reqType=library.contentType; val reqPage=searchNextPage
+        val searchKey="search:${reqType.storedValue}:$reqQuery"
+        val cursor=cursorFor(searchKey); val seq=cursor.requestSeq
+        cancelMoreWork()
+        searchLoadingMore=true
+        val scope=RequestScope(); moreWorkScope=scope
+        moreWorkJob=io.submit {
+            try {
+                val result=scope.run { searchCatalog.page(reqQuery,reqPage,reqType) }
+                main.post {
+                    if(moreWorkScope!==scope) return@post
+                    searchLoadingMore=false
+                    if(isDestroyed || !cursor.isCurrent(seq) || screen!="catalog" || tab!=NavTab.SEARCH || query!=reqQuery || library.contentType!=reqType) return@post
+                    val added=WaterfallCursor.appendUnique(searchSeenIds,result.items)
+                    searchNextPage=reqPage+1
+                    hasMore=result.hasMore && added.isNotEmpty()
+                    foundCount=maxOf(foundCount,result.foundCount)
+                    if(added.isNotEmpty()) {
+                        catalog=catalog+added
+                        wf.appendItems(toCategoryCards(added))
+                    }
+                    committedSearchState=CatalogState(reqPage,catalog,hasMore,null,reqPage,catalogNotice,foundCount)
+                    searchSummaryView?.text=searchSummaryText()
+                }
+            } catch(e: Exception) {
+                main.post {
+                    if(moreWorkScope!==scope) return@post
+                    searchLoadingMore=false
+                    if(e is SearchSessionExpiredException) hasMore=false
+                }
+            }
+        }
+    }
+    private fun toFavoriteCards(items: List<Series>): List<PosterWaterfallView.CardItem> = items.map { item ->
+        PosterWaterfallView.CardItem(
+            key=item.id,
+            series=item,
+            badgeText=favoriteBadgeText(item.id),
+            badgeAccent=true,
+            contentDesc=item.title,
+        )
+    }
+    private fun toHistoryCards(items: List<Series>): List<PosterWaterfallView.CardItem> = items.map { item ->
+        val progress=library.progress(item.id)
+        val badge=if(progress!=null) {
+            if(library.watched(item.id)) "整剧已看完" else "第 ${progress.episodeIndex+1} 集 · ${formatTime(progress.position)}"
+        } else item.badge
+        val pct=if(progress!=null && progress.duration>0 && !library.watched(item.id)) (progress.position*100/progress.duration).toInt().coerceIn(0,100) else null
+        PosterWaterfallView.CardItem(
+            key=item.id,
+            series=item,
+            badgeText=badge,
+            progress=pct,
+            contentDesc=item.title,
+            resume=true,
+        )
+    }
+    private fun showFavoritesTab(focusNav: Boolean,returning: Boolean) {
+        val large=resources.configuration.fontScale>1.2f
+        val pane=favoritesPane ?: run {
+            val rootCol=column()
+            val hRow=row().apply { setPadding(0,dp(10),0,dp(6)) }
+            favoritesHeaderRow=hRow; rootCol.addView(hRow)
+            val statusTxt=text("",TvStyle.TEXT_META_SP,muted).apply { setPadding(0,0,0,dp(6)) }
+            favoriteStatus=statusTxt; rootCol.addView(statusTxt)
+            val preview=SeriesPreview(this,compact=false,metadata=true,onLoadCover=::loadCover,getCachedThumb={ url -> artwork.getCachedAnySize(url) })
+            favoritesPreview=preview; rootCol.addView(preview,lp(-1,-2).apply { bottomMargin=dp(8) })
+            val wf=PosterWaterfallView(
+                context=this,
+                columns=if(large) 5 else 6,
+                reservedWidthDp=0,
+                gapDp=14,
+                verticalChromeDp=if(large) 230 else 220,
+                loadCover=::loadCardCover,
+                sharedPool=sharedCardPool,
+            ).apply {
+                onTopEdgeFocus={ favoriteFolderButton ?: tabAccountButton ?: favoriteCheck ?: nav[NavTab.FAVORITES.ordinal] }
+                onCardFocused={ card,idx,_ ->
+                    catalogFocus=card.series.id
+                    cursorFor("local:favorites").apply { focusKey=card.key; scrollPos=idx }
+                    preview.show(card.series,selectionStatus(card.series))
+                }
+                onCardClicked={ card,_ -> catalogFocus=card.series.id; openDetail(card.series,false) }
+                onCardLongClicked={ card,v -> catalogFocus=card.series.id; quickActions(card.series,v) }
+            }
+            favoritesWaterfall=wf; rootCol.addView(wf,lp(-1,0).apply { weight=1f })
+            favoritesPane=rootCol; rootCol
+        }
+        selectionPreview=favoritesPreview; activeWaterfall=favoritesWaterfall; activeFeedKey="local:favorites"
+        attachTabPane(pane)
+        val status=account.status()
+        val hRow=favoritesHeaderRow!!
+        hRow.removeAllViews(); favoriteFolderButton=null
+        hRow.addView(text("我的收藏",25f).apply { setTypeface(null,Typeface.BOLD) },lp(0,-2).apply { weight=1f })
+        if(status.signedIn && status.folders.isNotEmpty()) {
+            val filterLabel=when(favoriteFolderFilter) {
+                null -> "全部"
+                CloudFavoritesState.UNFILED_FOLDER -> "未分类"
+                else -> favoriteFolderFilter!!
+            }
+            favoriteFolderButton=addButton(hRow,"收藏夹：$filterLabel") {
+                val labels=mutableListOf("全部")
+                val values=mutableListOf<String?>(null)
+                if(status.hasUnfiledFavorites) { labels+="未分类"; values+=CloudFavoritesState.UNFILED_FOLDER }
+                status.folders.forEach { folder -> labels+=folder; values+=folder }
+                tvTools.choose("筛选官方收藏夹",labels,favoriteFolderButton,{ index ->
+                    favoriteFolderFilter=values[index]
+                    catalogFocus=""; showCatalog()
+                })
+            }.apply { nextFocusUpId=nav[NavTab.FAVORITES.ordinal].id }
+        }
+        tabAccountButton=addButton(hRow,if(status.signedIn) "红果账号 · ${status.name}" else "扫码登录同步") {
+            tvTools.account(account,tabAccountButton)
+        }.apply { nextFocusUpId=nav[NavTab.FAVORITES.ordinal].id }
+        favoriteCheck=addButton(hRow,if(favoriteMonitor.running) "正在检查…" else "检查更新") { favoriteMonitor.check(force=true) }.apply { nextFocusUpId=nav[NavTab.FAVORITES.ordinal].id }
+        val headingButtons=listOfNotNull(favoriteFolderButton,tabAccountButton,favoriteCheck)
+        headingButtons.firstOrNull()?.let { first -> nav.forEach { it.nextFocusDownId=first.id } }
+        favoriteStatus?.text=favoriteStatusText()
+        catalog=localItems(); hasMore=false; ranking=null
+        val wf=favoritesWaterfall!!
+        wf.submitItems(toFavoriteCards(catalog),focusKey=catalogFocus,requestFocus=!focusNav && catalog.isNotEmpty(),emptyText="在剧集详情中选择收藏，喜欢的剧就会出现在这里")
+        if(returning) wf.rebindMissingCovers()
+        val previewItem=wf.getItemByKey(catalogFocus)?.series ?: catalog.firstOrNull()
+        favoritesPreview?.show(previewItem,previewItem?.let(::selectionStatus).orEmpty())
+        wf.post {
+            val gridId=wf.firstFocusableId().takeIf { it!=View.NO_ID } ?: return@post
+            headingButtons.forEach { it.nextFocusDownId=gridId }
+        }
+        if(focusNav || catalog.isEmpty()) nav[NavTab.FAVORITES.ordinal].requestFocus()
+    }
+    private fun showHistoryTab(focusNav: Boolean,returning: Boolean) {
+        val large=resources.configuration.fontScale>1.2f
+        val pane=historyPane ?: run {
+            val rootCol=column()
+            val hRow=row().apply { setPadding(0,dp(10),0,dp(6)) }
+            historyHeaderRow=hRow; rootCol.addView(hRow)
+            val hintTxt=text("",TvStyle.TEXT_META_SP,muted).apply { setPadding(0,0,0,dp(6)) }
+            historyAccountHint=hintTxt; rootCol.addView(hintTxt)
+            val preview=SeriesPreview(this,compact=false,metadata=true,onLoadCover=::loadCover,getCachedThumb={ url -> artwork.getCachedAnySize(url) })
+            historyPreview=preview; rootCol.addView(preview,lp(-1,-2).apply { bottomMargin=dp(8) })
+            val wf=PosterWaterfallView(
+                context=this,
+                columns=if(large) 5 else 6,
+                reservedWidthDp=0,
+                gapDp=14,
+                verticalChromeDp=if(large) 230 else 220,
+                loadCover=::loadCardCover,
+                sharedPool=sharedCardPool,
+            ).apply {
+                onTopEdgeFocus={ tabAccountButton ?: historyManage ?: nav[NavTab.HISTORY.ordinal] }
+                onCardFocused={ card,idx,_ ->
+                    catalogFocus=card.series.id
+                    cursorFor("local:history").apply { focusKey=card.key; scrollPos=idx }
+                    preview.show(card.series,selectionStatus(card.series))
+                }
+                onCardClicked={ card,_ -> catalogFocus=card.series.id; openDetail(card.series,true) }
+                onCardLongClicked={ card,v -> catalogFocus=card.series.id; quickActions(card.series,v) }
+            }
+            historyWaterfall=wf; rootCol.addView(wf,lp(-1,0).apply { weight=1f })
+            historyPane=rootCol; rootCol
+        }
+        selectionPreview=historyPreview; activeWaterfall=historyWaterfall; activeFeedKey="local:history"
+        attachTabPane(pane)
+        val status=account.status()
+        val hRow=historyHeaderRow!!
+        hRow.removeAllViews(); historyManage=null
+        hRow.addView(text("接着上次看",25f).apply { setTypeface(null,Typeface.BOLD) },lp(0,-2).apply { weight=1f })
+        tabAccountButton=addButton(hRow,if(status.signedIn) "红果账号 · ${status.name}" else "扫码登录同步") {
+            tvTools.account(account,tabAccountButton)
+        }.apply { nextFocusUpId=nav[NavTab.HISTORY.ordinal].id }
+        if(library.history().isNotEmpty()) {
+            historyManage=addButton(hRow,"管理记录") {
+                val rows=library.history()
+                tvTools.choose("选择要管理的观看记录",rows.map { it.series.title },historyManage,{ index -> manageHistory(rows[index].series,historyManage) },"清空记录") {
+                    tvTools.confirm("清空观看记录","将删除本机所有观看进度，收藏会保留。",historyManage) { library.clearHistory(); catalogFocus=""; showCatalog() }
+                }
+            }.apply { nextFocusUpId=nav[NavTab.HISTORY.ordinal].id }
+        }
+        val headingButtons=listOfNotNull(tabAccountButton,historyManage)
+        headingButtons.firstOrNull()?.let { first -> nav.forEach { it.nextFocusDownId=first.id } }
+        historyAccountHint?.text=if(status.signedIn) "云端已登录：${status.name} · ${status.message}" else "本机记录 · 点击右上角「扫码登录同步」同步红果观看历史"
+        catalog=localItems(); hasMore=false; ranking=null
+        val wf=historyWaterfall!!
+        wf.submitItems(toHistoryCards(catalog),focusKey=catalogFocus,requestFocus=!focusNav && catalog.isNotEmpty(),emptyText="播放过的剧集会自动保存在这里")
+        if(returning) wf.rebindMissingCovers()
+        val previewItem=wf.getItemByKey(catalogFocus)?.series ?: catalog.firstOrNull()
+        historyPreview?.show(previewItem,previewItem?.let(::selectionStatus).orEmpty())
+        wf.post {
+            val gridId=wf.firstFocusableId().takeIf { it!=View.NO_ID } ?: return@post
+            headingButtons.forEach { it.nextFocusDownId=gridId }
+        }
+        if(focusNav || catalog.isEmpty()) nav[NavTab.HISTORY.ordinal].requestFocus()
+    }
+    private fun showCollectionTab(focusNav: Boolean,returning: Boolean) {
+        val large=resources.configuration.fontScale>1.2f
+        val pane=collectionPane ?: run {
+            val rootCol=column()
+            val heading=row()
+            collectionBack=addButton(heading,"‹ 返回首页") { leaveCollection(); showCatalog() }
+            val titleTxt=text("片库",22f)
+            collectionTitleView=titleTxt; heading.addView(titleTxt)
+            rootCol.addView(heading)
+            val preview=SeriesPreview(this,compact=false,metadata=true,onLoadCover=::loadCover,getCachedThumb={ url -> artwork.getCachedAnySize(url) })
+            collectionPreview=preview; rootCol.addView(preview,lp(-1,-2).apply { topMargin=dp(6); bottomMargin=dp(8) })
+            val wf=PosterWaterfallView(
+                context=this,
+                columns=if(large) 5 else 6,
+                reservedWidthDp=0,
+                gapDp=14,
+                verticalChromeDp=if(large) 225 else 215,
+                loadCover=::loadCardCover,
+                sharedPool=sharedCardPool,
+            ).apply {
+                onTopEdgeFocus={ collectionBack ?: nav[tab.ordinal] }
+                onCardFocused={ card,_ ,_ -> catalogFocus=card.series.id; preview.show(card.series,selectionStatus(card.series)) }
+                onCardClicked={ card,_ -> catalogFocus=card.series.id; openDetail(card.series,collection=="resume" || collection=="updates") }
+                onCardLongClicked={ card,v -> catalogFocus=card.series.id; quickActions(card.series,v) }
+            }
+            collectionWaterfall=wf; rootCol.addView(wf,lp(-1,0).apply { weight=1f })
+            collectionPane=rootCol; rootCol
+        }
+        selectionPreview=collectionPreview; activeWaterfall=collectionWaterfall; activeFeedKey="collection:${collection.orEmpty()}"
+        attachTabPane(pane)
+        collectionTitleView?.text=when(collection) {
+            "later" -> "稍后看"; "updates" -> "收藏有更新"; "hot" -> "全部热门"; "resume" -> "接着看"
+            else -> DiscoveryShelves.from(collectionReturn?.items.orEmpty()).firstOrNull { "topic:${it.key}"==collection }?.title ?: "片库"
+        }
+        collectionBack?.nextFocusUpId=typeButtons[library.contentType]?.id ?: nav[tab.ordinal].id
+        typeButtons.values.forEach { it.nextFocusDownId=collectionBack!!.id }
+        catalog=localItems(); hasMore=false; ranking=null
+        val wf=collectionWaterfall!!
+        val cards=if(collection=="resume") toHistoryCards(catalog) else toCategoryCards(catalog)
+        wf.submitItems(cards,focusKey=catalogFocus,requestFocus=!focusNav && catalog.isNotEmpty(),emptyText="这里还没有剧集")
+        if(returning) wf.rebindMissingCovers()
+        catalog.firstOrNull()?.let { collectionPreview?.show(it,selectionStatus(it)) } ?: collectionPreview?.show(null,"")
+        wf.post {
+            val gridId=wf.firstFocusableId().takeIf { it!=View.NO_ID } ?: return@post
+            collectionBack?.nextFocusDownId=gridId
+        }
+        if(focusNav) nav[tab.ordinal].requestFocus()
+        else if(catalog.isEmpty()) collectionBack?.requestFocus()
     }
     private fun selectionStatus(series: Series): String {
         val progress=library.progress(series.id)
@@ -1447,35 +2182,6 @@ class MainActivity: Activity() {
         val accountHint=if(status.signedIn) "云端已登录：${status.name} · ${status.message}" else "未登录 · 点击右上角「扫码登录同步」同步红果收藏与进度"
         return "${favoriteMonitor.status} · $accountHint"
     }
-    private fun renderHome(body: LinearLayout,focusNav: Boolean,focusType: Boolean,loading: Boolean) {
-        homeScreen?.let { homePosition=it.capturePosition() }
-        homeUpdateCount=library.updatedFavorites()
-        val preview=SeriesPreview(this,compact=false,metadata=true,onLoadCover=::loadCover); selectionPreview=preview
-        val top=if(inlineContentFilters()) nav[NavTab.HOME.ordinal] else typeButtons.getValue(library.contentType)
-        val home=HomeScreen(this,top,preview,::loadCover,{ item,label -> preview.show(item,if(label.startsWith("第 ")) selectionStatus(item) else listOf(label,selectionStatus(item)).filter { it.isNotBlank() }.joinToString(" · ")) },
-            { item,resume -> openDetail(item,resume) },::quickActions,{ catalogFocus=it },{ id ->
-                typeButtons.values.forEach { it.nextFocusDownId=id }
-                if(inlineContentFilters()) nav.forEach { it.nextFocusDownId=id }
-            })
-        homeScreen=home; body.addView(home,lp(-1,0).apply { weight=1f })
-        val hot=catalog.filterNot { it.id in library.hidden() }
-        home.render(homeShelves(),catalogFocus,!focusNav && !focusType,
-            if(hasMore) { { page=loadedPages+1; catalogFocus=""; showCatalog(true) } } else null,homePosition,
-            openCategories={ openCategoryBrowser(CategoryLibrary.fromContentType(library.contentType)) })
-        home.refresh.text=if(loading) if(homeFromCache) "已显示上次内容 · 正在更新片库…" else "正在发现好故事…" else "刷新片库 · 已载入 ${catalog.size} 部"+(if(catalogNotice.isBlank()) "" else " · $catalogNotice")
-        home.refresh.setOnClickListener { showCatalog(true) }
-        typeButtons.values.forEach { it.nextFocusDownId=home.firstId() }
-        if(inlineContentFilters()) nav.forEach { it.nextFocusDownId=home.firstId() }
-        if(focusNav) nav[NavTab.HOME.ordinal].requestFocus() else if(focusType) typeButtons.getValue(library.contentType).requestFocus()
-        if(hot.isNotEmpty() && !homeContentLogged) {
-            homeContentLogged=true
-            body.post { android.util.Log.i("HongguoTV","Home content ready cached=$homeFromCache elapsedMs=${android.os.SystemClock.elapsedRealtime()-activityStarted}") }
-        }
-        if(launchStarted>0) {
-            val started=launchStarted; launchStarted=0
-            body.post { android.util.Log.i("HongguoTV","Home displayed cached=$homeFromCache elapsedMs=${android.os.SystemClock.elapsedRealtime()-started}") }
-        }
-    }
     private fun homeShelves(): List<HomeScreen.Shelf> {
         val recent=library.history().filterNot { library.watched(it.series.id) }
         val updates=library.favorites().filter { (library.favoriteUpdate(it.id)?.added ?: 0)>0 }
@@ -1489,29 +2195,31 @@ class MainActivity: Activity() {
                 null),
             HomeScreen.Shelf("later","稍后看",later.map { HomeScreen.Entry(it,"稍后看 · 长按管理") },
                 null))
+        val catLib=CategoryLibrary.fromContentType(library.contentType)
         return listOf(HomeScreen.Shelf("hot","热门发现",hot.map { HomeScreen.Entry(it,it.badge.ifBlank { "查看剧集" }) }))+personal+DiscoveryShelves.channels(hot).filterNot { it.key=="hot" }.map { shelf ->
+            val hydrated=DiscoveryShelves.categorySlugFor(shelf.key)?.let { slug ->
+                repository.peekFeed(FeedKeys.category(catLib,slug))?.items?.filterNot { it.id in hidden }
+            }
+            val merged=if(hydrated!=null) WaterfallCursor.mergeUnique(shelf.items,hydrated) else shelf.items
             HomeScreen.Shelf(shelf.key,shelf.title,
-                shelf.items.map { HomeScreen.Entry(it,it.badge.ifBlank { "查看剧集" }) },
+                merged.map { HomeScreen.Entry(it,it.badge.ifBlank { "查看剧集" }) },
                 null)
         }
     }
     private fun refreshLibraryCards(changedId: String,removed: Boolean=false) {
         if(screen!="catalog") return
         val home=homeScreen
-        if(home!=null) { home.updateShelves(homeShelves(),requestFocus=true); home.refreshSelection(); return }
+        if(tab==NavTab.HOME && collection==null && home!=null) {
+            home.updateShelves(homeShelves(),requestFocus=true); home.refreshSelection(); return
+        }
         if(removed && (localCatalog() || tab==NavTab.HOME)) {
-            val oldIds=catalogCards.keys.toList(); val index=oldIds.indexOf(changedId).coerceAtLeast(0)
-            if(localCatalog()) {
-                catalog=localItems(); page=page.coerceIn(1,maxOf(1,(catalog.size+pageSize-1)/pageSize)); hasMore=page*pageSize<catalog.size
-            }
-            val remaining=if(localCatalog()) catalog.drop((page-1)*pageSize).take(pageSize) else catalog.filterNot { it.id in library.hidden() }
-            catalogFocus=remaining.getOrNull(index.coerceAtMost((remaining.size-1).coerceAtLeast(0)))?.id.orEmpty()
-            val y=catalogScroll?.scrollY ?: 0; scrollPositions[catalogPageKey]=y
-            artwork.cancelPage(); favoriteBadges.clear()
-            catalogBody?.let { body -> body.removeAllViews(); catalogGrid(body,false) }
+            val idx=catalog.indexOfFirst { it.id==changedId }.coerceAtLeast(0)
+            catalog=if(localCatalog()) localItems() else catalog.filterNot { it.id in library.hidden() }
+            catalogFocus=catalog.getOrNull(idx.coerceAtMost((catalog.size-1).coerceAtLeast(0)))?.id.orEmpty()
+            showCatalog()
         } else {
             catalog.firstOrNull { it.id==changedId }?.let { selectionPreview?.show(it,selectionStatus(it)) }
-            favoriteBadges[changedId]?.text=library.favoriteLabel(changedId)
+            favoritesWaterfall?.updateItemBadge(changedId,favoriteBadgeText(changedId),badgeAccent=true)
         }
     }
     private fun quickActions(series: Series,anchor: View) {
@@ -1532,12 +2240,16 @@ class MainActivity: Activity() {
     }
     private fun refreshFavoriteLabels() {
         if(screen!="catalog" || !library.isLoaded) return
-        favoriteBadges.forEach { (id,label) -> val value=favoriteBadgeText(id); if(label.text.toString()!=value) label.text=value }
+        favoritesWaterfall?.let { wf ->
+            for(i in 0 until wf.currentItemCount()) {
+                val item=wf.getItem(i) ?: continue
+                wf.updateItemBadge(item.key,favoriteBadgeText(item.series.id),badgeAccent=true)
+            }
+        }
         favoriteStatus?.text=favoriteStatusText()
         favoriteCheck?.text=if(favoriteMonitor.running) "正在检查…" else "检查更新"
-        homeUpdates?.text="收藏更新 ${library.updatedFavorites()} 部"
         val home=homeScreen
-        if(screen=="catalog" && tab==NavTab.HOME && page==1 && collection==null && home!=null && library.updatedFavorites()!=homeUpdateCount) {
+        if(screen=="catalog" && tab==NavTab.HOME && collection==null && home!=null && library.updatedFavorites()!=homeUpdateCount) {
             // A stable resume key can be restored without moving the user's selection.
             if(!tvTools.showing && !updater.showing && currentFocus?.tag?.toString()?.startsWith("resume:")==true) {
                 homeUpdateCount=library.updatedFavorites(); home.updateShelves(homeShelves())
@@ -1676,6 +2388,7 @@ class MainActivity: Activity() {
         (searchInput as? EditText)?.let { (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(it.windowToken,0) }
         if(library.contentType!=type) { library.contentType=type; for(targetTab in listOf(NavTab.HOME,NavTab.SEARCH)) { tabState.remove(targetTab); tabFocus.remove(targetTab) } }
         library.rememberSearch(clean,type); query=clean; tab=NavTab.SEARCH; page=1; catalog=emptyList(); catalogFocus=""
+        searchSeenIds.clear(); searchNextPage=1; searchLoadingMore=false
         searchCatalog=newSearchCatalog(); committedSearchState=null; tabState.remove(NavTab.SEARCH); tabFocus.remove(NavTab.SEARCH); showCatalog(true)
     }
     private fun showSearchHistory(anchor: View) {
@@ -1894,17 +2607,37 @@ class MainActivity: Activity() {
         cancelPrefetch()
         cancelRelatedLoad()
         nextSeasonDetail=null
+        seasonResolvedForId=""
         currentCollection=library.seasonCollection(series.id)
         pendingDetail=series; detailAutoplay=autoplay
-        invalidatePage(); releaseCatalogViews(); screen="detail"; directPlayback=resume; detail=null; synopsisExpanded=false
+        invalidatePage(); detachCatalogShell(); screen="detail"; directPlayback=resume; detail=null; synopsisExpanded=false
         val body=base(series.title); message(body,"正在加载剧集…")
-        work({ repository.detail(series) }, { result ->
-            detail=result; library.observeFavorite(series.id,trackedEpisodesFor(series.id,result.episodes.size,currentCollection),System.currentTimeMillis(),acknowledge=true)
+        work({ repository.detailWithSeasons(series) }, { bundle ->
+            val result=bundle.detail
+            val resolved=bundle.collection
+            if(resolved!=null) {
+                seasonResolvedForId=result.series.id
+                val col=resolved.collection
+                if(col!=null && col.containsSeries(result.series.id)) {
+                    currentCollection=col
+                    library.saveSeasonCollection(col)
+                } else if(resolved.authoritative) {
+                    currentCollection=null
+                    library.removeSeasonCollectionFor(result.series.id)
+                }
+            }
+            detail=result
+            library.observeFavorite(series.id,trackedEpisodesFor(series.id,result.episodes.size,currentCollection,authoritativeStandalone=resolved?.authoritative==true && resolved.collection==null),System.currentTimeMillis(),acknowledge=true)
+            nextSeasonFor(result.series)?.let { prewarmNextSeasonDetail(result.series.id,it.series) }
             val progress=library.progress(series.id)
             val target=ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true,progress?.episodeIndex)
             episodeIndex=target.index; group=episodeIndex/20
-            if(resume) { playEpisode(target.index,target.position,autoplay=detailAutoplay); loadSeasonCollection(result.series,result.episodes.size) }
-            else showDetail(false)
+            if(resume) {
+                playEpisode(target.index,target.position,autoplay=detailAutoplay)
+                if(seasonResolvedForId!=result.series.id) loadSeasonCollection(result.series,result.episodes.size)
+            } else {
+                showDetail(false)
+            }
         }, { problem -> error(body,problem) { openDetail(series,resume,detailAutoplay) } })
     }
     private fun showDetail(focusEpisode: Boolean) {
@@ -1964,7 +2697,7 @@ class MainActivity: Activity() {
             currentCollection=col
             renderSeasonStrip(stripBox,data.series,col)
         }
-        loadSeasonCollection(data.series,data.episodes.size)
+        if(seasonResolvedForId!=data.series.id) loadSeasonCollection(data.series,data.episodes.size)
         val episodeSection=column()
         content.addView(episodeSection)
         fun renderEpisodeSection(focusMode: String) {
@@ -2095,7 +2828,10 @@ class MainActivity: Activity() {
         }
         switchingSeason=false
         prewarmedProfileKey=""
-        if(!reuse) artwork.cancelPage(clearMemory=true)
+        if(!reuse) {
+            artwork.cancelPage(clearMemory=false)
+            if(artwork.isLowRam) artwork.trimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+        }
         if(!recovering) recovery.reset()
         autoRecovery=false; readySince=0; startPosition=position.coerceAtLeast(0); requestedAutoplay=autoplay
         if(autoplay) sleepStopped=false
@@ -3198,6 +3934,7 @@ class MainActivity: Activity() {
     }
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        clearCachedCatalogViews()
         if(!library.isLoaded) return
         when(screen) {
             "player" -> if(!switchingSeason) { val position=currentPosition(); val autoplay=player?.playWhenReady==true && !pausedForLifecycle; playEpisode(episodeIndex,position,autoplay) }
@@ -3239,7 +3976,7 @@ class MainActivity: Activity() {
                 startPosition=currentPosition(); saveProgress(); releasePlayer()
             }
         }
-        artwork.cancelPage(clearMemory=true); library.flush(); super.onStop()
+        artwork.cancelPage(clearMemory=false); library.flush(); super.onStop()
     }
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
@@ -3260,7 +3997,8 @@ class MainActivity: Activity() {
         if(networkRegistered) connectivity.unregisterNetworkCallback(networkCallback)
         if(::danmaku.isInitialized) danmaku.destroy()
         favoriteMonitor.destroy(); tvTools.destroy(); updater.destroy(); saveProgress(); releasePlayer(syncClose=true); account.close(); library.close()
-        artwork.close(); releaseCatalogViews(); mediaSession.release(); main.removeCallbacksAndMessages(null)
+        artwork.close(); clearCachedCatalogViews(); mediaSession.release(); main.removeCallbacksAndMessages(null)
+        repository.close()
         io.shutdownNow(); prefetchWorker.shutdownNow(); cachePrefetchWorker.shutdownNow()
         Thread({ repository.http.dispatcher.cancelAll(); repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown() },"hongguotv-network-cleanup").start()
         super.onDestroy()

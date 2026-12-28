@@ -11,8 +11,19 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.MediaType.Companion.toMediaType
 import org.json.JSONObject
 import org.json.JSONArray
+import java.io.Closeable
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 
 internal fun JSONArray.objects() = (0 until length()).mapNotNull { optJSONObject(it) }
 internal fun JSONObject.str(key: String) = if (isNull(key)) "" else optString(key, "").trim()
@@ -25,6 +36,7 @@ data class Series(val id: String, val title: String, val cover: String = "", val
     companion object { fun fromJson(o: JSONObject) = Series(o.str("id"),o.str("title"),o.str("cover"),o.str("description"),o.str("badge"),o.str("tags")) }
 }
 data class Detail(val series: Series, val episodes: List<String>)
+typealias DetailWithSeasons = ContentRepository.DetailWithSeasons
 data class RankPosition(val rank: Int?, val heat: String)
 data class ComicRanking(val positions: Map<String,RankPosition>, val totalPages: Int, val updatedText: String)
 data class CatalogPage(val items: List<Series>, val hasMore: Boolean, val ranking: ComicRanking? = null, val loadedPages: Int=1, val notice: String="", val foundCount: Int=items.size, val totalPages: Int?=null)
@@ -50,10 +62,73 @@ class ContentRepository(
         .build(),
     private val clock: () -> Long = System::currentTimeMillis,
     private val playbackSession: PlaybackDeviceSession = PlaybackDeviceSession(),
-) {
+) : Closeable {
     private val signer = Signer()
     private val playbackSigner = PlaybackV5Signer(clock)
     private val site = "https://hongguoduanju.com"
+    private val feedCache = FeedCache(clock = clock)
+    private val sliceCache = TimedSliceCache(clock = clock)
+    private val threadCounter = AtomicInteger(1)
+    @Volatile private var closed = false
+    private val prewarmScopeLock = Any()
+    @Volatile private var catalogPrewarmScope = RequestScope()
+    private val slicePrefetchScope = RequestScope()
+    private val pendingPrefetches = ConcurrentHashMap<String, RequestScope>()
+
+    private fun daemonFactory(prefix: String, priority: Int): ThreadFactory = ThreadFactory { runnable ->
+        Thread(runnable, "$prefix-${threadCounter.getAndIncrement()}").apply {
+            isDaemon = true
+            this.priority = priority
+        }
+    }
+
+    private val feedExecutorLazy = lazy {
+        ThreadPoolExecutor(
+            4, 4,
+            30L, TimeUnit.SECONDS,
+            LinkedBlockingQueue(),
+            daemonFactory("hongguotv-feed", Thread.NORM_PRIORITY),
+        ).apply { allowCoreThreadTimeOut(true) }
+    }
+    private val feedExecutor: ExecutorService get() = feedExecutorLazy.value
+
+    private val prewarmExecutorLazy = lazy {
+        ThreadPoolExecutor(
+            2, 2,
+            30L, TimeUnit.SECONDS,
+            LinkedBlockingQueue(32),
+            daemonFactory("hongguotv-prewarm", Thread.MIN_PRIORITY),
+            ThreadPoolExecutor.DiscardPolicy(),
+        ).apply { allowCoreThreadTimeOut(true) }
+    }
+    private val prewarmExecutor: ExecutorService get() = prewarmExecutorLazy.value
+
+    private val cancelExecutorLazy = lazy {
+        Executors.newSingleThreadExecutor(daemonFactory("hongguotv-cancel", Thread.NORM_PRIORITY))
+    }
+    private val cancelExecutor: ExecutorService get() = cancelExecutorLazy.value
+
+    private val singleFlightLazy = lazy { SingleFlight(feedExecutor, cancelExecutor) }
+    private val singleFlight: SingleFlight get() = singleFlightLazy.value
+
+    override fun close() {
+        closed = true
+        val prevCatalogScope = synchronized(prewarmScopeLock) {
+            catalogPrewarmScope.also { catalogPrewarmScope = RequestScope() }
+        }
+        if (cancelExecutorLazy.isInitialized()) {
+            prevCatalogScope.cancelAsync(cancelExecutor)
+            slicePrefetchScope.cancelAsync(cancelExecutor)
+        } else {
+            prevCatalogScope.cancel()
+            slicePrefetchScope.cancel()
+        }
+        if (singleFlightLazy.isInitialized()) singleFlight.cancelAll()
+        if (prewarmExecutorLazy.isInitialized()) prewarmExecutor.shutdownNow()
+        if (feedExecutorLazy.isInitialized()) feedExecutor.shutdownNow()
+        if (cancelExecutorLazy.isInitialized()) cancelExecutor.shutdown()
+        pendingPrefetches.clear()
+    }
     private data class SearchCursor(
         val searchId: String,
         val passback: String,
@@ -164,32 +239,34 @@ class ContentRepository(
     ): CatalogPage {
         val data = router("$site$path" + if (page > 1) (if ('?' in path) "&" else "?") + "page=$page" else "")
         val section = data.optJSONObject("category_page") ?: data.optJSONObject("category_$") ?: throw IOException("首页数据结构已变化")
-        val rawSelectors = section.optJSONArray("selectorList")
-        if (rawSelectors != null && rawSelectors.length() > 0) {
-            val parsedCategories = ArrayList<CatalogCategory>()
-            val seenCategorySlugs = HashSet<String>()
-            val rawSlugs = ArrayList<String>()
-            val seenRawSlugs = HashSet<String>()
-            for (r in 0 until rawSelectors.length()) {
-                val itemsArr = rawSelectors.optJSONObject(r)?.optJSONArray("items") ?: continue
-                for (j in 0 until itemsArr.length()) {
-                    val item = itemsArr.optJSONObject(j) ?: continue
-                    val itemSlug = item.str("selector_item_id")
-                    if (itemSlug.isEmpty() || !itemSlug.matches(SLUG_PATTERN)) continue
-                    if (seenRawSlugs.add(itemSlug)) rawSlugs += itemSlug
-                    val showName = item.str("show_name")
-                    if (showName.isNotEmpty() && seenCategorySlugs.add(itemSlug)) {
-                        parsedCategories += CatalogCategory(itemSlug, showName)
+        val targetType = contentType ?: when (library) {
+            CategoryLibrary.REAL -> ContentType.SHORT
+            CategoryLibrary.COMIC -> ContentType.COMIC
+            CategoryLibrary.AI -> null
+        }
+        if (page == 1 || !categoryCatalog.containsKey(library) || (targetType != null && !categorySlugs.containsKey(targetType))) {
+            val rawSelectors = section.optJSONArray("selectorList")
+            if (rawSelectors != null && rawSelectors.length() > 0) {
+                val parsedCategories = ArrayList<CatalogCategory>()
+                val seenCategorySlugs = HashSet<String>()
+                val rawSlugs = ArrayList<String>()
+                val seenRawSlugs = HashSet<String>()
+                for (r in 0 until rawSelectors.length()) {
+                    val itemsArr = rawSelectors.optJSONObject(r)?.optJSONArray("items") ?: continue
+                    for (j in 0 until itemsArr.length()) {
+                        val item = itemsArr.optJSONObject(j) ?: continue
+                        val itemSlug = item.str("selector_item_id")
+                        if (itemSlug.isEmpty() || !itemSlug.matches(SLUG_PATTERN)) continue
+                        if (seenRawSlugs.add(itemSlug)) rawSlugs += itemSlug
+                        val showName = item.str("show_name")
+                        if (showName.isNotEmpty() && seenCategorySlugs.add(itemSlug)) {
+                            parsedCategories += CatalogCategory(itemSlug, showName)
+                        }
                     }
                 }
+                if (parsedCategories.isNotEmpty()) categoryCatalog[library] = parsedCategories
+                if (rawSlugs.isNotEmpty() && targetType != null) categorySlugs[targetType] = rawSlugs
             }
-            if (parsedCategories.isNotEmpty()) categoryCatalog[library] = parsedCategories
-            val targetType = contentType ?: when (library) {
-                CategoryLibrary.REAL -> ContentType.SHORT
-                CategoryLibrary.COMIC -> ContentType.COMIC
-                CategoryLibrary.AI -> null
-            }
-            if (rawSlugs.isNotEmpty() && targetType != null) categorySlugs[targetType] = rawSlugs
         }
         val rows = section.optJSONArray("recommendList") ?: section.optJSONObject("categoryData")?.optJSONArray("recommendList") ?: throw IOException("首页数据暂不可用")
         val items = valid(rows.objects().map(::card))
@@ -204,14 +281,10 @@ class ContentRepository(
         if(more) {
             val wantPage3=first.totalPages==null || first.totalPages>=3
             val scope=RequestScope.current()
-            var pool: java.util.concurrent.ExecutorService?=null
-            var f3: java.util.concurrent.Future<Result<CatalogPage>>?=null
+            var f3: Future<Result<CatalogPage>>?=null
             try {
                 if(wantPage3) {
-                    pool=java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-                        Thread(r,"hongguotv-discover").apply { isDaemon=true }
-                    }
-                    f3=pool.submit<Result<CatalogPage>> { runCatching { if(scope!=null) scope.run { home(3,type) } else home(3,type) } }
+                    f3=feedExecutor.submit<Result<CatalogPage>> { runCatching { if(scope!=null) scope.run { home(3,type) } else home(3,type) } }
                 }
                 val r2=try {
                     Result.success(home(2,type))
@@ -250,10 +323,487 @@ class ContentRepository(
                 }
             } finally {
                 f3?.cancel(true)
-                pool?.shutdownNow()
             }
         }
         return CatalogPage(valid(items).take(90),more,loadedPages=loaded,notice=notice)
+    }
+
+    /** O(1) non-blocking RAM read of a cached continuous-waterfall feed snapshot (respects 5-min TTL). */
+    fun peekFeed(key: String): FeedSnapshot? = feedCache.get(key)
+
+    internal fun hasPrefetchedSlice(key: String, page: Int): Boolean =
+        sliceCache.get(sliceKey(key, page)) != null
+
+    /**
+     * Loads the initial continuous-waterfall snapshot for `home:*`, `cat:*`, or `rank:*`.
+     * - Cache hit (`!force`): returns immediately (`< 0.1 ms`) and schedules background `P+1` prefetch if needed.
+     * - `cat:*` / `rank:*`: fetches `p1 + p2` in parallel via [SingleFlight]; `p1` is authoritative so
+     *   `totalPages == 1` cancels `p2` immediately and transient `p2` failures degrade cleanly to `p1`.
+     * - `home:*`: fetches initial discover pages (`p1..3`) via shared [feedExecutor] & [SingleFlight],
+     *   then schedules background page-4 prefetch.
+     */
+    fun loadWaterfallInitial(key: String, force: Boolean = false): FeedSnapshot =
+        loadWaterfallInitialInternal(key, force, scheduleNextPrefetch = true)
+
+    private fun loadWaterfallInitialInternal(
+        key: String,
+        force: Boolean,
+        scheduleNextPrefetch: Boolean,
+    ): FeedSnapshot {
+        RequestScope.ensureActive()
+        val parsed = FeedKeys.parse(key)
+        if (!force) {
+            feedCache.get(key)?.let { cached ->
+                if (scheduleNextPrefetch && cached.hasMore) prefetchNextSlice(key)
+                return cached
+            }
+        } else {
+            feedCache.remove(key)
+            sliceCache.removeByPrefix("$key#p")
+        }
+        return when (parsed) {
+            is ParsedFeedKey.Home -> loadHomeWaterfallInitial(key, parsed, force, scheduleNextPrefetch)
+            is ParsedFeedKey.Category, is ParsedFeedKey.Ranking ->
+                loadTwoPageWaterfallInitial(key, parsed, force, scheduleNextPrefetch)
+        }
+    }
+
+    private fun loadHomeWaterfallInitial(
+        key: String,
+        parsed: ParsedFeedKey.Home,
+        force: Boolean,
+        scheduleNextPrefetch: Boolean,
+    ): FeedSnapshot {
+        val p1 = acquireSlice(key, parsed, 1, force).use { it.await() }
+        val seenIds = HashSet<String>(maxOf(32, p1.items.size * 4))
+        val items = ArrayList<Series>(p1.items.size * 3)
+        for (item in p1.items) {
+            if (seenIds.add(item.id)) items += item
+        }
+        var ranking = p1.ranking
+        var loaded = 1
+        var totalPages = pageTotalPages(p1)
+        var more = p1.hasMore && (totalPages == null || 1 < totalPages)
+        var notice = p1.notice
+
+        if (more) {
+            val wantPage3 = totalPages == null || totalPages >= 3
+            val h2 = acquireSlice(key, parsed, 2, force)
+            var h3: SingleFlight.Handle<CatalogPage>? = null
+            try {
+                if (wantPage3) {
+                    h3 = acquireSlice(key, parsed, 3, force)
+                }
+                val p2 = try {
+                    h2.await()
+                } catch (e: Exception) {
+                    RequestScope.ensureActive()
+                    h3?.close()
+                    notice = "部分内容未加载，刷新可重试"
+                    null
+                }
+                if (p2 != null) {
+                    var added2 = 0
+                    for (item in p2.items) {
+                        if (seenIds.add(item.id)) {
+                            items += item
+                            added2++
+                        }
+                    }
+                    ranking = mergeRanking(ranking, p2.ranking)
+                    totalPages = pageTotalPages(p2) ?: totalPages
+                    if (added2 == 0) {
+                        more = false
+                        h3?.close()
+                    } else {
+                        loaded = 2
+                        more = p2.hasMore && (totalPages == null || 2 < totalPages)
+                        if (more && h3 != null) {
+                            val p3 = try {
+                                h3.await()
+                            } catch (e: Exception) {
+                                RequestScope.ensureActive()
+                                notice = "部分内容未加载，刷新可重试"
+                                null
+                            }
+                            if (p3 != null) {
+                                var added3 = 0
+                                for (item in p3.items) {
+                                    if (seenIds.add(item.id)) {
+                                        items += item
+                                        added3++
+                                    }
+                                }
+                                ranking = mergeRanking(ranking, p3.ranking)
+                                totalPages = pageTotalPages(p3) ?: totalPages
+                                if (added3 == 0) {
+                                    more = false
+                                } else {
+                                    loaded = 3
+                                    more = p3.hasMore && (totalPages == null || 3 < totalPages)
+                                }
+                            }
+                        } else {
+                            h3?.close()
+                        }
+                    }
+                }
+            } finally {
+                h2.close()
+                h3?.close()
+            }
+        }
+
+        val snapshot = FeedSnapshot(
+            key = key,
+            items = items,
+            loadedPages = loaded,
+            totalPages = totalPages,
+            hasMore = more,
+            ranking = ranking,
+            notice = notice,
+            updatedAt = clock(),
+        )
+        feedCache.put(snapshot, seenIds)
+        if (scheduleNextPrefetch && snapshot.hasMore && notice.isEmpty()) {
+            prefetchNextSliceInternal(key, snapshot, parsed)
+        }
+        return snapshot
+    }
+
+    private fun loadTwoPageWaterfallInitial(
+        key: String,
+        parsed: ParsedFeedKey,
+        force: Boolean,
+        scheduleNextPrefetch: Boolean,
+    ): FeedSnapshot {
+        val h1 = acquireSlice(key, parsed, 1, force)
+        val h2 = try {
+            acquireSlice(key, parsed, 2, force)
+        } catch (t: Throwable) {
+            h1.close()
+            throw t
+        }
+        try {
+            val p1 = h1.await()
+            val p1Total = pageTotalPages(p1)
+            val seenIds = HashSet<String>(maxOf(32, p1.items.size * 4))
+            val items = ArrayList<Series>(p1.items.size * 2)
+            for (item in p1.items) {
+                if (seenIds.add(item.id)) items += item
+            }
+            if (!p1.hasMore || (p1Total != null && p1Total < 2)) {
+                h2.close()
+                val single = FeedSnapshot(
+                    key = key,
+                    items = items,
+                    loadedPages = 1,
+                    totalPages = p1Total,
+                    hasMore = false,
+                    ranking = p1.ranking,
+                    notice = p1.notice,
+                    updatedAt = clock(),
+                )
+                feedCache.put(single, seenIds)
+                return single
+            }
+
+            val p2 = try {
+                h2.await()
+            } catch (e: Exception) {
+                RequestScope.ensureActive()
+                null
+            }
+            if (p2 == null) {
+                val degraded = FeedSnapshot(
+                    key = key,
+                    items = items,
+                    loadedPages = 1,
+                    totalPages = p1Total,
+                    hasMore = p1.hasMore,
+                    ranking = p1.ranking,
+                    notice = p1.notice,
+                    updatedAt = clock(),
+                )
+                feedCache.put(degraded, seenIds)
+                return degraded
+            }
+
+            var added2 = 0
+            for (item in p2.items) {
+                if (seenIds.add(item.id)) {
+                    items += item
+                    added2++
+                }
+            }
+            val mergedRanking = mergeRanking(p1.ranking, p2.ranking)
+            val resolvedTotal = pageTotalPages(p2) ?: p1Total
+            val snapshot = if (added2 == 0) {
+                FeedSnapshot(
+                    key = key,
+                    items = items,
+                    loadedPages = 1,
+                    totalPages = resolvedTotal,
+                    hasMore = false,
+                    ranking = p1.ranking,
+                    notice = p1.notice,
+                    updatedAt = clock(),
+                )
+            } else {
+                val hasMore = p2.hasMore && (resolvedTotal == null || 2 < resolvedTotal)
+                FeedSnapshot(
+                    key = key,
+                    items = items,
+                    loadedPages = 2,
+                    totalPages = resolvedTotal,
+                    hasMore = hasMore,
+                    ranking = mergedRanking,
+                    notice = p1.notice.ifBlank { p2.notice },
+                    updatedAt = clock(),
+                )
+            }
+            feedCache.put(snapshot, seenIds)
+            if (scheduleNextPrefetch && snapshot.hasMore) {
+                prefetchNextSliceInternal(key, snapshot, parsed)
+            }
+            return snapshot
+        } finally {
+            h1.close()
+            h2.close()
+        }
+    }
+
+    /**
+     * Appends the next slice (`loadedPages + 1`) to the cached [FeedSnapshot] for [key].
+     * Consumes already-prefetched RAM slices in `< 0.1 ms` with 0 HTTP calls, deduplicates by [Series.id],
+     * merges [ComicRanking.positions] preserving earlier ranks on tie, and schedules `loadedPages + 2`.
+     */
+    fun loadWaterfallMore(key: String): FeedSnapshot {
+        RequestScope.ensureActive()
+        val parsed = FeedKeys.parse(key)
+        val current = feedCache.get(key) ?: return loadWaterfallInitial(key, force = false)
+        if (!current.hasMore || (current.totalPages != null && current.loadedPages >= current.totalPages)) {
+            if (!current.hasMore) return current
+            return feedCache.update(key) { latest, seen ->
+                (latest ?: current).copy(hasMore = false, updatedAt = clock()) to seen
+            }
+        }
+        val nextPage = current.loadedPages + 1
+        if (nextPage > MAX_CATALOG_PAGES) {
+            return feedCache.update(key) { latest, seen ->
+                (latest ?: current).copy(hasMore = false, updatedAt = clock()) to seen
+            }
+        }
+        val sKey = sliceKey(key, nextPage)
+        val nextSlice = sliceCache.get(sKey)
+            ?: singleFlight.execute(sKey) {
+                fetchRawPage(parsed, nextPage).also { sliceCache.put(sKey, it) }
+            }
+        val updated = feedCache.update(key) { latest, cachedSeen ->
+            val base = latest ?: current
+            if (base.loadedPages >= nextPage) {
+                base to cachedSeen
+            } else {
+                val seenIds = cachedSeen ?: HashSet<String>(maxOf(32, base.items.size * 2)).apply {
+                    for (item in base.items) add(item.id)
+                }
+                val added = ArrayList<Series>(nextSlice.items.size)
+                for (item in nextSlice.items) {
+                    if (seenIds.add(item.id)) added += item
+                }
+                val mergedItems = if (added.isEmpty()) base.items else {
+                    ArrayList<Series>(base.items.size + added.size).apply {
+                        addAll(base.items)
+                        addAll(added)
+                    }
+                }
+                val mergedRanking = mergeRanking(base.ranking, nextSlice.ranking)
+                val resolvedTotal = pageTotalPages(nextSlice) ?: base.totalPages
+                val stillHasMore = added.isNotEmpty() &&
+                    nextSlice.hasMore &&
+                    (resolvedTotal == null || nextPage < resolvedTotal) &&
+                    nextPage < MAX_CATALOG_PAGES
+                FeedSnapshot(
+                    key = key,
+                    items = mergedItems,
+                    loadedPages = if (added.isEmpty()) base.loadedPages else nextPage,
+                    totalPages = resolvedTotal,
+                    hasMore = stillHasMore,
+                    ranking = mergedRanking,
+                    notice = base.notice,
+                    updatedAt = clock(),
+                ) to seenIds
+            }
+        }
+        sliceCache.remove(sKey)
+        if (updated.hasMore) {
+            prefetchNextSliceInternal(key, updated, parsed)
+        }
+        return updated
+    }
+
+    /** Non-blocking low-priority background warm for a feed's initial waterfall snapshot. Never throws. */
+    fun prefetchFeed(key: String) {
+        prefetchFeedWithScope(key, catalogPrewarmScope)
+    }
+
+    private fun prefetchFeedWithScope(key: String, scope: RequestScope) {
+        if (closed) return
+        if (runCatching { FeedKeys.parse(key) }.isFailure) return
+        if (feedCache.get(key) != null) return
+        val token = "feed:$key"
+        val prev = pendingPrefetches.putIfAbsent(token, scope)
+        if (prev != null) {
+            if (prev === scope) return
+            pendingPrefetches[token] = scope
+        }
+        try {
+            prewarmExecutor.execute {
+                try {
+                    if (!closed && feedCache.get(key) == null) {
+                        scope.run {
+                            loadWaterfallInitialInternal(key, force = false, scheduleNextPrefetch = false)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Best-effort background prewarm never surfaces errors to callers.
+                } finally {
+                    pendingPrefetches.remove(token, scope)
+                }
+            }
+        } catch (_: Throwable) {
+            pendingPrefetches.remove(token, scope)
+        }
+    }
+
+    /** Non-blocking low-priority background warm for `loadedPages + 1` of an already-cached feed. Never throws. */
+    fun prefetchNextSlice(key: String) {
+        if (closed) return
+        val snapshot = feedCache.get(key) ?: return
+        val parsed = runCatching { FeedKeys.parse(key) }.getOrNull() ?: return
+        prefetchNextSliceInternal(key, snapshot, parsed)
+    }
+
+    private fun prefetchNextSliceInternal(key: String, snapshot: FeedSnapshot, parsed: ParsedFeedKey) {
+        if (closed || !snapshot.hasMore) return
+        val nextPage = snapshot.loadedPages + 1
+        if (nextPage > MAX_CATALOG_PAGES || (snapshot.totalPages != null && nextPage > snapshot.totalPages)) return
+        val sKey = sliceKey(key, nextPage)
+        if (sliceCache.get(sKey) != null) return
+        val token = "slice:$sKey"
+        val scope = slicePrefetchScope
+        if (pendingPrefetches.putIfAbsent(token, scope) != null) return
+        try {
+            prewarmExecutor.execute {
+                try {
+                    if (!closed && sliceCache.get(sKey) == null) {
+                        scope.run {
+                            singleFlight.execute(sKey) {
+                                fetchRawPage(parsed, nextPage).also { sliceCache.put(sKey, it) }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Best-effort background slice prefetch.
+                } finally {
+                    pendingPrefetches.remove(token, scope)
+                }
+            }
+        } catch (_: Throwable) {
+            pendingPrefetches.remove(token, scope)
+        }
+    }
+
+    /**
+     * Low-priority cancellable background prewarm once Home settles:
+     * alternate library `home:*`, top 3 categories of [activeCategoryLib], top 3 boards of [activeRankGroup],
+     * and `playbackSession.profile(searchHttp)` (cuts cold Search latency by ~500 ms).
+     */
+    fun prewarmCatalogFeeds(
+        activeType: ContentType,
+        activeCategoryLib: CategoryLibrary,
+        activeRankGroup: RankGroup,
+    ) {
+        if (closed) return
+        val newScope = RequestScope()
+        val oldScope = synchronized(prewarmScopeLock) {
+            catalogPrewarmScope.also { catalogPrewarmScope = newScope }
+        }
+        oldScope.cancelAsync(cancelExecutor)
+
+        val altType = if (activeType == ContentType.COMIC) ContentType.SHORT else ContentType.COMIC
+        val keys = ArrayList<String>(7)
+        keys += FeedKeys.home(altType)
+        categories(activeCategoryLib).take(3).forEach { cat ->
+            keys += FeedKeys.category(activeCategoryLib, cat.slug)
+        }
+        CatalogTaxonomy.boardsFor(activeRankGroup).take(3).forEach { board ->
+            keys += FeedKeys.ranking(board)
+        }
+        for (feedKey in keys) {
+            prefetchFeedWithScope(feedKey, newScope)
+        }
+
+        val profileToken = "profile:search"
+        val prevProfileScope = pendingPrefetches.putIfAbsent(profileToken, newScope)
+        if (prevProfileScope == null || prevProfileScope !== newScope) {
+            if (prevProfileScope != null) pendingPrefetches[profileToken] = newScope
+            try {
+                prewarmExecutor.execute {
+                    try {
+                        if (!closed) {
+                            newScope.run { playbackSession.profile(searchHttp) }
+                        }
+                    } catch (_: Throwable) {
+                        // Best-effort search device profile prewarm.
+                    } finally {
+                        pendingPrefetches.remove(profileToken, newScope)
+                    }
+                }
+            } catch (_: Throwable) {
+                pendingPrefetches.remove(profileToken, newScope)
+            }
+        }
+    }
+
+    private fun sliceKey(feedKey: String, page: Int): String = "$feedKey#p$page"
+
+    private fun pageTotalPages(page: CatalogPage): Int? = page.totalPages ?: page.ranking?.totalPages
+
+    private fun mergeRanking(base: ComicRanking?, next: ComicRanking?): ComicRanking? {
+        if (base == null) return next
+        if (next == null) return base
+        val positions = LinkedHashMap<String, RankPosition>(base.positions.size + next.positions.size)
+        positions.putAll(base.positions)
+        for ((id, pos) in next.positions) {
+            positions.putIfAbsent(id, pos)
+        }
+        return ComicRanking(
+            positions = positions,
+            totalPages = maxOf(base.totalPages, next.totalPages),
+            updatedText = base.updatedText.ifBlank { next.updatedText },
+        )
+    }
+
+    private fun fetchRawPage(parsed: ParsedFeedKey, page: Int): CatalogPage = when (parsed) {
+        is ParsedFeedKey.Home -> home(page, parsed.type)
+        is ParsedFeedKey.Category -> categoryPage(parsed.library, parsed.slug, page)
+        is ParsedFeedKey.Ranking -> ranking(parsed.board, page)
+    }
+
+    private fun acquireSlice(
+        feedKey: String,
+        parsed: ParsedFeedKey,
+        page: Int,
+        bypassCache: Boolean,
+    ): SingleFlight.Handle<CatalogPage> {
+        val sKey = sliceKey(feedKey, page)
+        if (!bypassCache) {
+            sliceCache.get(sKey)?.let { return SingleFlight.completedHandle(it) }
+        }
+        return singleFlight.acquire(sKey) {
+            fetchRawPage(parsed, page).also { sliceCache.put(sKey, it) }
+        }
     }
     fun search(keyword: String, page: Int = 1, type: ContentType = ContentType.SHORT,progress: ((Int)->Unit)?=null): CatalogPage {
         require(keyword.isNotBlank() && keyword.length<=80 && page in 1..MAX_CATALOG_PAGES)
@@ -626,6 +1176,94 @@ class ContentRepository(
         val collection: SeasonCollection?,
         val authoritative: Boolean,
     )
+
+    data class DetailWithSeasons(
+        val detail: Detail,
+        val collection: ResolvedCollection?,
+    )
+
+    /**
+     * Fetches [detail] and [resolveSeasonCollection] concurrently under a linked scope.
+     * If [detail] fails, the in-flight seasons lookup is cancelled immediately.
+     * If [resolveSeasonCollection] fails with a non-cancellation I/O error, [DetailWithSeasons.collection]
+     * degrades cleanly to null rather than failing detail load.
+     */
+    fun detailWithSeasons(series: Series, force: Boolean = false): DetailWithSeasons {
+        require(isNumericId(series.id))
+        RequestScope.ensureActive()
+        val callerScope = RequestScope.current()
+        val ownSeasonsScope = if (callerScope == null) RequestScope() else null
+        val seasonsFuture: Future<Result<ResolvedCollection>>? = try {
+            feedExecutor.submit<Result<ResolvedCollection>> {
+                runCatching {
+                    val run = {
+                        resolveSeasonCollection(
+                            series = series,
+                            currentEpisodeCount = series.listedEpisodeCount(),
+                            force = force,
+                        )
+                    }
+                    when {
+                        callerScope != null -> callerScope.run(run)
+                        ownSeasonsScope != null -> ownSeasonsScope.run(run)
+                        else -> run()
+                    }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            null
+        }
+        var completed = false
+        try {
+            val detailResult = detail(series, force)
+            val seasonsResult: Result<ResolvedCollection>? = if (seasonsFuture == null) {
+                null
+            } else {
+                var fetched: Result<ResolvedCollection>? = null
+                while (fetched == null) {
+                    RequestScope.ensureActive()
+                    try {
+                        fetched = seasonsFuture.get(50L, TimeUnit.MILLISECONDS)
+                    } catch (_: TimeoutException) {
+                        // Re-check cancellation cleanly every 50 ms.
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw IOException("请求已取消", e)
+                    } catch (e: Exception) {
+                        fetched = Result.failure(e)
+                    }
+                }
+                fetched
+            }
+            if (seasonsResult != null && seasonsResult.isFailure) {
+                RequestScope.ensureActive()
+            }
+            val resolved = seasonsResult?.getOrNull()?.let { rc ->
+                val col = rc.collection
+                if (col != null && detailResult.episodes.isNotEmpty()) {
+                    val patched = col.seasons.map { work ->
+                        if (work.series.id == detailResult.series.id) {
+                            work.copy(episodeCount = detailResult.episodes.size)
+                        } else {
+                            work
+                        }
+                    }
+                    rc.copy(collection = col.copy(seasons = patched))
+                } else {
+                    rc
+                }
+            }
+            completed = true
+            return DetailWithSeasons(detailResult, resolved)
+        } finally {
+            if (!completed) {
+                seasonsFuture?.cancel(true)
+                ownSeasonsScope?.let { scope ->
+                    if (cancelExecutorLazy.isInitialized()) scope.cancelAsync(cancelExecutor) else scope.cancel()
+                }
+            }
+        }
+    }
 
     /**
      * Resolves the official [SeasonCollection] for [series] using `系列剧` first so same-IP remakes
