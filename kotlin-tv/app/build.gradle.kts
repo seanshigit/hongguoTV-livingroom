@@ -19,8 +19,8 @@ android {
         minSdk = 26
         targetSdk = 36
         testInstrumentationRunner = System.getenv("HONGGUOTV_TEST_RUNNER") ?: "com.hongguotv.nativeapp.TvAcceptance"
-        versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: if (sideBySide) 35 else 64
-        versionName = System.getenv("HONGGUOTV_VERSION_NAME") ?: if (sideBySide) "0.14.20-playbackfix" else "0.14.49-local"
+        versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: if (sideBySide) 35 else 65
+        versionName = System.getenv("HONGGUOTV_VERSION_NAME") ?: if (sideBySide) "0.14.20-playbackfix" else "0.14.50-local"
         manifestPlaceholders["appLabel"] = if (sideBySide) "红果客厅影院 兼容版" else "红果客厅影院"
         buildConfigField("boolean", "SIDE_BY_SIDE", sideBySide.toString())
     }
@@ -39,6 +39,7 @@ android {
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17; isCoreLibraryDesugaringEnabled = true }
     kotlinOptions { jvmTarget = "17" }
+    testOptions { unitTests.isIncludeAndroidResources = true }
     packaging { resources.excludes += setOf("META-INF/versions/**", "META-INF/*.kotlin_module") }
 }
 dependencies {
@@ -52,4 +53,5 @@ dependencies {
     implementation("androidx.media3:media3-effect:1.11.2")
     implementation("androidx.media3:media3-ui:1.11.2")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }

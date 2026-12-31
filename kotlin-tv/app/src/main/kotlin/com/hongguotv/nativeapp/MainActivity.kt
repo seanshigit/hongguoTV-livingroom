@@ -18,16 +18,11 @@ import android.widget.*
 import android.text.TextUtils
 import androidx.media3.common.*
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.source.preload.DefaultPreloadManager
 import androidx.media3.exoplayer.source.preload.PreloadException
 import androidx.media3.exoplayer.source.preload.PreloadManagerListener
-import androidx.media3.extractor.ExtractorsFactory
-import androidx.media3.extractor.mp4.FragmentedMp4Extractor
-import androidx.media3.extractor.mp4.Mp4Extractor
-import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.RecyclerView
 import com.hongguotv.core.*
@@ -300,15 +295,21 @@ class MainActivity: Activity() {
     private var networkRegistered=false
     @Volatile private var cachedNetOnline=true
     @Volatile private var cachedNetMetered=false
+    @Volatile private var cachedNetCellular=false
     private fun refreshNetworkSnapshot(caps: NetworkCapabilities?=null) {
         val resolved=caps ?: runCatching { connectivity.getNetworkCapabilities(connectivity.activeNetwork) }.getOrNull()
         cachedNetOnline=resolved?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)==true
         cachedNetMetered=resolved!=null && !resolved.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        cachedNetCellular=resolved?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)==true
     }
     private val networkCallback=object: ConnectivityManager.NetworkCallback() {
         private fun changed(caps: NetworkCapabilities?=null) {
             refreshNetworkSnapshot(caps)
-            main.post { if(networkMetered() || !networkAvailable()) { cancelPrefetch(); cancelCachePrefetch(resetCompleted=false) }; if(foreground && screen=="player" && playError && autoRecovery) scheduleRecovery() }
+            main.post {
+                if(networkCellular() || !networkAvailable()) cancelPrefetch()
+                if(networkMetered() || !networkAvailable()) cancelCachePrefetch(resetCompleted=false)
+                if(foreground && screen=="player" && playError && autoRecovery) scheduleRecovery()
+            }
         }
         override fun onAvailable(network: Network) { changed() }
         override fun onLost(network: Network) { changed() }
@@ -410,6 +411,7 @@ class MainActivity: Activity() {
     private var deferredTransitionGen=-1
     private var pendingCrossSeasonPrune=false
     private var pendingCrossSeasonDetail: Detail?=null
+    private var pendingTransitionSave: WatchProgress?=null
     private val pendingPreloadRemoves=mutableListOf<MediaItem>()
     private val deferredTransitionCleanupRunnable=Runnable { flushDeferredTransitionCleanup() }
     private val earlyPrefetchRunnable=Runnable {
@@ -428,12 +430,7 @@ class MainActivity: Activity() {
             favoriteMonitor.check()
         }
     }
-    private val mp4ExtractorsFactory=ExtractorsFactory {
-        arrayOf(
-            Mp4Extractor(SubtitleParser.Factory.UNSUPPORTED,Mp4Extractor.FLAG_EMIT_RAW_SUBTITLE_DATA),
-            FragmentedMp4Extractor(SubtitleParser.Factory.UNSUPPORTED,FragmentedMp4Extractor.FLAG_EMIT_RAW_SUBTITLE_DATA),
-        )
-    }
+    private val mp4ExtractorsFactory=GaplessPlayback.createExtractorsFactory()
     private var playError=false
     private var lastSaved=0L
     private var quality=""
@@ -508,12 +505,19 @@ class MainActivity: Activity() {
         }
         applySurfaceCapForView(sv,active)
     }
+    private fun flushPendingTransitionSave() {
+        val pending=pendingTransitionSave ?: return
+        pendingTransitionSave=null
+        library.save(pending)
+        lastSaved=android.os.SystemClock.elapsedRealtime()
+    }
     private fun scheduleDeferredTransitionCleanup(instanceGen: Int) {
         deferredTransitionGen=instanceGen
         main.removeCallbacks(deferredTransitionCleanupRunnable)
         main.postDelayed(deferredTransitionCleanupRunnable,450L)
     }
     private fun cancelDeferredTransitionCleanup() {
+        flushPendingTransitionSave()
         main.removeCallbacks(deferredTransitionCleanupRunnable)
         deferredTransitionGen=-1
         pendingCrossSeasonPrune=false
@@ -521,6 +525,7 @@ class MainActivity: Activity() {
         pendingPreloadRemoves.clear()
     }
     private fun flushDeferredTransitionCleanup() {
+        flushPendingTransitionSave()
         main.removeCallbacks(deferredTransitionCleanupRunnable)
         val expectedGen=deferredTransitionGen
         val crossSeasonPrune=pendingCrossSeasonPrune
@@ -569,7 +574,7 @@ class MainActivity: Activity() {
         }
     }
     private fun triggerProfilePrewarm() {
-        if(isDestroyed || !foreground || networkMetered() || !networkAvailable()) return
+        if(isDestroyed || !foreground || networkCellular() || !networkAvailable()) return
         if(PlaybackDeviceSession.shared.hasPrewarmed()) return
         if(profilePrewarmJob?.isDone==false) return
         profilePrewarmScope?.cancelAsync(io)
@@ -3077,6 +3082,7 @@ class MainActivity: Activity() {
         val prefetched=if(!recovering) preparedNext.take("${data.episodes[selectedIndex]}:$maxQuality") else null
         val matchedPrefetchItem=if(reuse && position==0L && prefetched!=null && prefetchMediaItem?.mediaId==data.episodes[selectedIndex]) prefetchMediaItem else null
         val prefetchedSource=matchedPrefetchItem?.let { preloadManager?.getMediaSource(it) }
+        flushPendingTransitionSave()
         if(!skipSave) saveProgress()
         library.flush(); invalidatePage(); favoriteMonitor.stop(); releaseCatalogViews()
         val outgoingVideos: List<RemoteVideo>
@@ -3135,7 +3141,7 @@ class MainActivity: Activity() {
             root.addView(spinnerRow,FrameLayout.LayoutParams(-2,-2,Gravity.CENTER))
             hud=column().apply { setPadding(dp(widthDp()*.05f),dp(24),dp(widthDp()*.05f),(resources.displayMetrics.heightPixels*.04f).toInt()); background=TvStyle.hudScrim() }
             val dock=column().apply { setPadding(dp(18),dp(14),dp(18),dp(14)); background=TvStyle.playerDockBackground(this@MainActivity) }
-            playbackTitle=text("",23f).apply { maxLines=1; ellipsize=TextUtils.TruncateAt.END; setTypeface(null,Typeface.BOLD) }; dock.addView(playbackTitle)
+            playbackTitle=text("",23f).apply { maxLines=1; ellipsize=TextUtils.TruncateAt.END; setTypeface(null,Typeface.BOLD) }; dock.addView(playbackTitle,lp(-1,-2))
             playbackText=text("",15f,muted).apply { setPadding(0,dp(8),0,dp(10)) }; dock.addView(playbackText)
             progressBar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply { max=1000; progressDrawable=TvStyle.progressDrawable(this@MainActivity) }; dock.addView(progressBar,lp(-1,dp(8)))
             dock.addView(text("确认 暂停/播放    左右 快退/快进    ↓ 选集    ↑ 更多    返回 收起 / 退出",TvStyle.TEXT_META_SP,muted).apply { setPadding(0,dp(10),0,0) })
@@ -3452,15 +3458,10 @@ class MainActivity: Activity() {
         try {
             val p=player ?: run {
                 val instanceGen=++playerGeneration
-                val loadBuilder=DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(15_000,45_000,250,1_000)
-                    .setBackBuffer(10_000,true)
-                if(artwork.isConstrainedRam) loadBuilder.setTargetBufferBytes(10*1024*1024)
-                else loadBuilder.setTargetBufferBytes(16*1024*1024)
-                val load=loadBuilder.build()
-                val renderers=DecoderMode.configureRenderersFactory(this,library.decoderMode,forceSoftwareFallback=decoderFallbackSoftware)
+                val load=GaplessPlayback.createLoadControl(artwork.isConstrainedRam)
+                val renderers=GaplessPlayback.createRenderersFactory(this,library.decoderMode,forceSoftwareFallback=decoderFallbackSoftware)
                 // Shared builder keeps sample preloading and playback on the same allocator/looper.
-                val builder=DefaultPreloadManager.Builder(this) { _: Int -> DefaultPreloadManager.PreloadStatus.specifiedRangeLoaded(4000) }
+                val builder=DefaultPreloadManager.Builder(this) { _: Int -> DefaultPreloadManager.PreloadStatus.specifiedRangeLoaded(2000) }
                     .setRenderersFactory(renderers).setLoadControl(load)
                 preloadManager=builder.build().apply {
                     addListener(object: PreloadManagerListener {
@@ -3536,7 +3537,7 @@ class MainActivity: Activity() {
                     created.setSeekParameters(androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC)
                     created.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),true)
                     created.setHandleAudioBecomingNoisy(true)
-                    created.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
+                    created.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
                     created.setSeekBackIncrementMs(10_000L)
                     created.setSeekForwardIncrementMs(10_000L)
                     activeDecoderLabel=""
@@ -3607,14 +3608,14 @@ class MainActivity: Activity() {
                             if(next===prev) return
 
                             val auto=reason==Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
-                            // 1. Save outgoing episode progress ONCE using captured outgoing position / activeDurationMs
+                            // 1. Capture outgoing episode progress synchronously and defer SharedPreferences write off frame 0.
+                            flushPendingTransitionSave()
                             if(prev!=null && playbackReady) {
                                 val outDetail=detail
                                 if(outDetail!=null && outDetail.series.id==prev.seriesId && prev.episodeIndex in outDetail.episodes.indices) {
                                     val dur=activeDurationMs.coerceAtLeast(0L)
                                     val pos=if(auto && dur>0L) dur else capturedOutgoingPosMs.coerceAtLeast(0L)
-                                    library.save(WatchProgress(outDetail.series,prev.episodeId,prev.episodeIndex,pos,dur,auto,System.currentTimeMillis()))
-                                    lastSaved=android.os.SystemClock.elapsedRealtime()
+                                    pendingTransitionSave=WatchProgress(outDetail.series,prev.episodeId,prev.episodeIndex,pos,dur,auto,System.currentTimeMillis())
                                 }
                             }
 
@@ -3697,6 +3698,7 @@ class MainActivity: Activity() {
                             android.util.Log.i("HongguoTV","Gapless transition episode=${episodeIndex+1} reason=$reason crossSeason=$crossedSeason playlistSize=${created.mediaItemCount}")
 
                             if(sleepTriggered) {
+                                flushPendingTransitionSave()
                                 created.pause()
                                 stopForSleep(save=false)
                                 scheduleDeferredTransitionCleanup(instanceGen)
@@ -3783,6 +3785,7 @@ class MainActivity: Activity() {
                             if(!alive()) return
                             val failedEntry=created.currentMediaItem?.localConfiguration?.tag as? QueuedEntry
                             if(failedEntry!=null && failedEntry!==activeEntry) {
+                                flushPendingTransitionSave()
                                 val prev=activeEntry
                                 if(prev!=null && playbackReady) {
                                     val outDetail=detail
@@ -3932,12 +3935,15 @@ class MainActivity: Activity() {
                 }
             }
             val activeItem=activeEntry?.preloadItem
-            if(activeItem==null) {
+            if(activeItem==null && pendingPreloadRemoves.isEmpty()) {
                 preloadManager?.reset()
-                pendingPreloadRemoves.clear()
             } else {
-                prefetchMediaItem?.takeIf { it!=activeItem }?.let { preloadManager?.remove(it) }
-                preloadCompletedItem?.takeIf { it!=activeItem && it!=prefetchMediaItem }?.let { preloadManager?.remove(it) }
+                val protectedItems=HashSet<MediaItem>(pendingPreloadRemoves.size+1).apply {
+                    activeItem?.let { add(it) }
+                    addAll(pendingPreloadRemoves)
+                }
+                prefetchMediaItem?.takeIf { it !in protectedItems }?.let { preloadManager?.remove(it) }
+                preloadCompletedItem?.takeIf { it !in protectedItems && it!=prefetchMediaItem }?.let { preloadManager?.remove(it) }
             }
         }
         if(sync) {
@@ -3991,10 +3997,10 @@ class MainActivity: Activity() {
         val canStartPrefetch=earlyReady &&
             prefetchJob?.isDone!=false &&
             readySince!=0L &&
-            prefetchAttempts<3 && (prefetchAttempts==0 || now-prefetchAttemptAt>=15_000) &&
-            !networkMetered() && networkAvailable()
+            prefetchAttempts<3 && (prefetchAttempts==0 || now-prefetchAttemptAt>=5_000) &&
+            !networkCellular() && networkAvailable()
         if(!canStartPrefetch && readySince>0L && elapsedSinceReady>=800L && prewarmedProfileKey!=key &&
-            !networkMetered() && networkAvailable()
+            !networkCellular() && networkAvailable()
         ) {
             prewarmedProfileKey=key
             triggerProfilePrewarm()
@@ -4046,6 +4052,7 @@ class MainActivity: Activity() {
             } catch(_: Exception) { remote?.let(::closeVideoAsync) }
         }
     }
+    private fun networkCellular(): Boolean = if(networkRegistered) cachedNetCellular else connectivity.getNetworkCapabilities(connectivity.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)==true
     private fun networkMetered(): Boolean = if(networkRegistered) cachedNetMetered else connectivity.isActiveNetworkMetered
     private fun networkAvailable(): Boolean = if(networkRegistered) cachedNetOnline else connectivity.getNetworkCapabilities(connectivity.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)==true
     private fun currentPosition(): Long = pendingSeek ?: player?.currentPosition?.takeIf { playbackReady } ?: startPosition
@@ -4108,7 +4115,7 @@ class MainActivity: Activity() {
     }
     private fun hidePlaybackOverlay() {
         main.removeCallbacks(hideHud)
-        panel=false; controls.visibility=View.GONE; controls.clearFocus(); hud.visibility=View.INVISIBLE
+        panel=false; controls.visibility=View.GONE; controls.clearFocus(); hud.visibility=View.GONE
     }
     private fun showHud() {
         if(screen!="player") return
@@ -4492,6 +4499,7 @@ class MainActivity: Activity() {
     private fun hidePanel() { if(playError) return; panel=false; controls.visibility=View.GONE; controls.clearFocus(); showHud() }
     private fun formatTime(millis: Long): String { val seconds=(millis.coerceAtLeast(0)/1000); return "%02d:%02d".format(seconds/60,seconds%60) }
     private fun saveProgress(completed: Boolean=false) {
+        flushPendingTransitionSave()
         val p=player ?: return; val data=detail ?: return; if(!playbackReady || episodeIndex !in data.episodes.indices) return
         val pos=(pendingSeek ?: p.currentPosition).coerceAtLeast(0)
         library.save(WatchProgress(data.series,data.episodes[episodeIndex],episodeIndex,pos,p.duration.coerceAtLeast(0),completed || p.playbackState==Player.STATE_ENDED,System.currentTimeMillis()))

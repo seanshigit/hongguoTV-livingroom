@@ -118,8 +118,8 @@ class PlayerUpgradeAuditTest {
         val body = extractFunctionBody(mainSrc, "private fun attachPreparedVideo(")
 
         assertTrue(
-            "attachPreparedVideo must enable VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS",
-            body.contains("setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)"),
+            "attachPreparedVideo must disable frame-rate switching (VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF) to prevent API<=29/MiTV codec recreate and HDMI refresh hitches on REASON_AUTO cuts",
+            body.contains("setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)"),
         )
         assertTrue(
             "attachPreparedVideo must configure 10s seek-back increment",

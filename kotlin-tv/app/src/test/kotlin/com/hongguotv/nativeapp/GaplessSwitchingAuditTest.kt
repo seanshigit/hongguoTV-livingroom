@@ -105,21 +105,36 @@ class GaplessSwitchingAuditTest {
     @Test
     fun mainActivityConfiguresZeroPauseLoadControlDeferredBufferingAndEarlyPrefetch() {
         val src = readSource("MainActivity.kt")
+        val gaplessSrc = readSource("GaplessPlayback.kt")
         val attachBody = extractFunctionBody(src, "private fun attachPreparedVideo(")
         val playBody = extractFunctionBody(src, "private fun playEpisode(")
         val detailWarmBody = extractFunctionBody(src, "private fun prewarmDetailEpisode(")
         val prefetchBody = extractFunctionBody(src, "private fun maybePrefetch(")
+        val hideOverlayBody = extractFunctionBody(src, "private fun hidePlaybackOverlay(")
+        val prewarmBody = extractFunctionBody(src, "private fun triggerProfilePrewarm(")
 
         assertTrue(
-            "DefaultLoadControl must configure 250ms start / 1000ms rebuffer and 10s retained back-buffer",
-            attachBody.contains("setBufferDurationsMs(15_000,45_000,250,1_000)") &&
-                attachBody.contains("setBackBuffer(10_000,true)") &&
-                attachBody.contains("setTargetBufferBytes(16*1024*1024)"),
+            "attachPreparedVideo must delegate to GaplessPlayback LoadControl and RenderersFactory",
+            attachBody.contains("GaplessPlayback.createLoadControl(artwork.isConstrainedRam)") &&
+                attachBody.contains("GaplessPlayback.createRenderersFactory("),
         )
         assertTrue(
-            "PlayerView must use SHOW_BUFFERING_NEVER and keep setKeepContentOnPlayerReset(true)",
+            "GaplessPlayback must configure 3s non-keyframe back-buffer, 16/24 MiB caps, prioritizeTimeOverSizeThresholds=true, Format.maxInputSize clearing, and adaptive 1080p floor gated by isVideoSizeAndRateSupported",
+            gaplessSrc.contains("const val BACK_BUFFER_DURATION_MS: Int = 3_000") &&
+                gaplessSrc.contains(".setBackBuffer(BACK_BUFFER_DURATION_MS, false)") &&
+                gaplessSrc.contains("const val CONSTRAINED_TARGET_BUFFER_BYTES: Int = 16 * 1024 * 1024") &&
+                gaplessSrc.contains("const val NORMAL_TARGET_BUFFER_BYTES: Int = 24 * 1024 * 1024") &&
+                gaplessSrc.contains(".setPrioritizeTimeOverSizeThresholds(true)") &&
+                gaplessSrc.contains(".setMaxInputSize(Format.NO_VALUE)") &&
+                gaplessSrc.contains("codecInfo.isVideoSizeAndRateSupported(targetW, targetH, fps)"),
+        )
+        assertTrue(
+            "PlayerView must use SHOW_BUFFERING_NEVER and keep setKeepContentOnPlayerReset(true), and playbackTitle/hud must avoid frame-0 relayout",
             playBody.contains("setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)") &&
-                playBody.contains("setKeepContentOnPlayerReset(true)"),
+                playBody.contains("setKeepContentOnPlayerReset(true)") &&
+                playBody.contains("dock.addView(playbackTitle,lp(-1,-2))") &&
+                hideOverlayBody.contains("hud.visibility=View.GONE") &&
+                !hideOverlayBody.contains("View.INVISIBLE"),
         )
         assertTrue(
             "Deferred buffering spinner must wait 250ms before showing",
@@ -136,9 +151,14 @@ class GaplessSwitchingAuditTest {
             detailWarmBody.contains("repository.http") && detailWarmBody.contains("it.warm(prefetchHttp)"),
         )
         assertTrue(
-            "maybePrefetch must trigger via PrefetchPolicy.readyForEarlyPrefetch and decouple from library.autoNext",
+            "maybePrefetch and triggerProfilePrewarm must gate on !networkCellular() (never TV !networkMetered()) with 5s retry backoff and decouple from library.autoNext",
             prefetchBody.contains("PrefetchPolicy.readyForEarlyPrefetch(") &&
-                !prefetchBody.contains("!library.autoNext"),
+                !prefetchBody.contains("!library.autoNext") &&
+                prefetchBody.contains("now-prefetchAttemptAt>=5_000") &&
+                prefetchBody.contains("!networkCellular() && networkAvailable()") &&
+                !prefetchBody.contains("!networkMetered()") &&
+                prewarmBody.contains("networkCellular()") &&
+                !prewarmBody.contains("networkMetered()"),
         )
         assertTrue(
             "maybePrefetch must prewarm nextSeasonDetail starting at lastIndex - 1 and warm with prefetchHttp",
@@ -178,21 +198,21 @@ class GaplessSwitchingAuditTest {
                 flushDeferredBody.contains("preloadManager?.remove(item)"),
         )
         assertTrue(
-            "STATE_READY must remove activeEntry?.preloadItem if still present, trigger maybePrefetch + scheduleEarlyPrefetch, and PreloadManager must target 4000ms",
+            "STATE_READY must remove activeEntry?.preloadItem if still present, trigger maybePrefetch + scheduleEarlyPrefetch, and PreloadManager must target 2000ms",
             onStateBody.contains("activeEntry?.preloadItem?.let") &&
                 onStateBody.contains("preloadManager?.remove(item)") &&
                 onStateBody.contains("maybePrefetch()") &&
                 onStateBody.contains("scheduleEarlyPrefetch()") &&
-                attachBody.contains("specifiedRangeLoaded(4000)"),
+                attachBody.contains("specifiedRangeLoaded(2000)"),
         )
 
         val cancelPrefetchBody = extractFunctionBody(src, "private fun cancelPrefetch(keepMediaSource: Boolean,sync: Boolean)")
         assertTrue(
-            "cancelPrefetch must guard preloadManager?.reset() against activeEntry?.preloadItem != null so active PreloadMediaSource is never destroyed",
+            "cancelPrefetch must guard preloadManager?.reset() against activeEntry?.preloadItem != null and non-empty pendingPreloadRemoves so active PreloadMediaSource is never destroyed",
             cancelPrefetchBody.contains("val activeItem=activeEntry?.preloadItem") &&
-                cancelPrefetchBody.contains("if(activeItem==null)") &&
+                cancelPrefetchBody.contains("if(activeItem==null && pendingPreloadRemoves.isEmpty())") &&
                 cancelPrefetchBody.contains("preloadManager?.reset()") &&
-                cancelPrefetchBody.contains("prefetchMediaItem?.takeIf { it!=activeItem }?.let { preloadManager?.remove(it) }"),
+                cancelPrefetchBody.contains("prefetchMediaItem?.takeIf { it !in protectedItems }?.let { preloadManager?.remove(it) }"),
         )
         assertTrue(
             "cancelPrefetch must keep a 1-arg overload so PreloadAcceptance reflection cancelPrefetch(Boolean) succeeds",
@@ -218,18 +238,27 @@ class GaplessSwitchingAuditTest {
                 transBody.contains("Player.MEDIA_ITEM_TRANSITION_REASON_SEEK") &&
                 !transBody.contains("MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED"),
         )
-        val saveIdx = transBody.indexOf("library.save(WatchProgress(")
+        val saveIdx = transBody.indexOf("pendingTransitionSave=WatchProgress(")
         val promoteActiveIdx = transBody.indexOf("activeEntry=next")
         assertTrue(
-            "Outgoing episode progress must be saved BEFORE promoting activeEntry=next",
-            saveIdx in 0 until promoteActiveIdx,
+            "Outgoing episode progress must be captured into pendingTransitionSave BEFORE promoting activeEntry=next (deferred off frame 0)",
+            saveIdx in 0 until promoteActiveIdx &&
+                !transBody.contains("library.save("),
         )
         assertFalse(
             "onMediaItemTransition must NEVER read currentPosition (already belongs to newItem)",
             transBody.contains("currentPosition"),
         )
         val flushBody = extractFunctionBody(src, "private fun flushDeferredTransitionCleanup(")
+        val cancelDeferredBody = extractFunctionBody(src, "private fun cancelDeferredTransitionCleanup(")
+        val saveProgBody = extractFunctionBody(src, "private fun saveProgress(")
         val schedBody = extractFunctionBody(src, "private fun scheduleDeferredTransitionCleanup(")
+        assertTrue(
+            "pendingTransitionSave must be flushed in flushDeferredTransitionCleanup, cancelDeferredTransitionCleanup, and saveProgress so zero progress can ever be lost",
+            flushBody.contains("flushPendingTransitionSave()") &&
+                cancelDeferredBody.contains("flushPendingTransitionSave()") &&
+                saveProgBody.contains("flushPendingTransitionSave()"),
+        )
         assertTrue(
             "onMediaItemTransition must defer playlist pruning, MediaSession IPC, and cross-season collection load by 450ms off frame 0 while resetting dropped-frame watchdog",
             transBody.contains("pendingCrossSeasonPrune=true") &&

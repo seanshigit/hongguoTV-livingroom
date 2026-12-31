@@ -45,9 +45,17 @@ enum class DecoderMode(val storedValue: String, val label: String, val desc: Str
             context: Context,
             mode: DecoderMode,
             forceSoftwareFallback: Boolean = false,
+        ): DefaultRenderersFactory =
+            GaplessPlayback.createRenderersFactory(context, mode, forceSoftwareFallback)
+
+        @androidx.annotation.OptIn(UnstableApi::class)
+        internal fun applyToRenderersFactory(
+            factory: DefaultRenderersFactory,
+            mode: DecoderMode,
+            forceSoftwareFallback: Boolean = false,
         ): DefaultRenderersFactory {
             val effective = if (forceSoftwareFallback) SOFTWARE_COMPAT else mode
-            val factory = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+            factory.setEnableDecoderFallback(true)
             when (effective) {
                 AUTO -> Unit
                 HARDWARE_ASYNC -> {

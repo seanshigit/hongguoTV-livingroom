@@ -155,6 +155,7 @@ class VideoEnhanceShaderAuditTest {
         val notice = File(kotlinTvDir(), "NOTICE.md").readText()
         val mainSrc = readAppSource("MainActivity.kt")
         val enhanceSrc = readAppSource("VideoEnhance.kt")
+        val gaplessSrc = readAppSource("GaplessPlayback.kt")
         val libSrc = readAppSource("Library.kt")
 
         assertTrue(
@@ -213,8 +214,10 @@ class VideoEnhanceShaderAuditTest {
                 mainSrc.contains("problem.errorCode==7000 || problem.errorCode==7001") &&
                 mainSrc.contains("decoderFallbackSoftware=true") &&
                 mainSrc.contains("onDroppedVideoFrames(") &&
-                mainSrc.contains("Mp4Extractor(SubtitleParser.Factory.UNSUPPORTED,Mp4Extractor.FLAG_EMIT_RAW_SUBTITLE_DATA)") &&
-                mainSrc.contains("FragmentedMp4Extractor(SubtitleParser.Factory.UNSUPPORTED,FragmentedMp4Extractor.FLAG_EMIT_RAW_SUBTITLE_DATA)"),
+                mainSrc.contains("GaplessPlayback.createExtractorsFactory()") &&
+                gaplessSrc.contains("Mp4Extractor(SubtitleParser.Factory.UNSUPPORTED, Mp4Extractor.FLAG_EMIT_RAW_SUBTITLE_DATA)") &&
+                gaplessSrc.contains("FragmentedMp4Extractor(") &&
+                gaplessSrc.contains("FragmentedMp4Extractor.FLAG_EMIT_RAW_SUBTITLE_DATA"),
         )
         assertTrue(
             "Library must store DecoderMode and VideoEnhanceMode in device-local SharedPreferences (never BackupData)",
