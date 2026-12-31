@@ -390,4 +390,36 @@ class PlaybackCacheTest {
             directory.deleteRecursively()
         }
     }
+
+    @Test fun readPrefixIntoCopiesDirectlyAtTargetOffsetAcrossDiskPendingAndEvictsStaleFile() {
+        val directory = Files.createTempDirectory("hongguotv-playback-cache-prefix-into").toFile()
+        val cache = PlaybackCache(directory, 1024 * 1024)
+        try {
+            val diskPart = ByteArray(16) { (it + 10).toByte() }
+            val pendingPart = ByteArray(16) { (it + 40).toByte() }
+            cache.write("ep:into", 100, diskPart)
+            cache.writeAsync("ep:into", 116, pendingPart)
+
+            val dst = ByteArray(64) { 0x7E }
+            // Cache miss returns 0 without mutating target.
+            assertEquals(0, cache.readPrefixInto("ep:into", 0, dst, 8, 32))
+            assertTrue(dst.all { it == 0x7E.toByte() })
+
+            // Spans disk segment [100..116) + pending segment [116..132) directly into dst[8..40).
+            val read = cache.readPrefixInto("ep:into", 100, dst, 8, 48)
+            assertEquals(32, read)
+            assertArrayEquals(diskPart + pendingPart, dst.copyOfRange(8, 40))
+            assertTrue("Canary prefix untouched", (0 until 8).all { dst[it] == 0x7E.toByte() })
+            assertTrue("Canary suffix untouched", (40 until 64).all { dst[it] == 0x7E.toByte() })
+
+            // Externally deleting the disk segment returns 0 and evicts stale index entry.
+            val seg = directory.listFiles()!!.first { it.name.endsWith("-100-16.seg") }
+            assertTrue(seg.delete())
+            assertEquals(0, cache.readPrefixInto("ep:into", 100, dst, 0, 16))
+            assertNull(cache.read("ep:into", 100, 16))
+        } finally {
+            cache.close()
+            directory.deleteRecursively()
+        }
+    }
 }

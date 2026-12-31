@@ -12,16 +12,11 @@ import java.util.concurrent.TimeUnit
 /** Bounded-concurrency foreground update checks; cancellation owns only calls made by this monitor. */
 class FavoriteMonitor(private val library: Library, source: ContentRepository, private val changed: () -> Unit) {
     companion object {
-        private const val CONCURRENCY = 3
+        private const val CONCURRENCY = 1
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private val worker = Executors.newFixedThreadPool(CONCURRENCY) { r ->
-        Thread(r, "hongguotv-fav-check").apply {
-            isDaemon = true
-            priority = Thread.NORM_PRIORITY - 1
-        }
-    }
+    private val worker = Executors.newFixedThreadPool(CONCURRENCY, TvStyle.bgThreadFactory("hongguotv-fav-check"))
     @Volatile private var epoch = 0
     private val activeJobs = mutableSetOf<Future<*>>()
     private var scope: RequestScope? = null

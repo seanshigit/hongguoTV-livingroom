@@ -8,9 +8,12 @@ import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
+import android.os.Process
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Cinema Obsidian design tokens and zero-allocation state-driven shapes for 10-foot Android TV. */
 object TvStyle {
@@ -215,6 +218,17 @@ object TvStyle {
     fun sheetBackground(context: Context) = shape(context, surface, outline, radius = RADIUS_LG, borderDp = HAIRLINE_DP)
 
     fun applyFocusElevation(view: View, focused: Boolean) {
-        view.elevation = if (focused) FOCUS_ELEVATION_DP * view.resources.displayMetrics.density else 0f
+        // Intentional no-op: dark obsidian surfaces rely on the crisp 3dp accent focus ring + raised fill
+        // without triggering per-keystroke HWUI ambient/spot shadow tessellation on TV GPUs.
+    }
+
+    internal fun bgThreadFactory(prefix: String): ThreadFactory {
+        val seq = AtomicInteger(0)
+        return ThreadFactory { task ->
+            Thread({
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+                task.run()
+            }, "$prefix-${seq.incrementAndGet()}").apply { isDaemon = true }
+        }
     }
 }

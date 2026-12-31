@@ -32,7 +32,7 @@ import java.util.concurrent.Executors
 /** Native modal controls kept separate from catalog/player navigation. */
 class TvTools(private val activity: Activity) {
     private val main=Handler(Looper.getMainLooper())
-    private val worker=Executors.newSingleThreadExecutor()
+    private val worker=Executors.newSingleThreadExecutor(TvStyle.bgThreadFactory("hongguotv-tools"))
     private var dialog: AlertDialog?=null
     private var dialogCleanup: (() -> Unit)?=null
     private var accountRefresh: (() -> Unit)?=null
@@ -61,12 +61,11 @@ class TvTools(private val activity: Activity) {
                 lp.marginStart = dp(8)
                 btn.layoutParams = lp
             }
+            btn.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             btn.setOnFocusChangeListener { _, focused ->
                 TvStyle.applyFocusElevation(btn, focused)
-                btn.setTypeface(null, if (focused) Typeface.BOLD else Typeface.NORMAL)
             }
             TvStyle.applyFocusElevation(btn, btn.isFocused)
-            btn.setTypeface(null, if (btn.isFocused) Typeface.BOLD else Typeface.NORMAL)
         }
     }
     internal fun styleDialog(next: AlertDialog) = styleDialogWindowAndButtons(next)
@@ -86,10 +85,9 @@ class TvTools(private val activity: Activity) {
         isFocusableInTouchMode = true
         background = TvStyle.dialogActionBackground(activity, normalFill = if (primary) TvStyle.raised else TvStyle.surface)
         setTextColor(TvStyle.accentFocusTextColor())
-        setTypeface(null, if (primary) Typeface.BOLD else Typeface.NORMAL)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         setOnFocusChangeListener { _, focused ->
             TvStyle.applyFocusElevation(this, focused)
-            setTypeface(null, if (focused || primary) Typeface.BOLD else Typeface.NORMAL)
             if (focused) onFocusHint?.invoke()
         }
         setOnClickListener { onClick() }

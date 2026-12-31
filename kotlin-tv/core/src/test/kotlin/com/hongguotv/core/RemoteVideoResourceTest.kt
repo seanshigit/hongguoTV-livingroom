@@ -1008,4 +1008,103 @@ class RemoteVideoResourceTest {
             netHttp.dispatcher.executorService.shutdownNow()
         }
     }
+
+    @Test fun coldPrepareReadIntoStagesSinglePrefixFileDetachStreamReusesZeroPrepareAndTrimRamPrefixServesFromCache() {
+        val (encrypted, expectedPlain, key) = encryptedLargeMp4(moovExtraPadding = 0, totalSize = 3 * 1024 * 1024, sampleCount = 100)
+        val ranges = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val range = requireNotNull(req.header("Range")).removePrefix("bytes=").split('-').map(String::toInt)
+            ranges += "${range[0]}-${range[1]}"
+            val end = minOf(range[1], encrypted.lastIndex)
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(206).message("ok")
+                .header("Content-Range", "bytes ${range[0]}-$end/${encrypted.size}")
+                .body(encrypted.copyOfRange(range[0], end + 1).toResponseBody()).build()
+        }.build()
+
+        // 1. Cold prepare() + 64 x 8 KB readInto() produces <= 1 prefix .seg file (zero tiny-.seg flood!).
+        val dir1 = Files.createTempDirectory("hongguotv-single-prefix-seg").toFile()
+        val cache1 = PlaybackCache(dir1, 16 * 1024 * 1024)
+        try {
+            RemoteVideo(http, StreamInfo("https://example.test/cold", key, "1080P"), cache1, "ep:cold").use { rv ->
+                assertFalse(rv.isReusable())
+                rv.prepare()
+                assertTrue(rv.isReusable())
+                val buf = ByteArray(8 * 1024)
+                for (i in 0 until 64) {
+                    val off = i * 8 * 1024L
+                    val n = rv.readInto(off, buf, 0, buf.size)
+                    assertEquals(buf.size, n)
+                    assertArrayEquals(expectedPlain.copyOfRange(off.toInt(), off.toInt() + n), buf)
+                }
+                assertEquals(512L * 1024L, rv.cachedPrefixEnd())
+            }
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (System.currentTimeMillis() < deadline && cache1.stats().bytes < 512L * 1024L) {
+                Thread.sleep(15)
+            }
+            assertEquals("Cold prepare() + 64x8KB readInto() must stage exactly 1 prefix .seg file", 1, cache1.stats().files)
+            assertEquals(512L * 1024L, cache1.stats().bytes)
+        } finally {
+            cache1.close()
+            dir1.deleteRecursively()
+        }
+
+        // 2. detachStreamForReuseAsync() preserves preparedState & decryptedPrefix (0 re-prepare HTTP),
+        //    and trimRamPrefix() clears RAM while serving offset 0..2MB from PlaybackCache with 0 HTTP!
+        ranges.clear()
+        val dir2 = Files.createTempDirectory("hongguotv-reuse-trim").toFile()
+        val cache2 = PlaybackCache(dir2, 32 * 1024 * 1024)
+        val exec = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            RemoteVideo(http, StreamInfo("https://example.test/reuse", key, "1080P"), cache2, "ep:reuse").use { rv ->
+                rv.warm()
+                assertTrue(rv.isReusable())
+                assertEquals(listOf("0-2097151"), ranges.toList())
+
+                // Open an ActiveStream past 2 MB, read 64 KB, then detach for player rebuild reuse!
+                val tailBuf = ByteArray(64 * 1024)
+                var got = 0
+                while (got < tailBuf.size) {
+                    val n = rv.readInto(2 * 1024 * 1024L + got, tailBuf, got, tailBuf.size - got)
+                    assertTrue(n > 0)
+                    got += n
+                }
+                assertArrayEquals(expectedPlain.copyOfRange(2 * 1024 * 1024, 2 * 1024 * 1024 + tailBuf.size), tailBuf)
+                assertEquals(2, ranges.size)
+
+                val t0 = System.nanoTime()
+                rv.detachStreamForReuseAsync(exec)
+                val detachMs = (System.nanoTime() - t0) / 1_000_000.0
+                assertTrue("detachStreamForReuseAsync must be non-blocking (< 5ms), took ${detachMs}ms", detachMs < 5.0)
+                assertTrue("Detached RemoteVideo must remain reusable", rv.isReusable())
+
+                // Reading from warmed RAM AND from flushed 64 KB cache stage after detach incurs 0 HTTP calls!
+                val hitsAfterDetach = ranges.size
+                val ramCheck = ByteArray(32 * 1024)
+                assertEquals(ramCheck.size, rv.readInto(0L, ramCheck, 0, ramCheck.size))
+                assertArrayEquals(expectedPlain.copyOfRange(0, ramCheck.size), ramCheck)
+                val flushedCheck = ByteArray(64 * 1024)
+                assertEquals(flushedCheck.size, rv.readInto(2 * 1024 * 1024L, flushedCheck, 0, flushedCheck.size))
+                assertArrayEquals(expectedPlain.copyOfRange(2 * 1024 * 1024, 2 * 1024 * 1024 + flushedCheck.size), flushedCheck)
+                assertEquals("Reuse after detachStreamForReuseAsync must incur 0 re-prepare HTTP", hitsAfterDetach, ranges.size)
+
+                // trimRamPrefix() frees RAM prefix while still serving byte 0..128KB seamlessly from PlaybackCache with 0 HTTP!
+                rv.trimRamPrefix()
+                val afterTrimBuf = ByteArray(128 * 1024)
+                var trimGot = 0
+                while (trimGot < afterTrimBuf.size) {
+                    val n = rv.readInto(trimGot.toLong(), afterTrimBuf, trimGot, afterTrimBuf.size - trimGot)
+                    assertTrue(n > 0)
+                    trimGot += n
+                }
+                assertArrayEquals(expectedPlain.copyOfRange(0, afterTrimBuf.size), afterTrimBuf)
+                assertEquals("trimRamPrefix() must serve seamlessly from PlaybackCache with 0 HTTP", hitsAfterDetach, ranges.size)
+            }
+        } finally {
+            exec.shutdownNow()
+            cache2.close()
+            dir2.deleteRecursively()
+        }
+    }
 }

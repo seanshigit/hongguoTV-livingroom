@@ -3,7 +3,12 @@ package com.hongguotv.nativeapp
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
+import android.text.TextPaint
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
@@ -11,10 +16,114 @@ import android.view.View
 import android.widget.*
 import androidx.recyclerview.widget.RecyclerView
 import com.hongguotv.core.Series
+import kotlin.math.ceil
 
 /**
- * Cinema Spotlight header with live poster thumbnail and 4 pre-allocated pill chips:
- * - Zero removeAllViews() / zero View or Drawable allocations / zero requestLayout storms per keystroke
+ * ImageView with pre-determined fixed layout bounds that suppresses redundant requestLayout() passes
+ * during bitmap/drawable swaps once laid out, preventing ancestor measure/layout cascades on TV focus moves.
+ */
+internal class FixedSizeImageView(
+    context: Context,
+    private val fixedBounds: Boolean = true,
+) : ImageView(context) {
+    private var inImageSwap = false
+
+    override fun setImageDrawable(drawable: Drawable?) {
+        inImageSwap = true
+        try {
+            super.setImageDrawable(drawable)
+        } finally {
+            inImageSwap = false
+        }
+    }
+
+    override fun setImageBitmap(bm: Bitmap?) {
+        inImageSwap = true
+        try {
+            super.setImageBitmap(bm)
+        } finally {
+            inImageSwap = false
+        }
+    }
+
+    override fun requestLayout() {
+        if (inImageSwap && fixedBounds && isLaidOut && width > 0 && height > 0) return
+        super.requestLayout()
+    }
+}
+
+/**
+ * Zero-relayout single-View Canvas pill chip bar for SeriesPreview:
+ * - Draws up to 4 rounded chips directly using TvStyle tokens (0 child Views, 0 requestLayout, 0 setTypeface)
+ * - Updates via invalidate() only when chip labels or highlight flags actually change
+ */
+internal class ChipRowView(context: Context) : View(context) {
+    private val dp = resources.displayMetrics.density
+    private val sp = resources.configuration.fontScale * dp
+    private val chipHeightPx = maxOf((26 * dp).toInt(), ceil(1.30 * TvStyle.TEXT_BADGE_SP * sp).toInt() + (4 * dp).toInt()).coerceAtLeast(1)
+    private val radiusPx = TvStyle.RADIUS_SM * dp
+    private val padHPx = 8f * dp
+    private val gapPx = 6f * dp
+    private val strokePx = (TvStyle.HAIRLINE_DP * dp).coerceAtLeast(1f)
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = TvStyle.outline
+        strokeWidth = strokePx
+    }
+    private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = TvStyle.TEXT_BADGE_SP * sp
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    }
+    private val rect = RectF()
+    private var labels: List<Pair<String, Boolean>> = emptyList()
+
+    fun setChips(items: List<Pair<String, Boolean>>) {
+        if (labels == items) return
+        labels = items
+        contentDescription = items.joinToString("，") { it.first }
+        invalidate()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        setMeasuredDimension(w, chipHeightPx)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (labels.isEmpty() || width <= 0 || height <= 0) return
+        val fm = textPaint.fontMetrics
+        val baseline = (height - (fm.bottom + fm.top)) * 0.5f
+        var x = 0f
+        val maxRight = width.toFloat()
+        for (i in labels.indices) {
+            val (raw, highlighted) = labels[i]
+            if (raw.isEmpty()) continue
+            val available = maxRight - x
+            if (available < padHPx * 2f + textPaint.textSize) break
+            val maxTextW = (available - padHPx * 2f).coerceAtLeast(0f)
+            val textW = textPaint.measureText(raw)
+            val drawn = if (textW <= maxTextW) raw else {
+                TextUtils.ellipsize(raw, textPaint, maxTextW, TextUtils.TruncateAt.END).toString()
+            }
+            val actualTextW = if (drawn === raw) textW else textPaint.measureText(drawn)
+            val chipW = (actualTextW + padHPx * 2f).coerceAtMost(available)
+            val inset = if (highlighted) 0f else strokePx * 0.5f
+            rect.set(x + inset, inset, x + chipW - inset, height.toFloat() - inset)
+            bgPaint.color = if (highlighted) TvStyle.selected else TvStyle.raised
+            canvas.drawRoundRect(rect, radiusPx, radiusPx, bgPaint)
+            if (!highlighted) canvas.drawRoundRect(rect, radiusPx, radiusPx, borderPaint)
+            textPaint.color = if (highlighted) TvStyle.accent else TvStyle.muted
+            canvas.drawText(drawn, x + padHPx, baseline, textPaint)
+            x += chipW + gapPx
+        }
+    }
+}
+
+/**
+ * Cinema Spotlight header with fixed pixel geometry, FixedSizeImageView thumb, and Canvas ChipRowView:
+ * - Strictly 0 requestLayout() passes per focus keystroke
  * - 80ms debounced hero thumb fetch with 0ms synchronous RAM-cache bypass
  */
 class SeriesPreview(
@@ -26,39 +135,43 @@ class SeriesPreview(
     private val onClearCover: ((ImageView, Boolean) -> Unit)? = null,
 ) : LinearLayout(context) {
     private val dp = resources.displayMetrics.density
+    private val sp = resources.configuration.fontScale * dp
     private fun d(n: Int) = (n * dp).toInt()
     private fun label(size: Float, color: Int) = TextView(context).apply {
         textSize = size; setTextColor(color); includeFontPadding = false
     }
 
-    private val title = label(if (compact) 19f else 22f, TvStyle.text).apply {
-        minLines = 1; maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+    private val titleSizeSp = if (compact) 19f else 22f
+    private val titleHeightPx = ceil(1.30 * titleSizeSp * sp).toInt().coerceAtLeast(d(26))
+    private val chipHeightPx = maxOf(d(26), ceil(1.30 * TvStyle.TEXT_BADGE_SP * sp).toInt() + d(4))
+    private val descHeightPx = ceil(2.0 * 1.32 * TvStyle.TEXT_META_SP * sp).toInt().coerceAtLeast(d(36))
+    private val padV = if (compact) d(6) else d(9)
+    val fixedHeightPx: Int = run {
+        val textColH = titleHeightPx + if (metadata) (d(6) + chipHeightPx) else 0
+        val contentH = maxOf(textColH, if (!compact && onLoadCover != null) d(72) else 0)
+        contentH + padV * 2
+    }
+
+    private val title = label(titleSizeSp, TvStyle.text).apply {
+        minLines = 1; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER_VERTICAL
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
     }
-    private val chips = LinearLayout(context).apply {
-        orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = d(26); visibility = if (metadata) VISIBLE else GONE
-    }
-    private val highlightedChipBgs = List(4) { TvStyle.chipBackground(context, highlighted = true) }
-    private val normalChipBgs = List(4) { TvStyle.chipBackground(context, highlighted = false) }
-    private val chipViews = List(4) {
-        label(TvStyle.TEXT_BADGE_SP, TvStyle.muted).apply {
-            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
-            setPadding(d(8), d(3), d(8), d(3))
-            visibility = GONE
-        }
+    private val chipRow = ChipRowView(context).apply {
+        visibility = if (metadata) VISIBLE else GONE
     }
     private val description = label(TvStyle.TEXT_META_SP, TvStyle.muted).apply {
-        minLines = 2; maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+        minLines = 2; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER_VERTICAL
     }
-    private val thumb: ImageView? = if (!compact && onLoadCover != null) ImageView(context).apply {
+    private val thumb: ImageView? = if (!compact && onLoadCover != null) FixedSizeImageView(context, fixedBounds = true).apply {
         scaleType = ImageView.ScaleType.FIT_CENTER
         background = TvStyle.shape(context, TvStyle.surface, TvStyle.outline, radius = TvStyle.RADIUS_SM, borderDp = TvStyle.HAIRLINE_DP)
-        clipToOutline = true; importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     } else null
 
     private var lastThumbUrl = ""
     private var pendingThumbUrl = ""
+    private var lastTitle = ""
+    private var lastDesc = ""
     private var lastChipsKey = ""
     private val thumbLoadRunnable = Runnable {
         val iv = thumb ?: return@Runnable
@@ -69,21 +182,22 @@ class SeriesPreview(
     init {
         orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
         background = TvStyle.spotlightBackground(context)
-        if (compact) setPadding(d(12), d(6), d(12), d(6)) else setPadding(d(14), d(9), d(14), d(9))
+        if (compact) setPadding(d(12), padV, d(12), padV) else setPadding(d(14), padV, d(14), padV)
         thumb?.let { addView(it, LayoutParams(d(52), d(72)).apply { rightMargin = d(14) }) }
-        chipViews.forEachIndexed { idx, chip ->
-            chips.addView(chip, LayoutParams(-2, -2).apply { if (idx < 3) rightMargin = d(6) })
-        }
         val details = LinearLayout(context).apply {
             orientation = VERTICAL
-            addView(title)
-            addView(chips, LayoutParams(-1, -2).apply { topMargin = d(6) })
+            addView(title, LayoutParams(LayoutParams.MATCH_PARENT, titleHeightPx))
+            addView(chipRow, LayoutParams(LayoutParams.MATCH_PARENT, chipHeightPx).apply { topMargin = d(6) })
         }
-        addView(details, LayoutParams(0, -2, 1f))
+        addView(details, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         if (!compact && resources.displayMetrics.widthPixels / dp >= 900 && resources.configuration.fontScale <= 1.2f) {
-            addView(description, LayoutParams(d(260), -2).apply { leftMargin = d(20) })
+            addView(description, LayoutParams(d(260), descHeightPx).apply { leftMargin = d(20) })
         }
         show(null, "")
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(fixedHeightPx, MeasureSpec.EXACTLY))
     }
 
     override fun onAttachedToWindow() {
@@ -110,34 +224,72 @@ class SeriesPreview(
         super.onDetachedFromWindow()
     }
 
+    private fun appendSplitTokens(source: String, dest: MutableList<String>, limit: Int, exclude: List<String>? = null) {
+        if (source.isEmpty() || dest.size >= limit) return
+        var start = 0
+        val len = source.length
+        while (start <= len && dest.size < limit) {
+            val dot = source.indexOf('·', start)
+            val end = if (dot < 0) len else dot
+            var a = start
+            var b = end
+            while (a < b && source[a].isWhitespace()) a++
+            while (b > a && source[b - 1].isWhitespace()) b--
+            if (b > a) {
+                var allDigits = true
+                for (i in a until b) {
+                    if (!source[i].isDigit()) { allDigits = false; break }
+                }
+                if (!allDigits) {
+                    val token = source.substring(a, b)
+                    if (token !in dest && (exclude == null || token !in exclude)) dest += token
+                }
+            }
+            if (dot < 0) break
+            start = dot + 1
+        }
+    }
+
     fun show(series: Series?, status: String) {
         val nextTitle = series?.title ?: "选一部，开始看"
-        if (title.text.toString() != nextTitle) title.text = nextTitle
-        val statusParts = status.split('·').map(String::trim).filter { it.isNotBlank() && !it.all(Char::isDigit) }.distinct()
-        val tagParts = if (series == null) emptyList() else listOf(series.badge, series.tags)
-            .flatMap { it.split('·') }.map(String::trim)
-            .filter { it.isNotBlank() && !it.all(Char::isDigit) && it !in statusParts }.distinct()
-        val rendered = if (series == null) listOf("确认查看剧集 · 长按管理片单" to false)
-        else (statusParts.take(2).map { it to true } + tagParts.take(3).map { it to false }).take(4)
-        val chipsKey = rendered.joinToString("|") { "${it.first}:${it.second}" }
-        if (chipsKey != lastChipsKey) {
-            lastChipsKey = chipsKey
-            for (i in chipViews.indices) {
-                val chip = chipViews[i]
-                if (i < rendered.size) {
-                    val (labelText, hi) = rendered[i]
-                    if (chip.text.toString() != labelText) chip.text = labelText
-                    chip.setTextColor(if (hi) TvStyle.accent else TvStyle.muted)
-                    chip.setTypeface(null, if (hi) Typeface.BOLD else Typeface.NORMAL)
-                    chip.background = if (hi) highlightedChipBgs[i] else normalChipBgs[i]
-                    if (chip.visibility != VISIBLE) chip.visibility = VISIBLE
-                } else if (chip.visibility != GONE) {
-                    chip.visibility = GONE
+        if (nextTitle != lastTitle) {
+            lastTitle = nextTitle
+            title.text = nextTitle
+        }
+        if (chipRow.visibility == VISIBLE) {
+            val rendered = if (series == null) {
+                listOf("确认查看剧集 · 长按管理片单" to false)
+            } else {
+                val statusParts = ArrayList<String>(2)
+                appendSplitTokens(status, statusParts, 2)
+                val tagParts = ArrayList<String>(3)
+                appendSplitTokens(series.badge, tagParts, 3, statusParts)
+                appendSplitTokens(series.tags, tagParts, 3, statusParts)
+                val combined = ArrayList<Pair<String, Boolean>>(4)
+                for (i in statusParts.indices) {
+                    if (combined.size < 4) combined += statusParts[i] to true
                 }
+                for (i in tagParts.indices) {
+                    if (combined.size < 4) combined += tagParts[i] to false
+                }
+                combined
+            }
+            val keyBuilder = StringBuilder(64)
+            for (i in rendered.indices) {
+                if (i > 0) keyBuilder.append('|')
+                keyBuilder.append(rendered[i].first).append(':').append(if (rendered[i].second) '1' else '0')
+            }
+            val chipsKey = keyBuilder.toString()
+            if (chipsKey != lastChipsKey) {
+                lastChipsKey = chipsKey
+                chipRow.setChips(rendered)
             }
         }
         val nextDesc = series?.description.orEmpty().replace('\n', ' ')
-        if (description.text.toString() != nextDesc) description.text = nextDesc
+        if (nextDesc != lastDesc) {
+            lastDesc = nextDesc
+            description.text = nextDesc
+        }
         thumb?.let { iv ->
             val url = series?.cover.orEmpty()
             if (url != lastThumbUrl || (url.isNotBlank() && iv.drawable == null)) {
@@ -265,7 +417,7 @@ class HomeScreen(
         val titleRow = LinearLayout(context).apply { orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         titleRow.addView(heading, LayoutParams(0, -2, 1f)); titleRow.addView(count)
         pane.addView(titleRow)
-        pane.addView(preview, LayoutParams(-1, -2).apply { topMargin = dp(6); bottomMargin = dp(10) })
+        pane.addView(preview, LayoutParams(-1, preview.fixedHeightPx).apply { topMargin = dp(6); bottomMargin = dp(10) })
         pane.addView(waterfall, LayoutParams(-1, 0, 1f))
         footer.addView(refresh, LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
         footer.addView(categoriesButton, LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
@@ -418,8 +570,9 @@ class HomeScreen(
                     minHeight = dp(42); maxLines = 2; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), dp(8), dp(8), dp(8))
                     background = TvStyle.channelItemBackground(context)
                     setTextColor(TvStyle.surfaceFocusTextColor())
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                     contentDescription = "${shelf.title}，${shelf.entries.size} 部，确认切换频道"
-                    setOnFocusChangeListener { _, f -> TvStyle.applyFocusElevation(this, f); paintChannels() }
+                    setOnFocusChangeListener { _, f -> TvStyle.applyFocusElevation(this, f) }
                     setOnClickListener {
                         if (active != shelf.key) {
                             saveChannel()
@@ -474,8 +627,8 @@ class HomeScreen(
 
     private fun paintChannels() {
         channels.forEach { (key, v) ->
-            v.isSelected = key == active
-            v.setTypeface(null, if (key == active || v.hasFocus()) Typeface.BOLD else Typeface.NORMAL)
+            val sel = key == active
+            if (v.isSelected != sel) v.isSelected = sel
         }
     }
 

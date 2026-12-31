@@ -156,6 +156,14 @@ internal class FeedCache(
         entries.clear()
     }
 
+    fun trimToSize(maxEntries: Int) = synchronized(lock) {
+        val keep = maxEntries.coerceAtLeast(0)
+        while (entries.size > keep) {
+            val eldest = entries.entries.iterator().next().key
+            entries.remove(eldest)
+        }
+    }
+
     fun size(): Int = synchronized(lock) { entries.size }
 
     private fun trimLocked() {

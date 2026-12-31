@@ -261,13 +261,13 @@ class CorePerformanceBenchmarkTest {
         val key = hex("2b7e151628aed2a6abf7158809cf4f3c")
         val header = buildEncryptedMp4Header(10_000)
         var sink = 0
-        repeat(5) { sink += MediaCrypto.prepare(header, key).samples.size }
+        repeat(5) { sink += MediaCrypto.prepare(header, key).sampleCount }
         val a0 = allocBytes()
         val t0 = System.nanoTime()
         repeat(20) {
             val prepared = MediaCrypto.prepare(header, key)
-            assertEquals(10_000, prepared.samples.size)
-            sink += prepared.samples.size
+            assertEquals(10_000, prepared.sampleCount)
+            sink += prepared.sampleCount
         }
         val wall = System.nanoTime() - t0
         val alloc = allocBytes() - a0

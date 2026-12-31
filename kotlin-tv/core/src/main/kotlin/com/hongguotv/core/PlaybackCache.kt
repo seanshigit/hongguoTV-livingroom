@@ -154,7 +154,53 @@ class PlaybackCache internal constructor(
     fun readPrefix(key: String, start: Long, maxLength: Int): ByteArray? =
         readRange(key, start, maxLength, allowPartial = true)
 
-    private fun readRange(key: String, start: Long, length: Int, allowPartial: Boolean): ByteArray? {
+    /**
+     * Zero-allocation variant of [readPrefix]: reads up to [maxLength] contiguous cached bytes
+     * directly into [target] starting at [targetOffset]. Returns `0` on cache miss.
+     */
+    fun readPrefixInto(
+        key: String,
+        start: Long,
+        target: ByteArray,
+        targetOffset: Int,
+        maxLength: Int,
+    ): Int {
+        require(start >= 0 && targetOffset >= 0 && maxLength >= 0 && targetOffset <= target.size - maxLength)
+        if (maxLength == 0) return 0
+        val planned = planRange(key, start, maxLength, allowPartial = true) ?: return 0
+        val (plan, plannedLength) = planned
+        for (i in plan.indices) {
+            val slice = plan[i]
+            val dstOff = targetOffset + slice.outputOffset
+            val mem = slice.pendingBytes
+            if (mem != null) {
+                val srcOffset = slice.fileOffset.toInt()
+                mem.copyInto(target, dstOff, srcOffset, srcOffset + slice.byteCount)
+                continue
+            }
+            val entry = slice.entry ?: return slice.outputOffset
+            val ok = readSliceFile(
+                entry.file,
+                slice.fileOffset,
+                target,
+                dstOff,
+                slice.byteCount,
+                entry.end - entry.start,
+            )
+            if (!ok) {
+                synchronized(lock) { removeEntryLocked(entry.name, expected = entry) }
+                return slice.outputOffset
+            }
+        }
+        return plannedLength
+    }
+
+    private fun planRange(
+        key: String,
+        start: Long,
+        length: Int,
+        allowPartial: Boolean,
+    ): Pair<ArrayList<ReadSlice>, Int>? {
         require(start >= 0 && length > 0)
         if (!allowPartial && start > Long.MAX_VALUE - length) return null
         val requestedEnd = if (start > Long.MAX_VALUE - length) Long.MAX_VALUE else start + length
@@ -233,7 +279,11 @@ class PlaybackCache internal constructor(
         } finally {
             initEvicted.forEach { it.delete() }
         }
+        return plan to plannedLength
+    }
 
+    private fun readRange(key: String, start: Long, length: Int, allowPartial: Boolean): ByteArray? {
+        val (plan, plannedLength) = planRange(key, start, length, allowPartial) ?: return null
         val result = ByteArray(plannedLength)
         for (i in plan.indices) {
             val slice = plan[i]

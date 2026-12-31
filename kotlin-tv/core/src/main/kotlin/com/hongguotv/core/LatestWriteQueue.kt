@@ -12,7 +12,12 @@ class LatestWriteQueue<K, V>(
     private val write: (Map<K, V>) -> Boolean,
     private val failed: () -> Unit = {}
 ) {
-    private val worker = Executors.newSingleThreadScheduledExecutor { task -> Thread(task, name) }
+    private val worker = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, name).apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 2
+        }
+    }
     private val pending = linkedMapOf<K, V>()
     private var scheduled: ScheduledFuture<*>? = null
     private var scheduleTicket = 0L

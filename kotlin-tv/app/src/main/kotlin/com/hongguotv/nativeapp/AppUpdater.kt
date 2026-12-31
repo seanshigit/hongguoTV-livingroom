@@ -33,7 +33,7 @@ class AppUpdater(
     private val styleDialog: (AlertDialog) -> Unit = {},
 ) {
     private val main = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = Executors.newSingleThreadExecutor(TvStyle.bgThreadFactory("hongguotv-updater"))
     private val channel = AppUpdateChannel.forPackageName(activity.packageName)
     private val repository = AppUpdateRepository(channel)
     private val preferences = activity.getSharedPreferences("app_updates", Activity.MODE_PRIVATE)

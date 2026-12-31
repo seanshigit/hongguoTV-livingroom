@@ -27,7 +27,7 @@ class RemoteVideo(
     private var candidates=initialInfo.candidates()
     private var candidateIndex=0
     private var refreshedOn403=false
-    private var preparedState: MediaCrypto.Prepared?=null
+    @Volatile private var preparedState: MediaCrypto.Prepared?=null
     private var resourceFingerprint: String?=null
     @Volatile private var resolvedCacheKey: String?=null
     @Volatile var info: StreamInfo=initialInfo
@@ -60,7 +60,7 @@ class RemoteVideo(
     data class Range(val bytes: ByteArray,val total: Long)
     @Volatile var total: Long=0; private set
     @Volatile private var decryptedPrefix=byteArrayOf()
-    private var prefixStaged=false
+    @Volatile private var prefixStaged=false
     private fun currentCandidate() = candidates[candidateIndex]
     private fun keyEquals(a: ByteArray?, b: ByteArray?): Boolean =
         (a == null && b == null) || (a != null && b != null && a.contentEquals(b))
@@ -72,45 +72,99 @@ class RemoteVideo(
         }
         return false
     }
-    private fun flushCacheStage() {
+    fun isReusable(): Boolean = !closed && preparedState != null
+    fun detachStreamForReuseAsync(executor: Executor) {
+        val streamToClose: ActiveStream? = synchronized(calls) {
+            if (closed) return
+            flushCacheStageLocked(releaseBuf = true)
+            val s = activeStream
+            activeStream = null
+            if (s != null) calls -= s.call
+            s
+        }
+        if (streamToClose == null) return
+        val cleanup = {
+            runCatching { streamToClose.call.cancel() }
+            runCatching { streamToClose.response.close() }
+            Unit
+        }
+        try {
+            executor.execute(cleanup)
+        } catch (_: Exception) {
+            cleanup()
+        }
+    }
+    fun trimRamPrefix() {
+        val key = resolvedCacheKey ?: return
+        if (closed || !prefixStaged) return
+        val ramSize = decryptedPrefix.size.toLong()
+        val cachedEnd = if (ramSize > 0L) (cache?.contiguousEnd(key) ?: 0L) else 0L
+        synchronized(calls) {
+            if (closed || !prefixStaged) return
+            if (ramSize > 0L && cachedEnd >= ramSize && decryptedPrefix.size.toLong() == ramSize) {
+                decryptedPrefix = byteArrayOf()
+            }
+            if (cacheStageLen == 0) {
+                cacheStageBuf = null
+            }
+        }
+    }
+    private fun flushCacheStageLocked(releaseBuf: Boolean = false) {
         val len = cacheStageLen
         val startPos = cacheStageStart
         val buf = cacheStageBuf
         cacheStageLen = 0
         cacheStageStart = -1L
-        if (len <= 0 || startPos < 0L || buf == null) return
-        val key = resolvedCacheKey ?: return
-        val copy = buf.copyOf(len)
-        synchronized(calls) {
-            if (closed) return
-            cache?.writeAsync(key, startPos, copy)
+        if (len <= 0 || startPos < 0L || buf == null || closed) {
+            if (releaseBuf) cacheStageBuf = null
+            return
         }
+        val key = resolvedCacheKey
+        if (key == null) {
+            if (releaseBuf) cacheStageBuf = null
+            return
+        }
+        val payload = if (len == buf.size) {
+            cacheStageBuf = null
+            buf
+        } else {
+            if (releaseBuf) cacheStageBuf = null
+            buf.copyOf(len)
+        }
+        cache?.writeAsync(key, startPos, payload)
+    }
+    private fun flushCacheStage(releaseBuf: Boolean = false) {
+        synchronized(calls) { flushCacheStageLocked(releaseBuf) }
     }
     private fun stageDecryptedForCache(offset: Long, data: ByteArray, dataOffset: Int, length: Int) {
         if (closed || cache == null || resolvedCacheKey == null || length <= 0) return
-        if (cacheStageLen > 0 && cacheStageStart + cacheStageLen != offset) flushCacheStage()
-        val buf = cacheStageBuf ?: ByteArray(CACHE_STAGE_BYTES).also { cacheStageBuf = it }
-        var curOffset = offset
-        var curDataOff = dataOffset
-        var remaining = length
-        while (remaining > 0) {
-            if (cacheStageLen == 0) cacheStageStart = curOffset
-            val take = minOf(remaining, CACHE_STAGE_BYTES - cacheStageLen)
-            data.copyInto(buf, cacheStageLen, curDataOff, curDataOff + take)
-            cacheStageLen += take
-            curOffset += take
-            curDataOff += take
-            remaining -= take
-            if (cacheStageLen == CACHE_STAGE_BYTES) flushCacheStage()
+        synchronized(calls) {
+            if (closed) return
+            if (cacheStageLen > 0 && cacheStageStart + cacheStageLen != offset) flushCacheStageLocked()
+            var curOffset = offset
+            var curDataOff = dataOffset
+            var remaining = length
+            while (remaining > 0) {
+                val buf = cacheStageBuf ?: ByteArray(CACHE_STAGE_BYTES).also { cacheStageBuf = it }
+                if (cacheStageLen == 0) cacheStageStart = curOffset
+                val take = minOf(remaining, CACHE_STAGE_BYTES - cacheStageLen)
+                data.copyInto(buf, cacheStageLen, curDataOff, curDataOff + take)
+                cacheStageLen += take
+                curOffset += take
+                curDataOff += take
+                remaining -= take
+                if (cacheStageLen == CACHE_STAGE_BYTES) flushCacheStageLocked()
+            }
         }
     }
     private fun closeActiveStream(flushCache: Boolean = true) {
-        if (flushCache) flushCacheStage()
-        else {
-            cacheStageLen = 0
-            cacheStageStart = -1L
-        }
         val stream = synchronized(calls) {
+            if (flushCache) flushCacheStageLocked(releaseBuf = true)
+            else {
+                cacheStageLen = 0
+                cacheStageStart = -1L
+                cacheStageBuf = null
+            }
             val s = activeStream
             activeStream = null
             if (s != null) calls -= s.call
@@ -211,7 +265,7 @@ class RemoteVideo(
         }
         val headerBytes = if (headerEnd == rawPrefix.size) rawPrefix else rawPrefix.copyOf(headerEnd)
         val next = MediaCrypto.prepare(headerBytes, candidate.key)
-        if (next.samples.any { it.end > expectedTotal }) return false
+        if (next.maxSampleEnd() > expectedTotal) return false
         val plain = MediaCrypto.decrypt(rawPrefix, 0L, candidate.key, next, inPlace = true)
         return fingerprint(next, plain, expectedTotal) == expectedFingerprint
     }
@@ -434,7 +488,7 @@ class RemoteVideo(
                 }
                 val headerBytes=if(headerEnd==rawPrefix.size) rawPrefix else rawPrefix.copyOf(headerEnd)
                 val next=MediaCrypto.prepare(headerBytes,currentCandidate().key)
-                if(next.samples.any { it.end>total }) throw IOException("视频样本超出资源大小")
+                if(next.maxSampleEnd()>total) throw IOException("视频样本超出资源大小")
                 val plain=MediaCrypto.decrypt(rawPrefix,0,currentCandidate().key,next,inPlace=true)
                 val nextFingerprint=fingerprint(next,plain)
                 // The extractor already holds byte offsets from the original MP4.
@@ -555,25 +609,33 @@ class RemoteVideo(
         val key = resolvedCacheKey
         val ram = decryptedPrefix
 
-        if (cacheStageLen > 0 && start != cacheStageStart + cacheStageLen) {
-            flushCacheStage()
+        synchronized(calls) {
+            if (cacheStageLen > 0 && start != cacheStageStart + cacheStageLen) {
+                flushCacheStageLocked()
+            }
         }
 
         if (start < ram.size.toLong()) {
             val take = minOf(maxLen, (ram.size.toLong() - start).toInt())
             ram.copyInto(target, targetOffset, start.toInt(), start.toInt() + take)
             if (key != null && !prefixStaged) {
-                cache?.writeAsync(key, start, ram.copyOfRange(start.toInt(), start.toInt() + take))
+                synchronized(calls) {
+                    if (!closed && !prefixStaged && ram.isNotEmpty()) {
+                        if ((cache?.contiguousEnd(key) ?: 0L) < ram.size.toLong()) {
+                            cache?.writeAsync(key, 0L, ram)
+                        }
+                        prefixStaged = true
+                    }
+                }
             }
             return take
         }
 
         if (key != null) {
-            val cached = cache?.readPrefix(key, start, maxLen)
-            if (cached != null && cached.isNotEmpty()) {
+            val cached = cache?.readPrefixInto(key, start, target, targetOffset, maxLen) ?: 0
+            if (cached > 0) {
                 if (activeStream != null) closeActiveStream(flushCache = true)
-                cached.copyInto(target, targetOffset)
-                return cached.size
+                return cached
             }
         }
 
@@ -752,6 +814,9 @@ class RemoteVideo(
         val (active, streamToClose) = synchronized(calls) {
             closed=true
             decryptedPrefix=byteArrayOf()
+            cacheStageLen=0
+            cacheStageStart=-1L
+            cacheStageBuf=null
             val s = activeStream
             activeStream = null
             calls.toList().also { calls.clear() } to s
@@ -765,6 +830,9 @@ class RemoteVideo(
         val (active, streamToClose) = synchronized(calls) {
             closed=true
             decryptedPrefix=byteArrayOf()
+            cacheStageLen=0
+            cacheStageStart=-1L
+            cacheStageBuf=null
             val s = activeStream
             activeStream = null
             calls.toList().also { calls.clear() } to s

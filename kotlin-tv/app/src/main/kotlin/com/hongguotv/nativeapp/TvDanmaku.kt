@@ -136,10 +136,38 @@ class TvDanmaku(
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private val renderThread = HandlerThread("hongguotv-danmaku-render", Process.THREAD_PRIORITY_DISPLAY).apply {
-        start()
+    private val constrainedRam: Boolean = run {
+        val am = activity.applicationContext.getSystemService(android.app.ActivityManager::class.java)
+        val info = android.app.ActivityManager.MemoryInfo()
+        val totalMem = if (am != null) { am.getMemoryInfo(info); info.totalMem } else 0L
+        am?.isLowRamDevice == true || (totalMem in 1L..(2600L * 1024L * 1024L))
     }
-    private val renderHandler = Handler(renderThread.looper)
+    private val maxFreeSlabs = if (constrainedRam) 24 else MAX_FREE_SLABS
+    private val maxReadySlabs = if (constrainedRam) 20 else MAX_READY_SLABS
+
+    private val renderThreadLock = Any()
+    @Volatile private var renderThread: HandlerThread? = null
+    @Volatile private var renderHandler: Handler? = null
+
+    private fun ensureRenderHandler(): Handler? {
+        if (destroyed) return null
+        renderHandler?.let { return it }
+        synchronized(renderThreadLock) {
+            if (destroyed) return null
+            renderHandler?.let { return it }
+            val thread = HandlerThread("hongguotv-danmaku-render", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+            val handler = Handler(thread.looper)
+            renderThread = thread
+            renderHandler = handler
+            return handler
+        }
+    }
+
+    private fun postRender(createIfNeeded: Boolean = false, task: () -> Unit): Boolean {
+        if (destroyed) return false
+        val h = if (createIfNeeded) ensureRenderHandler() else renderHandler
+        return h?.post(task) == true
+    }
 
     private val netWorker = Executors.newSingleThreadExecutor { r ->
         Thread({
@@ -202,9 +230,10 @@ class TvDanmaku(
         get() = prefs.getBoolean("enabled", true)
         set(value) {
             prefs.edit().putBoolean("enabled", value).apply()
+            surfaceView?.visibility = if (value) View.VISIBLE else View.GONE
             pushPlayerSample(discontinuity = true, forceRespawn = value)
+            main.removeCallbacks(tick)
             if (value && active) {
-                main.removeCallbacks(tick)
                 main.post(tick)
             }
         }
@@ -224,7 +253,7 @@ class TvDanmaku(
             key = next
         }
         pushPlayerSample(discontinuity = discontinuity, forceRespawn = false)
-        if (discontinuity) {
+        if (discontinuity && enabled) {
             main.removeCallbacks(tick)
             main.post(tick)
         }
@@ -324,15 +353,17 @@ class TvDanmaku(
 
     private fun pushPlayerSample(discontinuity: Boolean, forceRespawn: Boolean, periodic: Boolean = false) {
         if (destroyed) return
+        val isEnabled = enabled
+        if (!isEnabled && renderHandler == null) return
         val sample = capturePlayerSample(discontinuity = discontinuity, forceRespawn = forceRespawn)
-        renderHandler.post {
+        postRender(createIfNeeded = isEnabled && active) {
             engine.onPlayerSample(sample, periodic = periodic)
         }
     }
 
     private fun offerFreeSlab(slab: BitmapSlab?) {
         if (slab == null || destroyed) return
-        if (freeSlabCount.get() >= MAX_FREE_SLABS) return
+        if (freeSlabCount.get() >= maxFreeSlabs) return
         freeSlabs.offerFirst(slab)
         freeSlabCount.incrementAndGet()
     }
@@ -391,7 +422,7 @@ class TvDanmaku(
 
     private val tick = object : Runnable {
         override fun run() {
-            if (!active || destroyed) return
+            if (!active || destroyed || !enabled) return
             val next = identity()
             if (next != key) {
                 reset()
@@ -427,10 +458,12 @@ class TvDanmaku(
             }
             (old.parent as? ViewGroup)?.removeView(old)
         }
-        val view = DanmakuSurfaceView()
+        val view = DanmakuSurfaceView().apply {
+            visibility = if (enabled) View.VISIBLE else View.GONE
+        }
         surfaceView = view
         root.addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        dispatchOverlayRowsToRenderThread(incremental = false, forceRespawn = true)
+        if (enabled) dispatchOverlayRowsToRenderThread(incremental = false, forceRespawn = true)
     }
 
     fun dismissSettings() {
@@ -445,12 +478,13 @@ class TvDanmaku(
         main.removeCallbacks(tick)
         if (value) {
             refreshDisplayVsyncPeriod()
+            surfaceView?.visibility = if (enabled) View.VISIBLE else View.GONE
             pushPlayerSample(discontinuity = true, forceRespawn = false)
-            main.post(tick)
+            if (enabled) main.post(tick)
         } else {
             dismissSettings()
             reset()
-            renderHandler.post { engine.onClear() }
+            postRender(createIfNeeded = false) { engine.onClear() }
         }
     }
 
@@ -469,7 +503,7 @@ class TvDanmaku(
         pageItems.clear()
         key = null
         if (!destroyed) {
-            renderHandler.post { engine.onClear() }
+            postRender(createIfNeeded = false) { engine.onClear() }
         }
     }
 
@@ -482,8 +516,14 @@ class TvDanmaku(
             surfaceValid = false
             currentHolder = null
         }
-        renderHandler.removeCallbacksAndMessages(null)
-        renderThread.quitSafely()
+        val h: Handler?
+        val t: HandlerThread?
+        synchronized(renderThreadLock) {
+            h = renderHandler; renderHandler = null
+            t = renderThread; renderThread = null
+        }
+        h?.removeCallbacksAndMessages(null)
+        t?.quitSafely()
         freeSlabs.clear()
         freeSlabCount.set(0)
         netWorker.shutdownNow()
@@ -500,11 +540,13 @@ class TvDanmaku(
 
     private fun dispatchOverlayRowsToRenderThread(incremental: Boolean, forceRespawn: Boolean = false) {
         if (destroyed) return
+        val isEnabled = enabled
+        if (!isEnabled && renderHandler == null) return
         val ticket = generation
         val items = snapshotCombinedItems()
         val ranges = pageRanges.values.toList()
         val sample = capturePlayerSample(discontinuity = forceRespawn, forceRespawn = forceRespawn)
-        renderHandler.post {
+        postRender(createIfNeeded = isEnabled) {
             engine.onItemsSubmitted(ticket, items, ranges, incremental = incremental, forceRespawn = forceRespawn, latestSample = sample)
         }
     }
@@ -633,20 +675,20 @@ class TvDanmaku(
                     }
                 }
                 if (which == 7) {
-                    if (active) {
+                    if (active && enabled) {
                         main.removeCallbacks(tick)
                         main.post(tick)
                     }
                 } else if (!(which == 0 && !enabled)) {
                     val sv = surfaceView
-                    if (sv != null && sv.width > 0 && sv.height > 0 && !destroyed) {
+                    if (sv != null && sv.width > 0 && sv.height > 0 && !destroyed && enabled) {
                         val nextStyle = buildStyleConfig(sv.width, sv.height)
                         val sample = capturePlayerSample(discontinuity = true, forceRespawn = true)
                         val items = snapshotCombinedItems()
                         val ranges = pageRanges.values.toList()
                         val ticket = generation
                         if (nextStyle != null) {
-                            renderHandler.post {
+                            postRender(createIfNeeded = true) {
                                 engine.onStyleChanged(ticket, nextStyle, items, ranges, sample)
                             }
                         }
@@ -711,7 +753,7 @@ class TvDanmaku(
             val items = snapshotCombinedItems()
             val ranges = pageRanges.values.toList()
             val ticket = generation
-            renderHandler.post {
+            postRender(createIfNeeded = enabled) {
                 engine.onSurfaceSizeChanged(ticket, nextStyle, items, ranges, sample)
             }
         }
@@ -725,7 +767,7 @@ class TvDanmaku(
                 }
             }
             if (!destroyed) {
-                renderHandler.post { engine.onSurfaceLost() }
+                postRender(createIfNeeded = false) { engine.onSurfaceLost() }
             }
         }
     }
@@ -786,6 +828,19 @@ class TvDanmaku(
             }
         }
 
+        private var sleepWallMs = 0L
+        private var wakeLoopPosted = false
+        private val wakeLoopRunnable = Runnable {
+            wakeLoopPosted = false
+            if (destroyed || !activeState || !enabledState || !playing) return@Runnable
+            if (sleepWallMs != 0L) {
+                val nowWall = SystemClock.elapsedRealtime()
+                renderClockMs += (nowWall - sleepWallMs).coerceIn(0L, 5_000L) * playbackSpeed
+                sleepWallMs = nowWall
+            }
+            if (nextSpawnIndex < scheduled.size) startLoop()
+        }
+
         init {
             repeat(POOL_SIZE) { idleBullets.addLast(ActiveBullet()) }
         }
@@ -796,7 +851,26 @@ class TvDanmaku(
         private fun cancelBufferPause() {
             if (bufferPausePending) {
                 bufferPausePending = false
-                renderHandler.removeCallbacks(bufferPauseRunnable)
+                renderHandler?.removeCallbacks(bufferPauseRunnable)
+            }
+        }
+
+        private fun cancelWakeLoop() {
+            if (wakeLoopPosted) {
+                wakeLoopPosted = false
+                renderHandler?.removeCallbacks(wakeLoopRunnable)
+            }
+        }
+
+        private fun scheduleWakeForNextBullet() {
+            cancelWakeLoop()
+            if (destroyed || !activeState || !enabledState || !playing) return
+            if (nextSpawnIndex >= scheduled.size) return
+            val nextStartMs = scheduled[nextSpawnIndex].startMs.toDouble()
+            val deltaMediaMs = (nextStartMs - renderClockMs).coerceAtLeast(0.0)
+            val delayRealMs = (deltaMediaMs / playbackSpeed.coerceAtLeast(0.25)).toLong().coerceIn(16L, 2_000L)
+            if (renderHandler?.postDelayed(wakeLoopRunnable, delayRealMs) == true) {
+                wakeLoopPosted = true
             }
         }
 
@@ -832,7 +906,12 @@ class TvDanmaku(
 
         private fun releaseSlabsAfterDraw(slabs: List<BitmapSlab>) {
             if (slabs.isEmpty() || destroyed) return
-            renderHandler.postDelayed({
+            val h = renderHandler
+            if (h == null) {
+                for (i in slabs.indices) offerFreeSlab(slabs[i])
+                return
+            }
+            h.postDelayed({
                 for (i in slabs.indices) offerFreeSlab(slabs[i])
             }, 34L)
         }
@@ -851,6 +930,7 @@ class TvDanmaku(
             clockInitialized = false
             renderClockMs = 0.0
             targetDriftMs = 0.0
+            sleepWallMs = 0L
             clearSurfaceIfDirty()
             releaseSlabsAfterDraw(released)
         }
@@ -985,22 +1065,28 @@ class TvDanmaku(
                     i++
                 }
                 if (destroyed) return@submit
-                renderHandler.post {
+                val posted = postRender(createIfNeeded = false) {
                     if (ticket != generation || rev != scheduleRevision || curStyle.generation != style?.generation) {
                         for (item in rasterized) offerFreeSlab(item.slab)
-                        return@post
+                        return@postRender
                     }
                     storeRasterizedBatch(rasterized)
                     val hadScheduled = scheduled.isNotEmpty()
                     scheduled = assigned
-                    if (!activeState || !enabledState) return@post
+                    if (!activeState || !enabledState) return@postRender
                     if (forceRespawn || !clockInitialized || ((!hadScheduled || awaitingWindowFill) && activeBullets.isEmpty())) {
                         val s = lastSample ?: latestSample
                         onPlayerSample(s.copy(discontinuity = true, forceRespawn = true), periodic = false)
                     } else {
                         nextSpawnIndex = DanmakuLayout.firstStartingAfter(scheduled, renderClockMs.toLong() - 40L)
-                        if (playing && !loopPosted) startLoop()
+                        if (playing && !loopPosted) {
+                            cancelWakeLoop()
+                            startLoop()
+                        }
                     }
+                }
+                if (!posted) {
+                    for (item in rasterized) offerFreeSlab(item.slab)
                 }
             }
         }
@@ -1015,7 +1101,7 @@ class TvDanmaku(
                     readySlabs[item.key] = item.slab
                 }
             }
-            while (readySlabs.size > MAX_READY_SLABS) {
+            while (readySlabs.size > maxReadySlabs) {
                 val eldestKey = readySlabs.keys.first()
                 offerFreeSlab(readySlabs.remove(eldestKey))
             }
@@ -1032,7 +1118,7 @@ class TvDanmaku(
             while (i < scheduled.size) {
                 val b = scheduled[i]
                 if (b.startMs > until) break
-                if (b.key !in activeKeys && !readySlabs.containsKey(b.key) && inflightRasterKeys.size < MAX_READY_SLABS) {
+                if (b.key !in activeKeys && !readySlabs.containsKey(b.key) && inflightRasterKeys.size < maxReadySlabs) {
                     if (inflightRasterKeys.add(b.key)) {
                         if (candidates == null) candidates = ArrayList(12)
                         candidates.add(b)
@@ -1061,11 +1147,11 @@ class TvDanmaku(
                     } catch (_: Throwable) {
                     } finally {
                         if (!destroyed) {
-                            posted = renderHandler.post {
+                            posted = postRender(createIfNeeded = false) {
                                 for (j in batchToWarm.indices) inflightRasterKeys.remove(batchToWarm[j].key)
                                 if (!activeState || ticket != generation || curStyle.generation != style?.generation) {
                                     for (item in out) offerFreeSlab(item.slab)
-                                    return@post
+                                    return@postRender
                                 }
                                 storeRasterizedBatch(out)
                             }
@@ -1121,7 +1207,14 @@ class TvDanmaku(
             }
 
             val drift = pos - renderClockMs
-            if (drift > DRIFT_SNAP_FUTURE_ONLY_MS) {
+            if (!loopPosted) {
+                renderClockMs = pos
+                targetDriftMs = 0.0
+                sleepWallMs = SystemClock.elapsedRealtime()
+                while (nextSpawnIndex < scheduled.size && scheduled[nextSpawnIndex].endMs <= pos + 80L) {
+                    nextSpawnIndex++
+                }
+            } else if (drift > DRIFT_SNAP_FUTURE_ONLY_MS) {
                 renderClockMs = pos
                 targetDriftMs = 0.0
                 nextSpawnIndex = DanmakuLayout.firstStartingAfter(scheduled, pos.toLong())
@@ -1152,13 +1245,15 @@ class TvDanmaku(
                 cancelBufferPause()
                 if (!playing) {
                     playing = true
-                    startLoop()
-                } else if (!loopPosted) {
-                    startLoop()
+                }
+                if (!loopPosted) {
+                    val hasDueNow = activeBullets.isNotEmpty() || surfaceDirtyWithPixels ||
+                        (nextSpawnIndex < scheduled.size && scheduled[nextSpawnIndex].startMs <= renderClockMs + 16.0)
+                    if (hasDueNow) startLoop() else scheduleWakeForNextBullet()
                 }
             } else if (playing && !bufferPausePending) {
                 bufferPausePending = true
-                renderHandler.postDelayed(bufferPauseRunnable, BUFFER_PAUSE_DEBOUNCE_MS)
+                renderHandler?.postDelayed(bufferPauseRunnable, BUFFER_PAUSE_DEBOUNCE_MS)
             }
         }
 
@@ -1211,6 +1306,8 @@ class TvDanmaku(
         }
 
         private fun startLoop() {
+            cancelWakeLoop()
+            sleepWallMs = 0L
             if (loopPosted || destroyed) return
             loopPosted = true
             lastFrameNanos = 0L
@@ -1218,6 +1315,7 @@ class TvDanmaku(
         }
 
         private fun stopLoop() {
+            cancelWakeLoop()
             if (!loopPosted) return
             loopPosted = false
             lastFrameNanos = 0L
@@ -1292,6 +1390,13 @@ class TvDanmaku(
                 drawCurrentFrame()
             }
             exitedSlabs?.let(::releaseSlabsAfterDraw)
+
+            if (activeBullets.isEmpty() && !surfaceDirtyWithPixels) {
+                sleepWallMs = SystemClock.elapsedRealtime()
+                stopLoop()
+                scheduleWakeForNextBullet()
+                return
+            }
 
             ensureChoreographer().postFrameCallback(this)
         }

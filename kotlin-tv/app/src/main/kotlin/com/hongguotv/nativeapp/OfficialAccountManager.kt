@@ -66,7 +66,7 @@ class OfficialAccountManager(
 
     private companion object {
         // A replacement Activity waits behind the previous Activity's last queued commit.
-        val disk = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-account-store") }
+        val disk = Executors.newSingleThreadExecutor(TvStyle.bgThreadFactory("hongguotv-account-store"))
     }
     private val app = context.applicationContext
     private val vault = AccountVault(app)
@@ -74,13 +74,16 @@ class OfficialAccountManager(
     private val favPrefs = app.getSharedPreferences("official-favorites-v1", Context.MODE_PRIVATE)
     private val passportPrefs = app.getSharedPreferences("official-passport-v1", Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-account-sync") }
-    private val qrWorker = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-account-qr") }
-    private val phoneWorker = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-account-phone") }
+    private val worker = Executors.newSingleThreadExecutor(TvStyle.bgThreadFactory("hongguotv-account-sync"))
+    private val qrWorker = Executors.newSingleThreadExecutor(TvStyle.bgThreadFactory("hongguotv-account-qr"))
+    private val phoneWorker = Executors.newSingleThreadExecutor(TvStyle.bgThreadFactory("hongguotv-account-phone"))
     private val lock = Any()
     private var session: AccountSession? = null
     private var history: CloudHistoryState? = null
     private var favorites: CloudFavoritesState? = null
+    @Volatile private var signedInSnapshot = false
+    @Volatile private var favoriteFoldersSnapshot: Map<String, String> = emptyMap()
+    @Volatile var deferPeriodicSync = false
     private var generation = 0L
     private var historyRevision = 0L
     private var favoritesRevision = 0L
@@ -102,9 +105,26 @@ class OfficialAccountManager(
     private val periodic = object : Runnable {
         override fun run() {
             if (synchronized(lock) { closed }) return
-            requestSync()
+            if (!deferPeriodicSync) requestSync()
             main.postDelayed(this, 90_000)
         }
+    }
+
+    private fun refreshFavoriteFoldersSnapshotLocked() {
+        signedInSnapshot = session != null
+        val favState = if (signedInSnapshot) favorites else null
+        if (favState == null) {
+            favoriteFoldersSnapshot = emptyMap()
+            return
+        }
+        val list = favState.series()
+        val map = HashMap<String, String>(list.size * 2)
+        for (i in list.indices) {
+            val id = list[i].id
+            val folder = favState.folderOf(id)
+            if (folder.isNotEmpty()) map[id] = folder
+        }
+        favoriteFoldersSnapshot = map
     }
 
     private fun key(uid: String): String {
@@ -136,9 +156,8 @@ class OfficialAccountManager(
     fun favoritesForFolder(folder: String?): List<Series> = synchronized(lock) {
         favorites?.seriesForFolder(folder) ?: emptyList()
     }
-    fun favoriteFolder(seriesId: String): String = synchronized(lock) {
-        if (session == null) "" else favorites?.folderOf(seriesId).orEmpty()
-    }
+    fun favoriteFolder(seriesId: String): String =
+        if (!signedInSnapshot) "" else favoriteFoldersSnapshot[seriesId].orEmpty()
 
     fun restore(done: () -> Unit) {
         disk.execute {
@@ -153,6 +172,7 @@ class OfficialAccountManager(
                 loaded.onSuccess { (account, state, favState) ->
                     synchronized(lock) {
                         session = account; history = state; favorites = favState; generation++; historyRevision++; favoritesRevision++
+                        refreshFavoriteFoldersSnapshotLocked()
                         message = if (account == null) "未登录" else "正在核验账号并同步"
                     }
                     if (state != null && favState != null) {
@@ -261,7 +281,7 @@ class OfficialAccountManager(
     override fun setFavorite(series: Series, add: Boolean) {
         val updated = synchronized(lock) {
             val state = favorites ?: return
-            if (!state.setFavorite(series, add)) false else { favoritesRevision++; true }
+            if (!state.setFavorite(series, add)) false else { favoritesRevision++; refreshFavoriteFoldersSnapshotLocked(); true }
         }
         if (updated) persistAsync(sync = true, prompt = true, includeFavorites = true)
     }
@@ -272,7 +292,7 @@ class OfficialAccountManager(
         var favMerged = 0
         val expected = synchronized(lock) {
             historyMerged = history?.importLocal(guestHistory)?.also { if (it > 0) historyRevision++ } ?: 0
-            favMerged = favorites?.importLocal(guestFavs)?.also { if (it > 0) favoritesRevision++ } ?: 0
+            favMerged = favorites?.importLocal(guestFavs)?.also { if (it > 0) { favoritesRevision++; refreshFavoriteFoldersSnapshotLocked() } } ?: 0
             generation
         }
         if (historyMerged > 0) publishHistory(expected)
@@ -360,6 +380,7 @@ class OfficialAccountManager(
                         synchronized(lock) {
                             if (closed || generation != expected) throw java.io.IOException("账号已切换")
                             favorites!!.replaceRemote(remoteFavorites); favoritesRevision++
+                            refreshFavoriteFoldersSnapshotLocked()
                         }
                         stage = "本机收藏保存"
                         persistBlocking(expected)
@@ -468,6 +489,7 @@ class OfficialAccountManager(
                                                 vault.save(account)
                                                 session = account; history = state; favorites = favState
                                                 generation++; historyRevision++; favoritesRevision++; qrScope = null
+                                                refreshFavoriteFoldersSnapshotLocked()
                                                 message = "正在同步收藏与观看记录"
                                             }
                                         }.isSuccess
@@ -617,6 +639,7 @@ class OfficialAccountManager(
                                 vault.save(account)
                                 session = account; history = state; favorites = favState
                                 generation++; historyRevision++; favoritesRevision++; phoneScope = null; phoneClient = null
+                                refreshFavoriteFoldersSnapshotLocked()
                                 message = "正在同步收藏与观看记录"
                             }
                         }.isSuccess
@@ -696,7 +719,7 @@ class OfficialAccountManager(
                         closing = false
                         if (ok) {
                             session = null; history = null; favorites = null
-                            historyRevision++; favoritesRevision++; message = "未登录"
+                            historyRevision++; favoritesRevision++; refreshFavoriteFoldersSnapshotLocked(); message = "未登录"
                         } else {
                             message = "退出未完成，请重试"
                             val hasPending = !(history?.pending().isNullOrEmpty() && favorites?.pending().isNullOrEmpty())

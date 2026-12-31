@@ -100,10 +100,20 @@ class ArtworkLoader(context: Context) {
     }
 
     private val main = Handler(Looper.getMainLooper())
+    private val totalMemBytes: Long = run {
+        val am = context.applicationContext.getSystemService(ActivityManager::class.java)
+        val info = ActivityManager.MemoryInfo()
+        if (am != null) { am.getMemoryInfo(info); info.totalMem } else 0L
+    }
     private val lowRam = context.applicationContext.getSystemService(ActivityManager::class.java)?.isLowRamDevice == true
     internal val isLowRam: Boolean get() = lowRam
-    private val cacheBytes = if (lowRam) 6 * 1024 * 1024
-    else ((Runtime.getRuntime().maxMemory() / 12L).coerceIn(12L * 1024 * 1024, 24L * 1024 * 1024)).toInt()
+    internal val isConstrainedRam: Boolean get() = lowRam || (totalMemBytes in 1L..(2600L * 1024 * 1024))
+    private val cacheBytes = when {
+        lowRam -> 6 * 1024 * 1024
+        totalMemBytes in 1L..(2100L * 1024 * 1024) -> 8 * 1024 * 1024
+        totalMemBytes in 1L..(3200L * 1024 * 1024) -> 12 * 1024 * 1024
+        else -> ((Runtime.getRuntime().maxMemory() / 12L).coerceIn(12L * 1024 * 1024, 24L * 1024 * 1024)).toInt()
+    }
     private val cache = object : LruCache<Key, Bitmap>(cacheBytes) {
         override fun sizeOf(key: Key, value: Bitmap) = value.allocationByteCount
     }
@@ -112,13 +122,9 @@ class ArtworkLoader(context: Context) {
     // This client owns its dispatcher and pool; cancelling artwork never cancels video or catalog calls.
     private val http = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS).callTimeout(12, TimeUnit.SECONDS).build()
-    private val workerCount = if (lowRam) 2 else 4
-    private val workers = Executors.newFixedThreadPool(workerCount) { runnable ->
-        Thread(runnable, "hongguotv-artwork").apply { priority = Thread.NORM_PRIORITY - 1 }
-    }
-    private val cancelExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "hongguotv-artwork-cancel").apply { isDaemon = true }
-    }
+    private val workerCount = if (lowRam || Runtime.getRuntime().availableProcessors() <= 4) 2 else 3
+    private val workers = Executors.newFixedThreadPool(workerCount, TvStyle.bgThreadFactory("hongguotv-artwork"))
+    private val cancelExecutor = Executors.newSingleThreadExecutor(TvStyle.bgThreadFactory("hongguotv-artwork-cancel"))
     private val signal = Object()
     private val pending = PriorityQueue<Job>(compareBy<Job> { it.priority }.thenBy { it.order })
     private val jobs = mutableMapOf<Key, Job>()
@@ -410,7 +416,7 @@ class ArtworkLoader(context: Context) {
         var sample = 1
         while (bounds.outWidth / (sample * 2) >= width && bounds.outHeight / (sample * 2) >= height) sample *= 2
         if ((bounds.outWidth / sample).toLong() * (bounds.outHeight / sample) > (if (lowRam) 2 else 4) * 1024 * 1024) return null
-        val preferredConfig = if (bounds.outMimeType == "image/jpeg") Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        val preferredConfig = if (bounds.outMimeType != "image/png") Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         val options = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = preferredConfig }
         val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
         if (job.cancelled) { decoded.recycle(); return null }

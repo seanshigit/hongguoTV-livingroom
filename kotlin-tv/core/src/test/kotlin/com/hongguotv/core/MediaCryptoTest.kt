@@ -244,4 +244,73 @@ class MediaCryptoTest {
             assertTrue("Bytes after bufferOffset+length must remain untouched", (padBefore + len until buf.size).all { buf[it] == 0x5A.toByte() })
         }
     }
+
+    @Test fun flatPrimitivePreparedMatches12000SamplesFor8ByteCencAnd16ByteIv() {
+        // 1. 12,000 samples across 2 interleaved tracks (out-of-order track offsets -> exercises primitive index sort!).
+        val perTrack = 6_000
+        val sampleLen = 32
+        val ftyp = box("ftyp", "isom0000".toByteArray())
+        fun buildTrack(startOffset: Int, stride: Int, ivSeed: Byte, auxOffset: Int): Pair<ByteArray, ByteArray> {
+            val auxData = ByteArray(perTrack * 8) { idx ->
+                val sampleIdx = idx / 8
+                val byteIdx = idx % 8
+                ((ivSeed.toInt() + sampleIdx * 7 + byteIdx * 13) and 0xFF).toByte()
+            }
+            val entry = box("encv", ByteArray(78) + box("sinf", box("frma", "hvc1".toByteArray())))
+            val stsd = box("stsd", ByteArray(4) + be32(1) + entry)
+            val stsz = box("stsz", ByteArray(4) + be32(sampleLen) + be32(perTrack))
+            val stsc = box("stsc", ByteArray(4) + be32(1) + be32(1) + be32(1) + be32(1))
+            val stcoBody = ByteBuffer.allocate(8 + perTrack * 4).apply {
+                putInt(0)
+                putInt(perTrack)
+                for (i in 0 until perTrack) putInt(startOffset + i * stride)
+            }.array()
+            val stco = box("stco", stcoBody)
+            val saiz = box("saiz", ByteArray(4) + byteArrayOf(8) + be32(perTrack))
+            val saio = box("saio", ByteArray(4) + be32(1) + be32(auxOffset))
+            val trak = box("trak", box("mdia", box("minf", box("stbl", stsd + stsz + stsc + stco + saiz + saio))))
+            return trak to auxData
+        }
+        val dataBase = 1_000_000
+        val (probeT1, aux1) = buildTrack(dataBase + sampleLen, sampleLen * 2, 0x11, 0)
+        val (probeT2, aux2) = buildTrack(dataBase, sampleLen * 2, 0x77, 0)
+        val probeHeader = ftyp + box("moov", probeT1 + probeT2 + box("free", aux1) + box("free", aux2))
+        val aux2Off = probeHeader.size - aux2.size
+        val aux1Off = aux2Off - 8 - aux1.size
+        val (t1, _) = buildTrack(dataBase + sampleLen, sampleLen * 2, 0x11, aux1Off)
+        val (t2, _) = buildTrack(dataBase, sampleLen * 2, 0x77, aux2Off)
+        val header = ftyp + box("moov", t1 + t2 + box("free", aux1) + box("free", aux2))
+
+        val prepared = MediaCrypto.prepare(header, key)
+        assertEquals(12_000, prepared.sampleCount)
+        assertEquals((dataBase + 12_000 * sampleLen).toLong(), prepared.maxSampleEnd())
+        assertEquals(12_000, prepared.samples.size)
+        // Verify sorted non-overlapping sample starts and exact AES-CTR decryption on spot samples across both tracks.
+        val refCipher = Cipher.getInstance("AES/CTR/NoPadding")
+        val secretKey = SecretKeySpec(key, "AES")
+        for (idx in listOf(0, 1, 5999, 6000, 11998, 11999)) {
+            val s = prepared.samples[idx]
+            assertEquals((dataBase + idx * sampleLen).toLong(), s.start)
+            val plainBytes = ByteArray(sampleLen) { ((idx + it * 5) and 0xFF).toByte() }
+            refCipher.init(Cipher.ENCRYPT_MODE, secretKey, IvParameterSpec(s.iv))
+            val encBytes = refCipher.doFinal(plainBytes)
+            val dec = MediaCrypto.decrypt(encBytes, s.start, key, prepared)
+            assertArrayEquals("Sample $idx mismatch", plainBytes, dec)
+        }
+
+        // 2. 16-byte non-zero low-64-bit IV with carry across 64-bit boundary via secondary constructor.
+        val carryIv = hex("0102030405060708fffffffffffffffe")
+        val payloadLen = 80
+        val plainCarry = ByteArray(payloadLen) { ((it * 29 + 3) and 0xFF).toByte() }
+        refCipher.init(Cipher.ENCRYPT_MODE, secretKey, IvParameterSpec(carryIv))
+        val encCarry = refCipher.doFinal(plainCarry)
+        val prep16 = MediaCrypto.Prepared(byteArrayOf(), listOf(MediaCrypto.Sample(100L, 100L + payloadLen, carryIv)))
+        assertArrayEquals(carryIv, prep16.samples.single().iv)
+        assertArrayEquals(plainCarry, MediaCrypto.decrypt(encCarry, 100L, key, prep16))
+        // Unaligned slice crossing the 64-bit counter wrap (block +2 wraps low 64 bits -> increments high 64 bits!).
+        assertArrayEquals(
+            plainCarry.copyOfRange(29, 73),
+            MediaCrypto.decrypt(encCarry.copyOfRange(29, 73), 129L, key, prep16),
+        )
+    }
 }

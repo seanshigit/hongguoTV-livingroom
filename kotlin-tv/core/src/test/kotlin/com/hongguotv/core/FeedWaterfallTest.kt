@@ -896,7 +896,7 @@ class FeedWaterfallTest {
     @Test
     fun prewarmQueueSaturationReclaimsRejectedTokensUnderAbortPolicy() {
         val blockFirstBatch = CountDownLatch(1)
-        val firstBatchEntered = CountDownLatch(2)
+        val firstBatchEntered = CountDownLatch(1)
         val released = AtomicBoolean(false)
         repo { request, _ ->
             if (!released.get()) {
@@ -912,17 +912,16 @@ class FeedWaterfallTest {
                 categoryHtml(page, 2, count = 24)
             }
         }.use { r ->
-            // Build > 40 distinct feed keys to overflow prewarmExecutor's 2 workers + 32 queue.
+            // Build > 40 distinct feed keys to overflow prewarmExecutor's 1 worker + 32 queue.
             val keys = buildList {
                 CatalogTaxonomy.defaultCategories(CategoryLibrary.REAL).forEach { add(FeedKeys.category(CategoryLibrary.REAL, it.slug)) }
                 CatalogTaxonomy.defaultCategories(CategoryLibrary.COMIC).forEach { add(FeedKeys.category(CategoryLibrary.COMIC, it.slug)) }
             }
             assertTrue(keys.size >= 45)
-            // Submit first 2 to occupy both prewarm workers, then saturate queue with the rest.
+            // Submit first key to occupy the single prewarm worker, then saturate queue with the rest.
             r.prefetchFeed(keys[0])
-            r.prefetchFeed(keys[1])
             assertTrue(firstBatchEntered.await(3, TimeUnit.SECONDS))
-            for (i in 2 until keys.size) {
+            for (i in 1 until keys.size) {
                 r.prefetchFeed(keys[i])
             }
             // The last key was rejected by AbortPolicy; once queue drains, re-calling prefetchFeed(lastKey) MUST succeed!
@@ -930,7 +929,7 @@ class FeedWaterfallTest {
             released.set(true)
             blockFirstBatch.countDown()
             val drainDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (r.peekFeed(keys[30]) == null && System.nanoTime() < drainDeadline) {
+            while (r.peekFeed(keys[25]) == null && System.nanoTime() < drainDeadline) {
                 Thread.sleep(15)
             }
             r.prefetchFeed(lastKey)
@@ -1011,6 +1010,86 @@ class FeedWaterfallTest {
             releaseWorkers.countDown()
             repository.close()
             callers.shutdownNow()
+        }
+    }
+
+    @Test
+    fun pageOneOnlyPrewarmIsolationCancelPrewarmAndTrimMemory() {
+        val observedThreads = ConcurrentHashMap.newKeySet<String>()
+        val requestedPages = ConcurrentHashMap.newKeySet<String>()
+        val blockSlow = AtomicBoolean(false)
+        val slowEntered = CountDownLatch(1)
+        val slowCancelled = CountDownLatch(1)
+
+        repo { request, call ->
+            val path = request.url.encodedPath
+            val page = request.url.queryParameter("page")?.toIntOrNull() ?: 1
+            observedThreads += Thread.currentThread().name
+            requestedPages += "$path:p$page"
+            if (blockSlow.get() && path.endsWith("/comedy")) {
+                slowEntered.countDown()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (!call.isCanceled() && System.nanoTime() < deadline) {
+                    Thread.sleep(10)
+                }
+                if (call.isCanceled()) {
+                    slowCancelled.countDown()
+                    throw IOException("Canceled")
+                }
+            }
+            if (path.startsWith("/rank/")) {
+                val slug = path.removePrefix("/rank/")
+                val board = CatalogTaxonomy.rankBoards.first { it.slug == slug }
+                rankHtml(board, page, 5)
+            } else {
+                categoryHtml(page = page, totalPages = 5, count = 24)
+            }
+        }.use { r ->
+            // 1. prewarmCatalogFeeds(maxCategories=1, maxRankBoards=1) runs page 1 ONLY on prewarmExecutor (never feedExecutor).
+            r.prewarmCatalogFeeds(ContentType.SHORT, CategoryLibrary.REAL, RankGroup.ALL, maxCategories = 1, maxRankBoards = 1)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            val expectedCat = FeedKeys.category(CategoryLibrary.REAL, "romance")
+            val expectedBoard = FeedKeys.ranking(CatalogTaxonomy.boardsFor(RankGroup.ALL).first())
+            while (System.nanoTime() < deadline) {
+                if (r.peekFeed(FeedKeys.home(ContentType.COMIC)) != null &&
+                    r.peekFeed(expectedCat) != null &&
+                    r.peekFeed(expectedBoard) != null
+                ) break
+                Thread.sleep(15)
+            }
+            assertEquals(1, r.peekFeed(expectedCat)?.loadedPages)
+            assertEquals(1, r.peekFeed(expectedBoard)?.loadedPages)
+            assertNull("maxCategories=1 must not prewarm category #2", r.peekFeed(FeedKeys.category(CategoryLibrary.REAL, "period")))
+            assertNull("maxRankBoards=1 must not prewarm board #2", r.peekFeed(FeedKeys.ranking(CatalogTaxonomy.boardsFor(RankGroup.ALL)[1])))
+            assertTrue("Prewarm must fetch page 1 only", requestedPages.none { it.endsWith(":p2") })
+            assertTrue("Prewarm must run exclusively on prewarmExecutor", observedThreads.all { it.startsWith("hongguotv-prewarm-") })
+            assertEquals(0, r.activeFlightCount())
+
+            // 2. cancelPrewarm() cancels in-flight prewarm Call without closing repository; subsequent prewarm works cleanly.
+            blockSlow.set(true)
+            r.prefetchFeed(FeedKeys.category(CategoryLibrary.REAL, "comedy"))
+            assertTrue(slowEntered.await(3, TimeUnit.SECONDS))
+            r.cancelPrewarm()
+            assertTrue("cancelPrewarm() must cancel in-flight prewarm OkHttp Call", slowCancelled.await(3, TimeUnit.SECONDS))
+            blockSlow.set(false)
+            r.prefetchFeed(FeedKeys.category(CategoryLibrary.REAL, "action"))
+            val afterCancelDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (r.peekFeed(FeedKeys.category(CategoryLibrary.REAL, "action")) == null && System.nanoTime() < afterCancelDeadline) {
+                Thread.sleep(15)
+            }
+            assertNotNull("Repository must remain usable after cancelPrewarm()", r.peekFeed(FeedKeys.category(CategoryLibrary.REAL, "action")))
+
+            // 3. trimMemory() trims feedCache to <= 8 MRU entries and clears sliceCache.
+            val slugs = CatalogTaxonomy.defaultCategories(CategoryLibrary.REAL).take(12).map { it.slug }
+            for (slug in slugs) {
+                r.loadWaterfallInitial(FeedKeys.category(CategoryLibrary.REAL, slug))
+            }
+            r.trimMemory()
+            val surviving = slugs.count { r.peekFeed(FeedKeys.category(CategoryLibrary.REAL, it)) != null }
+            assertEquals("trimMemory() must keep at most 8 MRU feed snapshots", 8, surviving)
+            assertNull("Oldest feed must be evicted by trimMemory()", r.peekFeed(FeedKeys.category(CategoryLibrary.REAL, slugs.first())))
+            assertNotNull("Most recent feed must survive trimMemory()", r.peekFeed(FeedKeys.category(CategoryLibrary.REAL, slugs.last())))
+            assertFalse("sliceCache must be cleared by trimMemory()", r.hasPrefetchedSlice(FeedKeys.category(CategoryLibrary.REAL, slugs.last()), 3))
         }
     }
 }

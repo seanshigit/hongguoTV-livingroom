@@ -212,5 +212,44 @@ class WaterfallFlowAuditTest {
                 artworkSrc.contains("prepareToDraw()") &&
                 homeSrc.contains("lastActiveChannelSig"),
         )
+        val danmakuSrc = readSource("TvDanmaku.kt")
+        val accountSrc = readSource("OfficialAccountManager.kt")
+        val libSrc = readSource("Library.kt")
+        val styleSrc = readSource("TvStyle.kt")
+        val toolsSrc = readSource("TvTools.kt")
+        val manifestSrc = File(appDir(), "src/main/AndroidManifest.xml").readText()
+        assertTrue(
+            "Zero-relayout TV focus: FixedSizeImageView, Canvas ChipRowView, no clipToOutline on grid/thumb, no focus setTypeface toggles, and no-op applyFocusElevation",
+            homeSrc.contains("internal class FixedSizeImageView(") &&
+                homeSrc.contains("internal class ChipRowView(") &&
+                homeSrc.contains("val fixedHeightPx: Int") &&
+                !homeSrc.contains("clipToOutline = true") &&
+                !homeSrc.contains("TvStyle.applyFocusElevation(this, f); paintChannels()") &&
+                !homeSrc.contains("v.setTypeface(null,") &&
+                waterfallSrc.contains("FixedSizeImageView(ctx, fixedBounds = true)") &&
+                !waterfallSrc.contains("clipToOutline = true") &&
+                waterfallSrc.contains("if (holder.image.drawable == null)") &&
+                waterfallSrc.contains("setItemViewCacheSize(4)") &&
+                !toolsSrc.contains("btn.setTypeface(null,") &&
+                !styleSrc.contains("view.elevation = if (focused)"),
+        )
+        assertTrue(
+            "Lock-free selectionStatus, O(1) Library.favorite, RGB_565 opaque covers, largeHeap, background thread priorities, and DanmakuSurfaceView GONE + lazy renderThread + Choreographer idle sleep",
+            accountSrc.contains("@Volatile private var favoriteFoldersSnapshot") &&
+                accountSrc.contains("@Volatile var deferPeriodicSync") &&
+                libSrc.contains("private var accountFavoriteIds: HashSet<String>? = null") &&
+                !mainSrc.contains("if(account.status().signedIn) account.favoriteFolder") &&
+                artworkSrc.contains("""bounds.outMimeType != "image/png""") &&
+                artworkSrc.contains("Bitmap.Config.RGB_565") &&
+                manifestSrc.contains("""android:largeHeap="true"""") &&
+                styleSrc.contains("Process.THREAD_PRIORITY_BACKGROUND") &&
+                danmakuSrc.contains("visibility = if (enabled) View.VISIBLE else View.GONE") &&
+                danmakuSrc.contains("ensureRenderHandler()") &&
+                danmakuSrc.contains("scheduleWakeForNextBullet()") &&
+                danmakuSrc.contains("private var sleepWallMs = 0L") &&
+                danmakuSrc.contains("scheduled[nextSpawnIndex].endMs <= pos + 80L") &&
+                !danmakuSrc.contains("DanmakuLayout.firstStartingAfter(scheduled, pos.toLong() - 40L)") &&
+                waterfallSrc.contains("submitGen == gen"),
+        )
     }
 }

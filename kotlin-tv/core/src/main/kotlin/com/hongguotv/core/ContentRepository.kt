@@ -85,13 +85,13 @@ class ContentRepository(
     private val signer = Signer()
     private val playbackSigner = PlaybackV5Signer(clock)
     private val site = "https://hongguoduanju.com"
-    private val feedCache = FeedCache(clock = clock)
-    private val sliceCache = TimedSliceCache(clock = clock)
+    private val feedCache = FeedCache(clock = clock, capacity = 32)
+    private val sliceCache = TimedSliceCache(clock = clock, capacity = 16)
     private val threadCounter = AtomicInteger(1)
     @Volatile private var closed = false
     private val prewarmScopeLock = Any()
     @Volatile private var catalogPrewarmScope = RequestScope()
-    private val slicePrefetchScope = RequestScope()
+    @Volatile private var slicePrefetchScope = RequestScope()
     private val pendingPrefetches = ConcurrentHashMap<String, RequestScope>()
 
     private fun daemonFactory(prefix: String, priority: Int): ThreadFactory = ThreadFactory { runnable ->
@@ -106,14 +106,14 @@ class ContentRepository(
             4, 4,
             30L, TimeUnit.SECONDS,
             LinkedBlockingQueue(),
-            daemonFactory("hongguotv-feed", Thread.NORM_PRIORITY),
+            daemonFactory("hongguotv-feed", Thread.NORM_PRIORITY - 1),
         ).apply { allowCoreThreadTimeOut(true) }
     }
     private val feedExecutor: ExecutorService get() = feedExecutorLazy.value
 
     private val prewarmExecutorLazy = lazy {
         ThreadPoolExecutor(
-            2, 2,
+            1, 1,
             30L, TimeUnit.SECONDS,
             LinkedBlockingQueue(32),
             daemonFactory("hongguotv-prewarm", Thread.MIN_PRIORITY),
@@ -130,18 +130,36 @@ class ContentRepository(
     private val singleFlightLazy = lazy { SingleFlight(feedExecutor, cancelExecutor) }
     private val singleFlight: SingleFlight get() = singleFlightLazy.value
 
-    override fun close() {
-        closed = true
-        val prevCatalogScope = synchronized(prewarmScopeLock) {
-            catalogPrewarmScope.also { catalogPrewarmScope = RequestScope() }
+    fun cancelPrewarm() {
+        val (prevCatalogScope, prevSliceScope) = synchronized(prewarmScopeLock) {
+            val prevCatalog = catalogPrewarmScope
+            val prevSlice = slicePrefetchScope
+            catalogPrewarmScope = RequestScope()
+            slicePrefetchScope = RequestScope()
+            prevCatalog to prevSlice
         }
         if (cancelExecutorLazy.isInitialized()) {
             prevCatalogScope.cancelAsync(cancelExecutor)
-            slicePrefetchScope.cancelAsync(cancelExecutor)
+            prevSliceScope.cancelAsync(cancelExecutor)
         } else {
             prevCatalogScope.cancel()
-            slicePrefetchScope.cancel()
+            prevSliceScope.cancel()
         }
+        pendingPrefetches.clear()
+    }
+
+    fun trimMemory() {
+        sliceCache.clear()
+        titleCatalogs.clear()
+        synchronized(relatedCache) { relatedCache.clear() }
+        synchronized(seriesSeasonsCache) { seriesSeasonsCache.clear() }
+        synchronized(detailCache) { detailCache.clear() }
+        feedCache.trimToSize(8)
+    }
+
+    override fun close() {
+        closed = true
+        cancelPrewarm()
         if (singleFlightLazy.isInitialized()) singleFlight.cancelAll()
         if (prewarmExecutorLazy.isInitialized()) prewarmExecutor.shutdownNow()
         if (feedExecutorLazy.isInitialized()) feedExecutor.shutdownNow()
@@ -175,7 +193,7 @@ class ContentRepository(
         var notice=""
         var complete=false
     }
-    private val titleCatalogs=mutableMapOf<ContentType,TitleCatalog>()
+    private val titleCatalogs=ConcurrentHashMap<ContentType,TitleCatalog>()
     private val categorySlugs=java.util.concurrent.ConcurrentHashMap<ContentType,List<String>>()
     private val categoryCatalog=java.util.concurrent.ConcurrentHashMap<CategoryLibrary,List<CatalogCategory>>()
     private val relatedCache=linkedMapOf<String,Pair<Long,List<RelatedWork>>>()
@@ -203,7 +221,7 @@ class ContentRepository(
                 if(bytes.size > maxBytes) throw IOException("内容响应过大")
                 String(bytes,Charsets.UTF_8)
             } else {
-                val out=DirectByteArrayOutputStream(32*1024); val input=body.byteStream(); val buffer=ByteArray(8192)
+                val out=DirectByteArrayOutputStream(128*1024); val input=body.byteStream(); val buffer=ByteArray(8192)
                 while(out.size()<=maxBytes) { val n=input.read(buffer,0,minOf(buffer.size,maxBytes+1-out.size())); if(n<0) break; out.write(buffer,0,n) }
                 if(out.size() > maxBytes) throw IOException("内容响应过大")
                 out.toUtf8String()
@@ -682,7 +700,7 @@ class ContentRepository(
 
     private fun prefetchFeedWithScope(key: String, scope: RequestScope) {
         if (closed) return
-        if (runCatching { FeedKeys.parse(key) }.isFailure) return
+        val parsed = runCatching { FeedKeys.parse(key) }.getOrNull() ?: return
         if (feedCache.get(key) != null) return
         val token = "feed:$key"
         val prev = pendingPrefetches.putIfAbsent(token, scope)
@@ -694,8 +712,27 @@ class ContentRepository(
             prewarmExecutor.execute {
                 try {
                     if (!closed && feedCache.get(key) == null) {
-                        scope.run {
-                            loadWaterfallInitialInternal(key, force = false, scheduleNextPrefetch = false)
+                        val startGen = feedCache.generationOf(key)
+                        val p1 = scope.run { fetchRawPage(parsed, 1) }
+                        val seenIds = HashSet<String>(maxOf(32, p1.items.size * 2))
+                        val items = ArrayList<Series>(p1.items.size)
+                        for (item in p1.items) {
+                            if (seenIds.add(item.id)) items += item
+                        }
+                        val p1Total = pageTotalPages(p1)
+                        val hasMore = p1.hasMore && (p1Total == null || 1 < p1Total)
+                        val snapshot = FeedSnapshot(
+                            key = key,
+                            items = items,
+                            loadedPages = 1,
+                            totalPages = p1Total,
+                            hasMore = hasMore,
+                            ranking = p1.ranking,
+                            notice = p1.notice,
+                            updatedAt = clock(),
+                        )
+                        feedCache.updateIfGeneration(key, startGen) { existing, _ ->
+                            if (existing != null) null else snapshot to seenIds
                         }
                     }
                 } catch (_: Throwable) {
@@ -731,12 +768,9 @@ class ContentRepository(
             prewarmExecutor.execute {
                 try {
                     if (!closed && sliceCache.get(sKey) == null && feedCache.generationOf(key) == expectedGen) {
-                        scope.run {
-                            singleFlight.execute(sKey) {
-                                fetchRawPage(parsed, nextPage).also {
-                                    if (feedCache.generationOf(key) == expectedGen) sliceCache.put(sKey, it)
-                                }
-                            }
+                        val page = scope.run { fetchRawPage(parsed, nextPage) }
+                        if (!closed && feedCache.generationOf(key) == expectedGen) {
+                            sliceCache.put(sKey, page)
                         }
                     }
                 } catch (_: Throwable) {
@@ -752,13 +786,15 @@ class ContentRepository(
 
     /**
      * Low-priority cancellable background prewarm once Home settles:
-     * alternate library `home:*`, top 3 categories of [activeCategoryLib], top 3 boards of [activeRankGroup],
-     * and `playbackSession.profile(searchHttp)` (cuts cold Search latency by ~500 ms).
+     * alternate library `home:*`, top [maxCategories] of [activeCategoryLib], top [maxRankBoards] of [activeRankGroup]
+     * (page 1 only on single-threaded MIN_PRIORITY prewarmExecutor), and `playbackSession.profile(searchHttp)`.
      */
     fun prewarmCatalogFeeds(
         activeType: ContentType,
         activeCategoryLib: CategoryLibrary,
         activeRankGroup: RankGroup,
+        maxCategories: Int = 3,
+        maxRankBoards: Int = 3,
     ) {
         if (closed) return
         val newScope = RequestScope()
@@ -768,12 +804,14 @@ class ContentRepository(
         oldScope.cancelAsync(cancelExecutor)
 
         val altType = if (activeType == ContentType.COMIC) ContentType.SHORT else ContentType.COMIC
-        val keys = ArrayList<String>(7)
+        val catCount = maxCategories.coerceAtLeast(0)
+        val boardCount = maxRankBoards.coerceAtLeast(0)
+        val keys = ArrayList<String>(1 + catCount + boardCount)
         keys += FeedKeys.home(altType)
-        categories(activeCategoryLib).take(3).forEach { cat ->
+        categories(activeCategoryLib).take(catCount).forEach { cat ->
             keys += FeedKeys.category(activeCategoryLib, cat.slug)
         }
-        CatalogTaxonomy.boardsFor(activeRankGroup).take(3).forEach { board ->
+        CatalogTaxonomy.boardsFor(activeRankGroup).take(boardCount).forEach { board ->
             keys += FeedKeys.ranking(board)
         }
         for (feedKey in keys) {

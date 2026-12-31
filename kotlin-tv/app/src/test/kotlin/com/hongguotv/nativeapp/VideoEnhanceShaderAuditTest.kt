@@ -41,15 +41,17 @@ class VideoEnhanceShaderAuditTest {
         assertEquals(0, TvDeviceTier.classify(isLowRam = false, totalMemBytes = 3 * gb, glEsVersion = 0x30002, cpuCores = 4, glRenderer = "PowerVR Rogue GE8300"))
         assertEquals(0, TvDeviceTier.classify(isLowRam = false, totalMemBytes = 4 * gb, glEsVersion = 0x30000, cpuCores = 4, glRenderer = "Android Emulator SwiftShader"))
 
-        // Tier 1: >= 2GB, GLES 3.0+, >= 4 cores, non-low-end unknown or mid GPU (incl. 3GB Mali-G52) with < 4GB
+        // Tier 1: >= 2GB, GLES 3.0+, >= 4 cores, non-low-end unknown or mid GPU (incl. 3GB Mali-G52, 3GB Mali-G57, and unknown 4GB GPUs)
         assertEquals(1, TvDeviceTier.classify(isLowRam = false, totalMemBytes = 2 * gb, glEsVersion = 0x30000, cpuCores = 4, glRenderer = "Mali-G52"))
         assertEquals(1, TvDeviceTier.classify(isLowRam = false, totalMemBytes = 3 * gb, glEsVersion = 0x30002, cpuCores = 4, glRenderer = "Mali-G52"))
+        assertEquals(1, TvDeviceTier.classify(isLowRam = false, totalMemBytes = 3 * gb, glEsVersion = 0x30002, cpuCores = 4, glRenderer = "ARM Mali-G57 MC2"))
         assertEquals(1, TvDeviceTier.classify(isLowRam = false, totalMemBytes = 3 * gb, glEsVersion = 0x30000, cpuCores = 4, glRenderer = "Unknown TV GPU"))
+        assertEquals(1, TvDeviceTier.classify(isLowRam = false, totalMemBytes = 4 * gb, glEsVersion = 0x30000, cpuCores = 4, glRenderer = ""))
 
-        // Tier 2: >= 3GB + high-tier GPU, OR >= 4GB non-low-end GPU
-        assertEquals(2, TvDeviceTier.classify(isLowRam = false, totalMemBytes = 3 * gb, glEsVersion = 0x30002, cpuCores = 4, glRenderer = "ARM Mali-G57 MC2"))
+        // Tier 2: STRICTLY >= 3GB + verified flagship GPU (no blind >= 4GB promotion)
         assertEquals(2, TvDeviceTier.classify(isLowRam = false, totalMemBytes = 3 * gb, glEsVersion = 0x30002, cpuCores = 8, glRenderer = "Adreno (TM) 650"))
-        assertEquals(2, TvDeviceTier.classify(isLowRam = false, totalMemBytes = 4 * gb, glEsVersion = 0x30000, cpuCores = 4, glRenderer = ""))
+        assertEquals(2, TvDeviceTier.classify(isLowRam = false, totalMemBytes = 3 * gb, glEsVersion = 0x30002, cpuCores = 8, glRenderer = "Mali-G78"))
+        assertEquals(2, TvDeviceTier.classify(isLowRam = false, totalMemBytes = 4 * gb, glEsVersion = 0x30002, cpuCores = 8, glRenderer = "Mali-G610 MC4"))
     }
 
     @Test
@@ -80,35 +82,26 @@ class VideoEnhanceShaderAuditTest {
         assertEquals(1080 to 1920, VideoEnhance.computeUpscaleDimensions(720, 1280))
         assertEquals(1080 to 1920, VideoEnhance.computeUpscaleDimensions(1080, 1920))
 
-        // Effect chain routing + value equality across re-creations + Tier 0 CAS poolCapacity=1 vs Tier 1/2 poolCapacity=2
+        // 4K SurfaceView cap preserving aspect ratio (<= 2.07 MP / <= 1920 long edge), null for <= 1080p
+        assertEquals(1920 to 1080, VideoEnhance.computeSurfaceCapDimensions(3840, 2160))
+        assertEquals(1080 to 1920, VideoEnhance.computeSurfaceCapDimensions(1215, 2160))
+        assertEquals(1920 to 1080, VideoEnhance.computeSurfaceCapDimensions(2560, 1440))
+        assertEquals(null, VideoEnhance.computeSurfaceCapDimensions(1920, 1080))
+        assertEquals(null, VideoEnhance.computeSurfaceCapDimensions(1080, 1920))
+        assertEquals(null, VideoEnhance.computeSurfaceCapDimensions(1280, 720))
+
+        // Single DynamicEnhanceEffect routing + DynamicEnhanceController volatile hot-swap + strict ZERO-COPY OFF
         assertTrue(VideoEnhance.buildVideoEffects(VideoEnhanceMode.OFF, ContentType.SHORT, 2).isEmpty())
-        val casTier0 = VideoEnhance.buildVideoEffects(VideoEnhanceMode.CAS, ContentType.SHORT, 0)
-        val casTier2 = VideoEnhance.buildVideoEffects(VideoEnhanceMode.CAS, ContentType.SHORT, 2)
-        assertEquals(listOf(FidelityFxCasEffect::class.java), casTier0.map { it.javaClass })
-        assertEquals(1, (casTier0.single() as FidelityFxCasEffect).poolCapacity)
-        assertEquals(2, (casTier2.single() as FidelityFxCasEffect).poolCapacity)
-        assertEquals(casTier0, VideoEnhance.buildVideoEffects(VideoEnhanceMode.CAS, ContentType.SHORT, 0))
-        assertEquals(listOf(SnapdragonGsrEffect::class.java), VideoEnhance.buildVideoEffects(VideoEnhanceMode.SGSR, ContentType.SHORT, 1).map { it.javaClass })
-        assertEquals(
-            VideoEnhance.buildVideoEffects(VideoEnhanceMode.SGSR, ContentType.SHORT, 1),
-            VideoEnhance.buildVideoEffects(VideoEnhanceMode.SGSR, ContentType.SHORT, 1),
-        )
-        assertEquals(
-            listOf(FidelityFxFsrEasuEffect::class.java, FidelityFxFsrRcasEffect::class.java),
-            VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.SHORT, 2).map { it.javaClass },
-        )
-        assertEquals(
-            VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.SHORT, 2),
-            VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.SHORT, 2),
-        )
-        assertEquals(
-            listOf(Anime4kComicDeblurEffect::class.java, FidelityFxFsrRcasEffect::class.java),
-            VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.COMIC, 2).map { it.javaClass },
-        )
-        assertEquals(
-            VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.COMIC, 2),
-            VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.COMIC, 2),
-        )
+        val controller = DynamicEnhanceController(VideoEnhanceMode.CAS, ContentType.SHORT)
+        val effects = VideoEnhance.buildVideoEffects(controller, 2)
+        assertEquals(listOf(DynamicEnhanceEffect::class.java), effects.map { it.javaClass })
+        assertEquals(effects, VideoEnhance.buildVideoEffects(controller, 2))
+        controller.update(VideoEnhanceMode.ULTRA, ContentType.COMIC)
+        assertEquals(DynamicEnhanceController.State(VideoEnhanceMode.ULTRA, ContentType.COMIC), controller.current())
+        assertEquals(1, VideoEnhance.buildVideoEffects(VideoEnhanceMode.CAS, ContentType.SHORT, 0).size)
+        assertEquals(1, VideoEnhance.buildVideoEffects(VideoEnhanceMode.SGSR, ContentType.SHORT, 1).size)
+        assertEquals(1, VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.SHORT, 2).size)
+        assertEquals(1, VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.COMIC, 2).size)
     }
 
     @Test
@@ -120,7 +113,7 @@ class VideoEnhanceShaderAuditTest {
         assertTrue(es100Vert.contains("varying vec2 vTexSamplingCoord;"))
         assertTrue(es300Vert.startsWith("#version 300 es"))
         assertTrue(es300Vert.contains("in vec4 aFramePosition;"))
-        assertTrue(es300Vert.contains("out vec2 vTexSamplingCoord;"))
+        assertTrue(es300Vert.contains("out highp vec2 vTexSamplingCoord;"))
 
         data class ShaderSpec(
             val name: String,
@@ -139,16 +132,16 @@ class VideoEnhanceShaderAuditTest {
 
         for (spec in specs) {
             assertTrue("${spec.name} must start with ${spec.versionHeader}", spec.code.startsWith(spec.versionHeader))
-            assertTrue("${spec.name} must declare precision highp float", spec.code.contains("precision highp float;"))
+            assertTrue("${spec.name} must declare precision mediump float for Mali FP16 ALU", spec.code.contains("precision mediump float;"))
             assertFalse("${spec.name} must NOT use GLES 3.1 textureGather", spec.code.contains("textureGather"))
             assertTrue("${spec.name} must define void main()", spec.code.contains("void main()"))
             assertEquals("${spec.name} curly braces must be balanced", spec.code.count { it == '{' }, spec.code.count { it == '}' })
             assertEquals("${spec.name} parentheses must be balanced", spec.code.count { it == '(' }, spec.code.count { it == ')' })
             for (u in spec.requiredUniforms) {
-                assertTrue("${spec.name} must declare uniform $u", Regex("""uniform\s+\w+\s+$u\s*;""").containsMatchIn(spec.code))
+                assertTrue("${spec.name} must declare uniform $u", Regex("""uniform\s+(?:(?:highp|mediump|lowp)\s+)?\w+\s+$u\s*;""").containsMatchIn(spec.code))
             }
             if (spec.versionHeader == "#version 300 es") {
-                assertTrue("${spec.name} must declare out vec4 fragColor", spec.code.contains("out vec4 fragColor;"))
+                assertTrue("${spec.name} must declare out mediump vec4 fragColor", spec.code.contains("out mediump vec4 fragColor;"))
                 assertFalse("${spec.name} ES300 must use texture() not texture2D()", spec.code.contains("texture2D("))
             } else {
                 assertTrue("${spec.name} ES100 must write gl_FragColor", spec.code.contains("gl_FragColor"))
@@ -176,36 +169,45 @@ class VideoEnhanceShaderAuditTest {
                 notice.contains("Anime4K") &&
                 notice.contains("media3-effect"),
         )
+        val drawFrameIdx = enhanceSrc.indexOf("override fun drawFrame(")
+        val releaseIdx = enhanceSrc.indexOf("override fun release()", drawFrameIdx)
+        val drawFrameBody = enhanceSrc.substring(drawFrameIdx, releaseIdx)
         assertTrue(
-            "VideoEnhance ES 3.00 shaders must guard active GLES major version >= 3, enable API 28+ async queueing in AUTO, use double-buffered texturePoolCapacity, avoid per-frame checkGlError, and never call eglTerminate or experimentalSetEnableMediaCodecVideoRendererPrewarming",
-            enhanceSrc.contains("GlUtil.getContextMajorVersion()") &&
-                enhanceSrc.contains("if (major < 3L)") &&
-                enhanceSrc.contains("Build.VERSION.SDK_INT >= 28") &&
-                enhanceSrc.contains("texturePoolCapacity: Int = 2") &&
+            "VideoEnhance must use single DynamicEnhanceShaderProgram with shouldClearTextureBuffer()=false, raw GLES20 zero-glGetError drawFrame, API 31+ default AUTO, GLES3 guard, and EGL14.eglReleaseThread()",
+            enhanceSrc.contains("GlUtil.getContextMajorVersion() >= 3L") &&
+                enhanceSrc.contains("override fun shouldClearTextureBuffer(): Boolean = false") &&
+                enhanceSrc.contains("GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)") &&
+                enhanceSrc.contains("AUTO -> Unit") &&
                 enhanceSrc.contains("EGL14.eglReleaseThread()") &&
                 !enhanceSrc.contains("eglTerminate(") &&
-                !enhanceSrc.contains("checkGlError()") &&
+                !enhanceSrc.contains("GlProgram(") &&
+                !drawFrameBody.contains("checkGlError") &&
+                !drawFrameBody.contains("glGetError") &&
                 !enhanceSrc.contains("experimentalSetEnableMediaCodecVideoRendererPrewarming") &&
                 !mainSrc.contains("experimentalSetEnableMediaCodecVideoRendererPrewarming"),
         )
         assertTrue(
             "SGSR1 shader must use bilL reference + positive weight guard (no meanL / abs(aWY.x) edge inversion), and RCAS must include center pixel e in mn4/mx4",
-            VideoEnhance.SGSR1_FRAGMENT_ES300.contains("float bilL = lumaOf(bilinear);") &&
-                VideoEnhance.SGSR1_FRAGMENT_ES300.contains("float edgeGain = clamp(0.18 * uEdgeSharpness, 0.0, 0.36);") &&
+            VideoEnhance.SGSR1_FRAGMENT_ES300.contains("mediump float bilL = lumaOf(bilinear);") &&
+                VideoEnhance.SGSR1_FRAGMENT_ES300.contains("mediump float edgeGain = clamp(0.18 * uEdgeSharpness, 0.0, 0.36);") &&
                 VideoEnhance.SGSR1_FRAGMENT_ES300.contains("aWY.x > 0.0001 ? clamp(aWY.y / aWY.x, minL, maxL) : bilL;") &&
                 !VideoEnhance.SGSR1_FRAGMENT_ES300.contains("meanL") &&
                 !VideoEnhance.SGSR1_FRAGMENT_ES300.contains("abs(aWY.x)") &&
-                VideoEnhance.FSR1_RCAS_FRAGMENT_ES300.contains("vec3 mn4 = min(min(min(b, d), min(f, h)), e);") &&
-                VideoEnhance.FSR1_RCAS_FRAGMENT_ES300.contains("vec3 mx4 = max(max(max(b, d), max(f, h)), e);"),
+                VideoEnhance.FSR1_RCAS_FRAGMENT_ES300.contains("mediump vec3 mn4 = min(min(min(b, d), min(f, h)), e);") &&
+                VideoEnhance.FSR1_RCAS_FRAGMENT_ES300.contains("mediump vec3 mx4 = max(max(max(b, d), max(f, h)), e);"),
         )
         assertFalse(
             "CRITICAL ZERO-COPY OFF RULE: MainActivity must NEVER call setVideoEffects(emptyList())",
             mainSrc.contains("setVideoEffects(emptyList())"),
         )
         assertTrue(
-            "MainActivity must guard setVideoEffects on activeEnhance != OFF, rebuild with generation++ / MediaSession / Danmaku / HUD sync, classify contentType per tab, handle 7000/7001 effect fallback, 2nd-stage software fallback, and dropped-frame watchdog",
+            "MainActivity must cap 4K SurfaceView before attach, reuse RemoteVideo on OFF<->ON rebuild without refetch, hot-swap ON<->ON via activeEnhanceController without setVideoEffects, enforce 3s watchdog grace, handle 7000/7001 & 2nd-stage fallback, and restore MP4+fMP4 extractors",
             mainSrc.contains("if(activeEnhance!=VideoEnhanceMode.OFF)") &&
+                mainSrc.contains("syncEnhanceSurfaceCap(playerView,activeEnhance!=VideoEnhanceMode.OFF)") &&
                 mainSrc.contains("if(effects.isNotEmpty()) created.setVideoEffects(effects)") &&
+                mainSrc.contains("activeEnhanceController?.update(") &&
+                mainSrc.contains("reusableRemote.detachStreamForReuseAsync(io)") &&
+                mainSrc.contains("if(now<enhanceWatchdogGraceUntilMs) return") &&
                 mainSrc.contains("NavTab.CATEGORY -> if(categoryLibrary==CategoryLibrary.COMIC) ContentType.COMIC else ContentType.SHORT") &&
                 mainSrc.contains("NavTab.RANKING -> if(selectedRankBoard.group==RankGroup.COMIC) ContentType.COMIC else ContentType.SHORT") &&
                 mainSrc.contains("problem.errorCode==7000 || problem.errorCode==7001") &&

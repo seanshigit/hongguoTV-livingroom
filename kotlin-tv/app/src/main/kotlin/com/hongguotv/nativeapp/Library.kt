@@ -32,7 +32,7 @@ class Library(context: Context) {
     }
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
-    private val loader = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-library-load") }
+    private val loader = Executors.newSingleThreadExecutor(TvStyle.bgThreadFactory("hongguotv-library-load"))
     private val prefs by lazy { app.getSharedPreferences("native-library-v1", Context.MODE_PRIVATE) }
     private val homePrefs by lazy { app.getSharedPreferences("native-home-cache-v1", Context.MODE_PRIVATE) }
     private val legacyCollectionPrefs by lazy { app.getSharedPreferences("native-season-collections-v1", Context.MODE_PRIVATE) }
@@ -50,6 +50,7 @@ class Library(context: Context) {
     private var accountHistory: LibraryIndex? = null
     private var accountEvents: AccountHistoryEvents? = null
     private var accountFavorites: MutableList<Series>? = null
+    private var accountFavoriteIds: HashSet<String>? = null
     private var accountFavoriteEvents: AccountFavoriteEvents? = null
     private val accountFavoriteUpdates = mutableMapOf<String, FavoriteUpdate>()
     private val homes = mutableMapOf<ContentType, CatalogPage>()
@@ -137,13 +138,15 @@ class Library(context: Context) {
     fun useGuestHistory() { accountHistory = null; accountEvents = null }
     fun useAccountFavorites(favorites: List<Series>, events: AccountFavoriteEvents) {
         val list = favorites.distinctBy { it.id }.toMutableList()
-        val ids = list.map { it.id }.toSet()
+        val ids = HashSet<String>(list.size * 2).apply { list.forEach { add(it.id) } }
         accountFavorites = list
+        accountFavoriteIds = ids
         accountFavoriteEvents = events
         accountFavoriteUpdates.keys.retainAll(ids)
     }
     fun useGuestFavorites() {
         accountFavorites = null
+        accountFavoriteIds = null
         accountFavoriteEvents = null
         accountFavoriteUpdates.clear()
     }
@@ -173,7 +176,7 @@ class Library(context: Context) {
     fun isUsingAccountFavorites(): Boolean = accountFavorites != null
     fun favorites() = accountFavorites?.toList() ?: state().favorites()
     fun guestFavorites() = state().favorites()
-    fun favorite(id: String) = accountFavorites?.any { it.id == id } ?: state().favorite(id)
+    fun favorite(id: String) = accountFavoriteIds?.contains(id) ?: state().favorite(id)
     fun later() = state().later()
     fun queued(id: String) = state().queued(id)
     fun history(): List<WatchProgress> = historyState().history()
@@ -226,7 +229,14 @@ class Library(context: Context) {
         if (remote != null) {
             val existing = remote.indexOfFirst { it.id == series.id }
             val added = existing < 0
-            if (added) remote.add(0, series) else { remote.removeAt(existing); accountFavoriteUpdates.remove(series.id) }
+            if (added) {
+                remote.add(0, series)
+                accountFavoriteIds?.add(series.id)
+            } else {
+                remote.removeAt(existing)
+                accountFavoriteIds?.remove(series.id)
+                accountFavoriteUpdates.remove(series.id)
+            }
             accountFavoriteEvents?.setFavorite(series, added)
             return added
         }

@@ -75,6 +75,7 @@ class PosterWaterfallView(
     private var lastFocusedIndex = 0
     private var suppressFocusCallbacks = false
     private var pendingLayoutAfterSubmit = false
+    private var submitGen = 0L
 
     private val emptyView = TextView(context).apply {
         textSize = 16f
@@ -115,7 +116,7 @@ class PosterWaterfallView(
             adapter = cardAdapter
             itemAnimator = null
             setHasFixedSize(true)
-            setItemViewCacheSize(10)
+            setItemViewCacheSize(4)
             if (sharedPool != null) setRecycledViewPool(sharedPool)
             isFocusable = false
             isFocusableInTouchMode = false
@@ -169,6 +170,7 @@ class PosterWaterfallView(
         requestFocus: Boolean = false,
         emptyText: String? = null,
     ) {
+        submitGen++
         suppressFocusCallbacks = true
         items.clear()
         items.addAll(newItems)
@@ -353,7 +355,9 @@ class PosterWaterfallView(
                 val item = items[pos]
                 lastFocusedIndex = pos
                 lastFocusedKey = item.key
-                loadCover(holder.image, item.series.cover, ArtworkLoader.PRIORITY_FOCUSED, posterWidthPx, posterHeightPx)
+                if (holder.image.drawable == null) {
+                    loadCover(holder.image, item.series.cover, ArtworkLoader.PRIORITY_FOCUSED, posterWidthPx, posterHeightPx)
+                }
                 onCardFocused?.invoke(item, pos, holder.card)
                 triggerNearBottomIfNeeded(pos)
             }
@@ -385,10 +389,9 @@ class PosterWaterfallView(
             }
             val artwork = FrameLayout(ctx)
             card.addView(artwork, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, posterHeightPx))
-            val image = ImageView(ctx).apply {
+            val image = FixedSizeImageView(ctx, fixedBounds = true).apply {
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 background = TvStyle.shape(ctx, TvStyle.background, radius = TvStyle.RADIUS_SM, borderDp = 0)
-                clipToOutline = true
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
             artwork.addView(image, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -522,9 +525,8 @@ class PosterWaterfallView(
     private inner class TvGridLayoutManager(context: Context, spanCount: Int) : GridLayoutManager(context, spanCount) {
         @Deprecated("Deprecated in RecyclerView")
         override fun calculateExtraLayoutSpace(state: RecyclerView.State, extraLayoutSpace: IntArray) {
-            val extra = estimatedRowHeightPx.coerceAtLeast(dp(240))
-            extraLayoutSpace[0] = extra
-            extraLayoutSpace[1] = extra
+            extraLayoutSpace[0] = 0
+            extraLayoutSpace[1] = (estimatedRowHeightPx / 2).coerceAtLeast(dp(120))
         }
 
         override fun onInterceptFocusSearch(focused: View, direction: Int): View? {
@@ -554,7 +556,13 @@ class PosterWaterfallView(
                     } else {
                         val targetPos = pos - span
                         findViewByPosition(targetPos) ?: run {
-                            scrollToPosition(targetPos)
+                            val gen = submitGen
+                            scrollToPositionWithOffset(targetPos, 0)
+                            recyclerView.post {
+                                if (isAttachedToWindow && submitGen == gen && targetPos in items.indices) {
+                                    recyclerView.findViewHolderForAdapterPosition(targetPos)?.itemView?.requestFocus()
+                                }
+                            }
                             focused
                         }
                     }
@@ -568,7 +576,13 @@ class PosterWaterfallView(
                     } else {
                         val targetPos = minOf(pos + span, count - 1)
                         findViewByPosition(targetPos) ?: run {
-                            scrollToPosition(targetPos)
+                            val gen = submitGen
+                            scrollToPositionWithOffset(targetPos, (recyclerView.height - estimatedRowHeightPx).coerceAtLeast(0))
+                            recyclerView.post {
+                                if (isAttachedToWindow && submitGen == gen && targetPos in items.indices) {
+                                    recyclerView.findViewHolderForAdapterPosition(targetPos)?.itemView?.requestFocus()
+                                }
+                            }
                             focused
                         }
                     }
