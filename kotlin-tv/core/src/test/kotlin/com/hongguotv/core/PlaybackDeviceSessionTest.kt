@@ -351,4 +351,29 @@ class PlaybackDeviceSessionTest {
         assertEquals("703", next.values["device_id"])
         assertEquals(3, prewarmCalls.get())
     }
+
+    @Test
+    fun failedRenewalsDoNotConsumeMinuteRefreshBudgetOrCooldown() {
+        var calls = 0
+        val session = PlaybackDeviceSession(clockNanos = { 0L }) {
+            calls++
+            when (calls) {
+                1 -> DeviceRegister.Registered("101", "201")
+                in 2..7 -> throw IOException("transient failure #$calls")
+                else -> DeviceRegister.Registered("109", "209")
+            }
+        }
+        val http = OkHttpClient()
+        val initial = session.profile(http)
+        assertEquals("101", initial.values["device_id"])
+
+        // 6 consecutive failed renewals at t=0s must keep original profile without burning the 6/min budget or 5s cooldown.
+        repeat(6) {
+            assertSame(initial, session.refresh(http, initial))
+        }
+        // 7th attempt (still at t=0s) must succeed immediately!
+        val renewed = session.refresh(http, initial)
+        assertEquals("109", renewed.values["device_id"])
+        assertEquals(8, calls)
+    }
 }

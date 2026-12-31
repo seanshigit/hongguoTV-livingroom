@@ -580,4 +580,176 @@ class RemoteVideoResourceTest {
             refreshClient.dispatcher.executorService.shutdownNow()
         }
     }
+
+    @Test fun initialPreparePreservesFirst403AcrossCandidateFailureToTriggerStreamRefresh() {
+        val red = video("red")
+        var refreshes = 0
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val range = requireNotNull(request.header("Range")).removePrefix("bytes=").split('-').map(String::toInt)
+            val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("test")
+            when (request.url.encodedPath) {
+                "/expired-cand0" -> response.code(403).body(byteArrayOf().toResponseBody()).build()
+                "/broken-cand1" -> response.code(502).body(byteArrayOf().toResponseBody()).build()
+                else -> {
+                    val end = minOf(range[1], red.lastIndex)
+                    response.code(206).header("Content-Range", "bytes ${range[0]}-$end/${red.size}")
+                        .body(red.copyOfRange(range[0], end + 1).toResponseBody()).build()
+                }
+            }
+        }.build()
+        val stream = StreamInfo(
+            "https://example.test/expired-cand0",
+            null,
+            "1080P",
+            listOf(StreamCandidate("https://example.test/broken-cand1", null, "720P")),
+        )
+        RemoteVideo(
+            http,
+            stream,
+            refreshStream = {
+                refreshes++
+                StreamInfo("https://example.test/refreshed-1080", null, "1080P")
+            },
+        ).use { remote ->
+            val bytes = remote.read(0, 4096)
+            assertArrayEquals(red.copyOf(4096), bytes)
+            assertEquals("Sticky 403 from cand0 must trigger refreshStream despite cand1 502", 1, refreshes)
+            assertTrue(remote.info.url.endsWith("/refreshed-1080"))
+        }
+    }
+
+    @Test fun closeDuringPreparePreventsPrefixResurrectionAndPostCloseCacheStaging() {
+        val red = video("red")
+        val rangeEntered = CountDownLatch(1)
+        val releaseRange = CountDownLatch(1)
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val range = requireNotNull(request.header("Range")).removePrefix("bytes=").split('-').map(String::toInt)
+            rangeEntered.countDown()
+            releaseRange.await(5, TimeUnit.SECONDS)
+            val end = minOf(range[1], red.lastIndex)
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(206).message("ok")
+                .header("Content-Range", "bytes ${range[0]}-$end/${red.size}")
+                .body(red.copyOfRange(range[0], end + 1).toResponseBody()).build()
+        }.build()
+        val dir = Files.createTempDirectory("hongguotv-close-prefix-test").toFile()
+        val cache = PlaybackCache(dir, 16 * 1024 * 1024)
+        val remote = RemoteVideo(http, StreamInfo("https://example.test/red", null, "1080P"), cache, "ep:close")
+        val outcome = AtomicReference<Throwable?>()
+        val worker = Thread {
+            try {
+                remote.warm()
+            } catch (t: Throwable) {
+                outcome.set(t)
+            }
+        }
+        try {
+            worker.start()
+            assertTrue(rangeEntered.await(3, TimeUnit.SECONDS))
+            remote.close()
+            releaseRange.countDown()
+            worker.join(3_000L)
+            assertFalse(worker.isAlive)
+            assertTrue("Expected IOException when closed during warm(), got ${outcome.get()}", outcome.get() is IOException)
+            assertEquals(0L, remote.cachedPrefixEnd())
+            assertEquals(0L, cache.stats().bytes)
+        } finally {
+            releaseRange.countDown()
+            remote.close()
+            cache.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun fastBackupSwitchSkipsRetrySleepPrepareWarmRefreshOn403AndWarmAheadVerifiesBackupFingerprint() {
+        val red = video("red")
+        val blue = video("blue")
+
+        // 1. Primary 502 with backup candidate switches after 1 attempt (0 NetworkRetry sleep).
+        val hits = mutableListOf<String>()
+        val switchHttp = client(
+            bytes = { red },
+            fail = { req, _ -> req.url.encodedPath == "/primary" },
+            reads = hits,
+        )
+        val fastStream = StreamInfo(
+            "https://example.test/primary",
+            null,
+            "720P",
+            listOf(StreamCandidate("https://example.test/backup", null, "720P", codec = "h265", bitrate = 1_500_000, width = 720, height = 1280, size = red.size.toLong())),
+            codec = "h265",
+            bitrate = 1_500_000,
+        )
+        val t0 = System.nanoTime()
+        RemoteVideo(switchHttp, fastStream).use { rv ->
+            rv.prepare()
+            assertEquals("Primary must fail over after 1 attempt when backup exists", 1, hits.count { it.startsWith("/primary:") })
+            assertTrue(rv.info.url.endsWith("/backup"))
+            assertEquals("h265", rv.info.codec)
+            assertEquals(1_500_000, rv.info.bitrate)
+        }
+        val switchMs = (System.nanoTime() - t0) / 1_000_000.0
+        assertTrue("Backup CDN switch must skip multi-second NetworkRetry backoff, took ${switchMs}ms", switchMs < 300.0)
+
+        // 2. Direct prepare() and direct warm() both trigger 403 refreshStream cleanly.
+        for (useWarm in listOf(false, true)) {
+            var refreshes = 0
+            val expiredHttp = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                val range = requireNotNull(req.header("Range")).removePrefix("bytes=").split('-').map(String::toInt)
+                val resp = Response.Builder().request(req).protocol(Protocol.HTTP_1_1).message("test")
+                if (req.url.encodedPath == "/expired") {
+                    resp.code(403).body(byteArrayOf().toResponseBody()).build()
+                } else {
+                    val end = minOf(range[1], red.lastIndex)
+                    resp.code(206).header("Content-Range", "bytes ${range[0]}-$end/${red.size}")
+                        .body(red.copyOfRange(range[0], end + 1).toResponseBody()).build()
+                }
+            }.build()
+            RemoteVideo(
+                expiredHttp,
+                StreamInfo("https://example.test/expired", null, "1080P"),
+                refreshStream = {
+                    refreshes++
+                    StreamInfo("https://example.test/fresh", null, "1080P")
+                },
+            ).use { rv ->
+                if (useWarm) rv.warm() else rv.prepare()
+                assertEquals(1, refreshes)
+                assertTrue(rv.info.url.endsWith("/fresh"))
+                assertArrayEquals(red.copyOf(4096), rv.read(0, 4096))
+            }
+        }
+
+        // 3. warmAhead() skips a failing primary (502) and a different-MP4 backup (blue),
+        //    verifies fingerprint on identical-MP4 backup (red), and caches clean bytes without poisoning.
+        val dir = Files.createTempDirectory("hongguotv-warm-ahead-failover").toFile()
+        val cache = PlaybackCache(dir, 16 * 1024 * 1024)
+        try {
+            val prepHttp = client({ red })
+            val warmHttp = client(
+                bytes = { req -> if (req.url.encodedPath == "/wrong-mp4") blue else red },
+                fail = { req, _ -> req.url.encodedPath == "/primary" },
+            )
+            val stream = StreamInfo(
+                "https://example.test/primary",
+                null,
+                "720P",
+                listOf(
+                    StreamCandidate("https://example.test/wrong-mp4", null, "720P"),
+                    StreamCandidate("https://example.test/good-backup", null, "720P"),
+                ),
+            )
+            RemoteVideo(prepHttp, stream, cache, "ep:warm-failover").use { rv ->
+                rv.prepare()
+                assertTrue(rv.warmAhead(warmHttp, maxBytes = red.size.toLong(), paceMs = 0L))
+                assertEquals(red.size.toLong(), rv.cachedPrefixEnd())
+                assertArrayEquals(red.copyOfRange(300_000, 300_256), rv.read(300_000, 256))
+            }
+        } finally {
+            cache.close()
+            dir.deleteRecursively()
+        }
+    }
 }

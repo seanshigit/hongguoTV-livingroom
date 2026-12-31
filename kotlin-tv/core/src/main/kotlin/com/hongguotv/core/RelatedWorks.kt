@@ -310,13 +310,20 @@ object RelatedWorks {
         seasonCollection(current, rows)?.nextPlayableAfter(current.id)
 
     /** Parses Hongguo's authoritative `single_col_same_ip_series` (`系列剧`) response, retaining all seasons including current. */
-    fun parseSeriesSeasons(raw: String): List<RelatedWork> =
-        parseInternal(
+    fun parseSeriesSeasons(raw: String): List<RelatedWork> {
+        val root = JSONObject(raw)
+        val code = root.optInt("code", -1)
+        if (code == 101116 || (code == 0 && root.isNull("data"))) {
+            return emptyList()
+        }
+        return parseInternal(
             raw = raw,
             excludeSeriesId = null,
             acceptBlock = { it.optInt("show_type") == 547 || it.str("cell_name") == "系列剧" },
             errorLabel = "系列剧",
+            parsedRoot = root,
         ).filter { it.rawTag != "同IP" }
+    }
 
     fun parse(raw: String, currentId: String): List<RelatedWork> =
         parseInternal(
@@ -331,8 +338,9 @@ object RelatedWorks {
         excludeSeriesId: String?,
         acceptBlock: (JSONObject) -> Boolean,
         errorLabel: String,
+        parsedRoot: JSONObject? = null,
     ): List<RelatedWork> {
-        val root = JSONObject(raw)
+        val root = parsedRoot ?: JSONObject(raw)
         if (root.optInt("code", -1) != 0) throw IOException("${errorLabel}接口暂不可用")
         val cells = root.optJSONArray("data") ?: throw IOException("${errorLabel}数据格式已变化")
         return cells

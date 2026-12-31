@@ -40,9 +40,28 @@ typealias DetailWithSeasons = ContentRepository.DetailWithSeasons
 data class RankPosition(val rank: Int?, val heat: String)
 data class ComicRanking(val positions: Map<String,RankPosition>, val totalPages: Int, val updatedText: String)
 data class CatalogPage(val items: List<Series>, val hasMore: Boolean, val ranking: ComicRanking? = null, val loadedPages: Int=1, val notice: String="", val foundCount: Int=items.size, val totalPages: Int?=null)
-data class StreamCandidate(val url: String, val key: ByteArray?, val quality: String)
-data class StreamInfo(val url: String, val key: ByteArray?, val quality: String, val alternatives: List<StreamCandidate> = emptyList()) {
-    fun candidates() = (listOf(StreamCandidate(url,key,quality))+alternatives).distinctBy { it.url }
+data class StreamCandidate(
+    val url: String,
+    val key: ByteArray?,
+    val quality: String,
+    val codec: String = "",
+    val bitrate: Int = 0,
+    val width: Int = 0,
+    val height: Int = 0,
+    val size: Long = 0L,
+)
+data class StreamInfo(
+    val url: String,
+    val key: ByteArray?,
+    val quality: String,
+    val alternatives: List<StreamCandidate> = emptyList(),
+    val codec: String = "",
+    val bitrate: Int = 0,
+    val width: Int = 0,
+    val height: Int = 0,
+    val size: Long = 0L,
+) {
+    fun candidates() = (listOf(StreamCandidate(url,key,quality,codec,bitrate,width,height,size))+alternatives).distinctBy { it.url }
 }
 class SearchSessionExpiredException: IOException("搜索结果已过期，请从第 1 页重新搜索")
 class ProviderPlaybackException(val sourceCode: Int): IOException("片源暂不可播放（错误 $sourceCode）")
@@ -98,7 +117,7 @@ class ContentRepository(
             30L, TimeUnit.SECONDS,
             LinkedBlockingQueue(32),
             daemonFactory("hongguotv-prewarm", Thread.MIN_PRIORITY),
-            ThreadPoolExecutor.DiscardPolicy(),
+            ThreadPoolExecutor.AbortPolicy(),
         ).apply { allowCoreThreadTimeOut(true) }
     }
     private val prewarmExecutor: ExecutorService get() = prewarmExecutorLazy.value
@@ -332,7 +351,10 @@ class ContentRepository(
     fun peekFeed(key: String): FeedSnapshot? = feedCache.get(key)
 
     internal fun hasPrefetchedSlice(key: String, page: Int): Boolean =
-        sliceCache.get(sliceKey(key, page)) != null
+        sliceCache.get(sliceKey(key, feedCache.generationOf(key), page)) != null
+
+    internal fun activeFlightCount(): Int =
+        if (singleFlightLazy.isInitialized()) singleFlight.activeCount() else 0
 
     /**
      * Loads the initial continuous-waterfall snapshot for `home:*`, `cat:*`, or `rank:*`.
@@ -352,19 +374,22 @@ class ContentRepository(
     ): FeedSnapshot {
         RequestScope.ensureActive()
         val parsed = FeedKeys.parse(key)
+        val startGen: Long
         if (!force) {
-            feedCache.get(key)?.let { cached ->
-                if (scheduleNextPrefetch && cached.hasMore) prefetchNextSlice(key)
+            val (gen, cached) = feedCache.getWithGeneration(key)
+            if (cached != null) {
+                if (scheduleNextPrefetch && cached.hasMore) prefetchNextSliceInternal(key, cached, parsed, gen)
                 return cached
             }
+            startGen = gen
         } else {
-            feedCache.remove(key)
-            sliceCache.removeByPrefix("$key#p")
+            startGen = feedCache.bumpGeneration(key)
+            sliceCache.removeByPrefix("$key#")
         }
         return when (parsed) {
-            is ParsedFeedKey.Home -> loadHomeWaterfallInitial(key, parsed, force, scheduleNextPrefetch)
+            is ParsedFeedKey.Home -> loadHomeWaterfallInitial(key, parsed, force, startGen, scheduleNextPrefetch)
             is ParsedFeedKey.Category, is ParsedFeedKey.Ranking ->
-                loadTwoPageWaterfallInitial(key, parsed, force, scheduleNextPrefetch)
+                loadTwoPageWaterfallInitial(key, parsed, force, startGen, scheduleNextPrefetch)
         }
     }
 
@@ -372,9 +397,10 @@ class ContentRepository(
         key: String,
         parsed: ParsedFeedKey.Home,
         force: Boolean,
+        startGen: Long,
         scheduleNextPrefetch: Boolean,
     ): FeedSnapshot {
-        val p1 = acquireSlice(key, parsed, 1, force).use { it.await() }
+        val p1 = acquireSlice(key, parsed, 1, force, startGen).use { it.await() }
         val seenIds = HashSet<String>(maxOf(32, p1.items.size * 4))
         val items = ArrayList<Series>(p1.items.size * 3)
         for (item in p1.items) {
@@ -388,11 +414,11 @@ class ContentRepository(
 
         if (more) {
             val wantPage3 = totalPages == null || totalPages >= 3
-            val h2 = acquireSlice(key, parsed, 2, force)
+            val h2 = acquireSlice(key, parsed, 2, force, startGen)
             var h3: SingleFlight.Handle<CatalogPage>? = null
             try {
                 if (wantPage3) {
-                    h3 = acquireSlice(key, parsed, 3, force)
+                    h3 = acquireSlice(key, parsed, 3, force, startGen)
                 }
                 val p2 = try {
                     h2.await()
@@ -464,22 +490,23 @@ class ContentRepository(
             notice = notice,
             updatedAt = clock(),
         )
-        feedCache.put(snapshot, seenIds)
-        if (scheduleNextPrefetch && snapshot.hasMore && notice.isEmpty()) {
-            prefetchNextSliceInternal(key, snapshot, parsed)
+        val committed = feedCache.putIfGeneration(startGen, snapshot, seenIds)
+        if (committed && scheduleNextPrefetch && snapshot.hasMore && notice.isEmpty()) {
+            prefetchNextSliceInternal(key, snapshot, parsed, startGen)
         }
-        return snapshot
+        return if (committed) snapshot else (feedCache.get(key) ?: snapshot)
     }
 
     private fun loadTwoPageWaterfallInitial(
         key: String,
         parsed: ParsedFeedKey,
         force: Boolean,
+        startGen: Long,
         scheduleNextPrefetch: Boolean,
     ): FeedSnapshot {
-        val h1 = acquireSlice(key, parsed, 1, force)
+        val h1 = acquireSlice(key, parsed, 1, force, startGen)
         val h2 = try {
-            acquireSlice(key, parsed, 2, force)
+            acquireSlice(key, parsed, 2, force, startGen)
         } catch (t: Throwable) {
             h1.close()
             throw t
@@ -504,8 +531,8 @@ class ContentRepository(
                     notice = p1.notice,
                     updatedAt = clock(),
                 )
-                feedCache.put(single, seenIds)
-                return single
+                val committed = feedCache.putIfGeneration(startGen, single, seenIds)
+                return if (committed) single else (feedCache.get(key) ?: single)
             }
 
             val p2 = try {
@@ -525,8 +552,8 @@ class ContentRepository(
                     notice = p1.notice,
                     updatedAt = clock(),
                 )
-                feedCache.put(degraded, seenIds)
-                return degraded
+                val committed = feedCache.putIfGeneration(startGen, degraded, seenIds)
+                return if (committed) degraded else (feedCache.get(key) ?: degraded)
             }
 
             var added2 = 0
@@ -562,11 +589,11 @@ class ContentRepository(
                     updatedAt = clock(),
                 )
             }
-            feedCache.put(snapshot, seenIds)
-            if (scheduleNextPrefetch && snapshot.hasMore) {
-                prefetchNextSliceInternal(key, snapshot, parsed)
+            val committed = feedCache.putIfGeneration(startGen, snapshot, seenIds)
+            if (committed && scheduleNextPrefetch && snapshot.hasMore) {
+                prefetchNextSliceInternal(key, snapshot, parsed, startGen)
             }
-            return snapshot
+            return if (committed) snapshot else (feedCache.get(key) ?: snapshot)
         } finally {
             h1.close()
             h2.close()
@@ -576,68 +603,74 @@ class ContentRepository(
     /**
      * Appends the next slice (`loadedPages + 1`) to the cached [FeedSnapshot] for [key].
      * Consumes already-prefetched RAM slices in `< 0.1 ms` with 0 HTTP calls, deduplicates by [Series.id],
-     * merges [ComicRanking.positions] preserving earlier ranks on tie, and schedules `loadedPages + 2`.
+     * merges [ComicRanking.positions] preserving earlier ranks on tie, enforces generation + contiguous page
+     * invariants against concurrent `force = true` refreshes, and schedules `loadedPages + 2`.
      */
     fun loadWaterfallMore(key: String): FeedSnapshot {
         RequestScope.ensureActive()
         val parsed = FeedKeys.parse(key)
-        val current = feedCache.get(key) ?: return loadWaterfallInitial(key, force = false)
+        val (startGen, current) = feedCache.getWithGeneration(key)
+        if (current == null) return loadWaterfallInitial(key, force = false)
         if (!current.hasMore || (current.totalPages != null && current.loadedPages >= current.totalPages)) {
             if (!current.hasMore) return current
-            return feedCache.update(key) { latest, seen ->
-                (latest ?: current).copy(hasMore = false, updatedAt = clock()) to seen
-            }
+            return feedCache.updateIfGeneration(key, startGen) { latest, seen ->
+                val base = latest ?: return@updateIfGeneration null
+                base.copy(hasMore = false, updatedAt = clock()) to seen
+            } ?: feedCache.get(key) ?: current
         }
         val nextPage = current.loadedPages + 1
         if (nextPage > MAX_CATALOG_PAGES) {
-            return feedCache.update(key) { latest, seen ->
-                (latest ?: current).copy(hasMore = false, updatedAt = clock()) to seen
-            }
+            return feedCache.updateIfGeneration(key, startGen) { latest, seen ->
+                val base = latest ?: return@updateIfGeneration null
+                base.copy(hasMore = false, updatedAt = clock()) to seen
+            } ?: feedCache.get(key) ?: current
         }
-        val sKey = sliceKey(key, nextPage)
+        val sKey = sliceKey(key, startGen, nextPage)
         val nextSlice = sliceCache.get(sKey)
             ?: singleFlight.execute(sKey) {
-                fetchRawPage(parsed, nextPage).also { sliceCache.put(sKey, it) }
+                fetchRawPage(parsed, nextPage).also {
+                    if (feedCache.generationOf(key) == startGen) sliceCache.put(sKey, it)
+                }
             }
-        val updated = feedCache.update(key) { latest, cachedSeen ->
-            val base = latest ?: current
-            if (base.loadedPages >= nextPage) {
-                base to cachedSeen
-            } else {
-                val seenIds = cachedSeen ?: HashSet<String>(maxOf(32, base.items.size * 2)).apply {
-                    for (item in base.items) add(item.id)
-                }
-                val added = ArrayList<Series>(nextSlice.items.size)
-                for (item in nextSlice.items) {
-                    if (seenIds.add(item.id)) added += item
-                }
-                val mergedItems = if (added.isEmpty()) base.items else {
-                    ArrayList<Series>(base.items.size + added.size).apply {
-                        addAll(base.items)
-                        addAll(added)
-                    }
-                }
-                val mergedRanking = mergeRanking(base.ranking, nextSlice.ranking)
-                val resolvedTotal = pageTotalPages(nextSlice) ?: base.totalPages
-                val stillHasMore = added.isNotEmpty() &&
-                    nextSlice.hasMore &&
-                    (resolvedTotal == null || nextPage < resolvedTotal) &&
-                    nextPage < MAX_CATALOG_PAGES
-                FeedSnapshot(
-                    key = key,
-                    items = mergedItems,
-                    loadedPages = if (added.isEmpty()) base.loadedPages else nextPage,
-                    totalPages = resolvedTotal,
-                    hasMore = stillHasMore,
-                    ranking = mergedRanking,
-                    notice = base.notice,
-                    updatedAt = clock(),
-                ) to seenIds
+        val updated = feedCache.updateIfGeneration(key, startGen) { latest, cachedSeen ->
+            val base = latest ?: return@updateIfGeneration null
+            if (base.loadedPages != nextPage - 1) return@updateIfGeneration null
+            val seenIds = cachedSeen ?: HashSet<String>(maxOf(32, base.items.size * 2)).apply {
+                for (item in base.items) add(item.id)
             }
+            val added = ArrayList<Series>(nextSlice.items.size)
+            for (item in nextSlice.items) {
+                if (seenIds.add(item.id)) added += item
+            }
+            val mergedItems = if (added.isEmpty()) base.items else {
+                ArrayList<Series>(base.items.size + added.size).apply {
+                    addAll(base.items)
+                    addAll(added)
+                }
+            }
+            val mergedRanking = mergeRanking(base.ranking, nextSlice.ranking)
+            val resolvedTotal = pageTotalPages(nextSlice) ?: base.totalPages
+            val stillHasMore = added.isNotEmpty() &&
+                nextSlice.hasMore &&
+                (resolvedTotal == null || nextPage < resolvedTotal) &&
+                nextPage < MAX_CATALOG_PAGES
+            FeedSnapshot(
+                key = key,
+                items = mergedItems,
+                loadedPages = if (added.isEmpty()) base.loadedPages else nextPage,
+                totalPages = resolvedTotal,
+                hasMore = stillHasMore,
+                ranking = mergedRanking,
+                notice = base.notice,
+                updatedAt = clock(),
+            ) to seenIds
+        }
+        if (updated == null) {
+            return feedCache.get(key) ?: current
         }
         sliceCache.remove(sKey)
         if (updated.hasMore) {
-            prefetchNextSliceInternal(key, updated, parsed)
+            prefetchNextSliceInternal(key, updated, parsed, startGen)
         }
         return updated
     }
@@ -679,16 +712,17 @@ class ContentRepository(
     /** Non-blocking low-priority background warm for `loadedPages + 1` of an already-cached feed. Never throws. */
     fun prefetchNextSlice(key: String) {
         if (closed) return
-        val snapshot = feedCache.get(key) ?: return
+        val (gen, snapshot) = feedCache.getWithGeneration(key)
+        if (snapshot == null) return
         val parsed = runCatching { FeedKeys.parse(key) }.getOrNull() ?: return
-        prefetchNextSliceInternal(key, snapshot, parsed)
+        prefetchNextSliceInternal(key, snapshot, parsed, gen)
     }
 
-    private fun prefetchNextSliceInternal(key: String, snapshot: FeedSnapshot, parsed: ParsedFeedKey) {
+    private fun prefetchNextSliceInternal(key: String, snapshot: FeedSnapshot, parsed: ParsedFeedKey, expectedGen: Long) {
         if (closed || !snapshot.hasMore) return
         val nextPage = snapshot.loadedPages + 1
         if (nextPage > MAX_CATALOG_PAGES || (snapshot.totalPages != null && nextPage > snapshot.totalPages)) return
-        val sKey = sliceKey(key, nextPage)
+        val sKey = sliceKey(key, expectedGen, nextPage)
         if (sliceCache.get(sKey) != null) return
         val token = "slice:$sKey"
         val scope = slicePrefetchScope
@@ -696,10 +730,12 @@ class ContentRepository(
         try {
             prewarmExecutor.execute {
                 try {
-                    if (!closed && sliceCache.get(sKey) == null) {
+                    if (!closed && sliceCache.get(sKey) == null && feedCache.generationOf(key) == expectedGen) {
                         scope.run {
                             singleFlight.execute(sKey) {
-                                fetchRawPage(parsed, nextPage).also { sliceCache.put(sKey, it) }
+                                fetchRawPage(parsed, nextPage).also {
+                                    if (feedCache.generationOf(key) == expectedGen) sliceCache.put(sKey, it)
+                                }
                             }
                         }
                     }
@@ -766,7 +802,7 @@ class ContentRepository(
         }
     }
 
-    private fun sliceKey(feedKey: String, page: Int): String = "$feedKey#p$page"
+    private fun sliceKey(feedKey: String, gen: Long, page: Int): String = "$feedKey#g$gen#p$page"
 
     private fun pageTotalPages(page: CatalogPage): Int? = page.totalPages ?: page.ranking?.totalPages
 
@@ -796,13 +832,16 @@ class ContentRepository(
         parsed: ParsedFeedKey,
         page: Int,
         bypassCache: Boolean,
+        expectedGen: Long,
     ): SingleFlight.Handle<CatalogPage> {
-        val sKey = sliceKey(feedKey, page)
+        val sKey = sliceKey(feedKey, expectedGen, page)
         if (!bypassCache) {
             sliceCache.get(sKey)?.let { return SingleFlight.completedHandle(it) }
         }
         return singleFlight.acquire(sKey) {
-            fetchRawPage(parsed, page).also { sliceCache.put(sKey, it) }
+            fetchRawPage(parsed, page).also {
+                if (feedCache.generationOf(feedKey) == expectedGen) sliceCache.put(sKey, it)
+            }
         }
     }
     fun search(keyword: String, page: Int = 1, type: ContentType = ContentType.SHORT,progress: ((Int)->Unit)?=null): CatalogPage {
@@ -1152,7 +1191,7 @@ class ContentRepository(
             RequestScope.ensureActive()
             try {
                 val request = signer.sign("https://$host/reading/bookapi/plan/v:version/", values)
-                val raw = text(request.url, request)
+                val raw = text(request.url, request, client = playbackModelHttp)
                 if (raw.isBlank()) {
                     failure = IOException("系列剧接口暂无响应")
                     continue
@@ -1192,40 +1231,43 @@ class ContentRepository(
         require(isNumericId(series.id))
         RequestScope.ensureActive()
         val callerScope = RequestScope.current()
-        val ownSeasonsScope = if (callerScope == null) RequestScope() else null
+        val seasonsScope = callerScope?.child() ?: RequestScope()
         val seasonsFuture: Future<Result<ResolvedCollection>>? = try {
             feedExecutor.submit<Result<ResolvedCollection>> {
                 runCatching {
-                    val run = {
+                    seasonsScope.run {
                         resolveSeasonCollection(
                             series = series,
                             currentEpisodeCount = series.listedEpisodeCount(),
                             force = force,
                         )
                     }
-                    when {
-                        callerScope != null -> callerScope.run(run)
-                        ownSeasonsScope != null -> ownSeasonsScope.run(run)
-                        else -> run()
-                    }
                 }
             }
         } catch (_: RejectedExecutionException) {
+            seasonsScope.detachFromParent()
             null
         }
         var completed = false
+        var timedOut = false
         try {
             val detailResult = detail(series, force)
             val seasonsResult: Result<ResolvedCollection>? = if (seasonsFuture == null) {
                 null
             } else {
                 var fetched: Result<ResolvedCollection>? = null
+                val waitDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DETAIL_SEASONS_WAIT_CAP_MS)
                 while (fetched == null) {
                     RequestScope.ensureActive()
+                    val remainingMs = TimeUnit.NANOSECONDS.toMillis(waitDeadlineNanos - System.nanoTime())
+                    if (remainingMs <= 0L) {
+                        timedOut = true
+                        break
+                    }
                     try {
-                        fetched = seasonsFuture.get(50L, TimeUnit.MILLISECONDS)
+                        fetched = seasonsFuture.get(minOf(50L, remainingMs), TimeUnit.MILLISECONDS)
                     } catch (_: TimeoutException) {
-                        // Re-check cancellation cleanly every 50 ms.
+                        // Re-check cancellation and cap deadline cleanly.
                     } catch (e: InterruptedException) {
                         Thread.currentThread().interrupt()
                         throw IOException("请求已取消", e)
@@ -1256,11 +1298,11 @@ class ContentRepository(
             completed = true
             return DetailWithSeasons(detailResult, resolved)
         } finally {
-            if (!completed) {
+            if (!completed || timedOut) {
                 seasonsFuture?.cancel(true)
-                ownSeasonsScope?.let { scope ->
-                    if (cancelExecutorLazy.isInitialized()) scope.cancelAsync(cancelExecutor) else scope.cancel()
-                }
+                if (cancelExecutorLazy.isInitialized()) seasonsScope.cancelAsync(cancelExecutor) else seasonsScope.cancel()
+            } else {
+                seasonsScope.detachFromParent()
             }
         }
     }
@@ -1327,7 +1369,7 @@ class ContentRepository(
             RequestScope.ensureActive()
             try {
                 val request = signer.sign("https://$host/reading/bookapi/plan/v:version/", values)
-                val raw = text(request.url, request)
+                val raw = text(request.url, request, client = playbackModelHttp)
                 if (raw.isBlank()) {
                     failure = IOException("相关作品接口暂无响应")
                     continue
@@ -1489,21 +1531,37 @@ class ContentRepository(
     private fun streamOnce(id: String, maxQuality: Int): StreamInfo {
         require(isNumericId(id))
         val identity=playbackSession.freshProfile(http)
-        val get=playbackRequest(identity,id)
-        val model=try {
-            readPlaybackModel(get,id)
-        } catch(primaryFailure: IOException) {
+        var model: JSONObject?=null
+        var primaryFailure: IOException?=null
+        var sawEmptyPrimary=false
+        for(host in MULTI_VIDEO_MODEL_HOSTS) {
             RequestScope.ensureActive()
-            if(!NetworkRetry.isTransient(primaryFailure)) throw primaryFailure
-            // A transport failure does not invalidate the registered playback identity.
-            return try { singleEpisodePlayback(identity,id,maxQuality) } catch(backupFailure: IOException) {
-                if(backupFailure!==primaryFailure) backupFailure.addSuppressed(primaryFailure)
-                throw backupFailure
+            try {
+                val candidate=readPlaybackModel(playbackRequest(identity,id,host),id)
+                if(candidate!=null) {
+                    model=candidate
+                    break
+                }
+                sawEmptyPrimary=true
+                break
+            } catch(error: IOException) {
+                RequestScope.ensureActive()
+                if(!NetworkRetry.isTransient(error)) throw error
+                if(primaryFailure==null) primaryFailure=error
+                else if(error!==primaryFailure) primaryFailure.addSuppressed(error)
             }
         }
         if(model==null) {
-            val renewed=playbackSession.freshProfile(http)
-            return singleEpisodePlayback(renewed,id,maxQuality)
+            if(sawEmptyPrimary) {
+                val renewed=playbackSession.freshProfile(http)
+                return singleEpisodePlayback(renewed,id,maxQuality)
+            }
+            // A transport failure does not invalidate the registered playback identity.
+            val failure=primaryFailure ?: IOException("播放接口暂不可用")
+            return try { singleEpisodePlayback(identity,id,maxQuality) } catch(backupFailure: IOException) {
+                if(backupFailure!==failure) backupFailure.addSuppressed(failure)
+                throw backupFailure
+            }
         }
         return try { streamFromModel(model,maxQuality) } catch(_: IncompatiblePlaybackCodecException) {
             singleEpisodePlayback(identity,id,maxQuality)
@@ -1551,18 +1609,26 @@ class ContentRepository(
             return readPlaybackModel(signed,id,singleEpisode=true)
         }
         var preloadFailure: IOException?=null
-        val primary=try { requestModel("reading.snssdk.com") } catch(error: IOException) {
+        var resolvedModel: JSONObject?=null
+        for(host in SINGLE_VIDEO_MODEL_HOSTS) {
             RequestScope.ensureActive()
-            if(!NetworkRetry.isTransient(error)) throw error
-            preloadFailure=error
-            null
+            try {
+                val candidate=requestModel(host)
+                if(candidate!=null) {
+                    resolvedModel=candidate
+                    break
+                }
+            } catch(error: IOException) {
+                RequestScope.ensureActive()
+                if(!NetworkRetry.isTransient(error)) {
+                    preloadFailure?.takeIf { it!==error }?.let(error::addSuppressed)
+                    throw error
+                }
+                if(preloadFailure==null) preloadFailure=error
+                else if(error!==preloadFailure) preloadFailure.addSuppressed(error)
+            }
         }
-        val model=primary ?: try {
-            requestModel("api5-normal-lf.fqnovel.com") ?: throw IOException("播放接口返回为空，请稍后重试")
-        } catch(error: IOException) {
-            preloadFailure?.takeIf { it!==error }?.let(error::addSuppressed)
-            throw error
-        }
+        val model=resolvedModel ?: throw (preloadFailure ?: IOException("播放接口返回为空，请稍后重试"))
         return try {
             try { streamFromModel(model,maxQuality) }
             catch(_: IncompatiblePlaybackCodecException) { compatibleVod(model,maxQuality) }
@@ -1586,7 +1652,7 @@ class ContentRepository(
     }
 
     private fun vodModel(url: okhttp3.HttpUrl): JSONObject? =
-        JSONObject(text(url.toString())).optJSONObject("video_info")?.optJSONObject("data")
+        JSONObject(text(url.toString(), client = playbackModelHttp)).optJSONObject("video_info")?.optJSONObject("data")
 
     private fun compatibleVod(model: JSONObject, maxQuality: Int): StreamInfo {
         val endpoint=vodEndpoints(model).firstOrNull() ?: throw IncompatiblePlaybackCodecException()
@@ -1606,7 +1672,10 @@ class ContentRepository(
         val inlineList=model.opt("video_list")
         val inlineRows=when(val list=inlineList) {
             is JSONArray -> list.objects()
-            is JSONObject -> list.keys().asSequence().mapNotNull { list.optJSONObject(it) }.toList()
+            is JSONObject -> list.keys().asSequence()
+                .sortedWith(compareBy<String>({ it.substringAfterLast('_').toIntOrNull() ?: Int.MAX_VALUE }, { it }))
+                .mapNotNull { list.optJSONObject(it) }
+                .toList()
             else -> emptyList()
         }
         val completeInline=inlineRows.size==when(inlineList) {
@@ -1636,7 +1705,10 @@ class ContentRepository(
         val videoList=videoInfo.optJSONObject("video_list") ?: throw IOException("没有可用清晰度")
         // ByteVC2 resources can expose playable audio but no video track in Android's MP4 extractor.
         // Keep missing legacy codec labels usable, but never select a known incompatible variant.
-        val entries=videoList.keys().asSequence().mapNotNull { k -> videoList.optJSONObject(k)?.let { k to it } }.toList()
+        val entries=videoList.keys().asSequence()
+            .sortedWith(compareBy<String>({ it.substringAfterLast('_').toIntOrNull() ?: Int.MAX_VALUE }, { it }))
+            .mapNotNull { k -> videoList.optJSONObject(k)?.let { k to it } }
+            .toList()
         fun incompatible(item: JSONObject): Boolean {
             val codec=listOf(item.str("codec_type"),item.str("gear_des_key"),item.optJSONObject("video_meta")?.str("codec_type").orEmpty()).joinToString(" ").lowercase()
             return codec.contains("bytevc2") || BVC2_PATTERN.containsMatchIn(codec)
@@ -1646,15 +1718,32 @@ class ContentRepository(
             (!inline || completeInline) && entries.all { it.second.str("main_url").isNotEmpty() }
         // Validate the same URL/key requirements before classifying an otherwise usable
         // model as codec-incompatible. Invalid metadata alone must not start another request.
+        data class ParsedRow(
+            val quality: Int,
+            val keyName: String,
+            val item: JSONObject,
+            val codec: String,
+            val bitrate: Int,
+            val width: Int,
+            val height: Int,
+            val size: Long,
+        )
         val rows=(if(byteVc2Only) entries else compatible).filter { it.second.str("main_url").isNotEmpty() }.map { (k,o) ->
-            val dimensions=listOfNotNull(o,o.optJSONObject("video_meta")).flatMap { meta ->
-                listOf(meta.optInt("vwidth") to meta.optInt("vheight"),meta.optInt("width") to meta.optInt("height"))
-            }.firstOrNull { (width,height) -> width>0 && height>0 }
             val meta=o.optJSONObject("video_meta")
+            val dimensions=listOfNotNull(o,meta).flatMap { m ->
+                listOf(m.optInt("vwidth") to m.optInt("vheight"),m.optInt("width") to m.optInt("height"))
+            }.firstOrNull { (width,height) -> width>0 && height>0 }
             val quality=dimensions?.let { (width,height) -> minOf(width,height) }
                 ?: qualityNumber(o.str("quality_desc").ifEmpty { o.str("height").ifEmpty { o.str("vheight").ifEmpty { o.str("quality").ifEmpty { meta?.str("definition").orEmpty().ifEmpty { k } } } } })
-            Triple(quality,k,o)
-        }.sortedByDescending { it.first }.toList()
+            val codec=o.str("codec_type").ifEmpty { meta?.str("codec_type").orEmpty() }
+            val bitrate=o.optInt("bitrate").takeIf { it>0 }
+                ?: meta?.optInt("bitrate")?.takeIf { it>0 }
+                ?: o.optInt("real_bitrate").takeIf { it>0 }
+                ?: meta?.optInt("real_bitrate")?.takeIf { it>0 }
+                ?: 0
+            val size=o.optLong("size").takeIf { it>0L } ?: meta?.optLong("size")?.takeIf { it>0L } ?: 0L
+            ParsedRow(quality,k,o,codec,bitrate,dimensions?.first ?: 0,dimensions?.second ?: 0,size)
+        }.sortedByDescending { it.quality }.toList()
         data class Variant(val resolution: Int,val candidate: StreamCandidate)
         fun candidateUrls(item: JSONObject): List<String> {
             val urls=mutableListOf<String>()
@@ -1674,9 +1763,9 @@ class ContentRepository(
             }
             return urls
         }
-        fun variants(row: Triple<Int,String,JSONObject>): List<Variant> {
-            val item=row.third; val seed=videoInfo.str("key_seed")
-            val quality=if(row.first>0) "${row.first}P"+(if(row.first>maxQuality) "（兼容资源）" else "") else "自动"
+        fun variants(row: ParsedRow): List<Variant> {
+            val item=row.item; val seed=videoInfo.str("key_seed")
+            val quality=if(row.quality>0) "${row.quality}P"+(if(row.quality>maxQuality) "（兼容资源）" else "") else "自动"
             val encryption=item.optJSONObject("encrypt_info")
             val spade=item.str("spade_a").ifEmpty { encryption?.str("spade_a").orEmpty() }
             val encrypt=encryption?.opt("encrypt") ?: item.opt("encrypt")
@@ -1691,17 +1780,36 @@ class ContentRepository(
                         raw.toHttpUrlOrNull() ?: cleanUrl(String(decode64(raw),Charsets.UTF_8)).toHttpUrlOrNull()
                     } ?: return@runCatching null
                     if(url.username.isNotEmpty() || url.password.isNotEmpty()) return@runCatching null
-                    Variant(row.first,StreamCandidate(url.toString(),key,quality))
+                    Variant(
+                        row.quality,
+                        StreamCandidate(url.toString(),key,quality,row.codec,row.bitrate,row.width,row.height,row.size),
+                    )
                 }.getOrNull()
             }
         }
-        val orderedRows=rows.sortedWith(compareBy<Triple<Int,String,JSONObject>>({ if(it.first>maxQuality) 1 else 0 },{ kotlin.math.abs(it.first-maxQuality) },{ -it.first }))
+        val orderedRows=rows.sortedWith(compareBy<ParsedRow>({ if(it.quality>maxQuality) 1 else 0 },{ kotlin.math.abs(it.quality-maxQuality) },{ -it.quality }))
         val seenUrls=mutableSetOf<String>()
         val ordered=orderedRows.flatMap(::variants).filter { seenUrls.add(it.candidate.url) }
         val selected=ordered.firstOrNull() ?: throw IOException("没有电视可播放的清晰度，请稍后再试或选择其他剧集")
         if(byteVc2Only) throw IncompatiblePlaybackCodecException()
-        return StreamInfo(selected.candidate.url,selected.candidate.key,selected.candidate.quality,
-            ordered.drop(1).map { it.candidate })
+        if(!fromVod && inline && maxQuality<1080 && ordered.none { it.resolution in 1..maxQuality } && vodEndpoints(model).isNotEmpty()) {
+            try {
+                return compatibleVod(model,maxQuality)
+            } catch(_: Exception) {
+                RequestScope.ensureActive()
+            }
+        }
+        return StreamInfo(
+            selected.candidate.url,
+            selected.candidate.key,
+            selected.candidate.quality,
+            ordered.drop(1).map { it.candidate },
+            selected.candidate.codec,
+            selected.candidate.bitrate,
+            selected.candidate.width,
+            selected.candidate.height,
+            selected.candidate.size,
+        )
     }
     private val playbackUserAgent get() = System.getProperty("http.agent", "okhttp/4.12.0")
 
@@ -1716,7 +1824,11 @@ class ContentRepository(
         "device_id" to identity.values.getValue("device_id"),
     )
 
-    private fun playbackRequest(identity: PlaybackDeviceSession.Profile, id: String): Signer.Request {
+    private fun playbackRequest(
+        identity: PlaybackDeviceSession.Profile,
+        id: String,
+        host: String = MULTI_VIDEO_MODEL_HOSTS.first(),
+    ): Signer.Request {
         // Sign MD5(empty bytes) and send the final V5 query without a GET body.
         val values=playbackProfile(identity)+linkedMapOf(
             "video_id" to id, "video_id_type" to "0", "device_level" to "1",
@@ -1724,13 +1836,25 @@ class ContentRepository(
             "video_platform" to "1024", "source" to "0", "from_video_id" to "",
         )
         val signed=playbackSigner.signGet(
-            "https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v1/",values,
+            "https://$host/reading/bookapi/video_tab/multi_video_model/v1/",values,
         )
         return signed.copy(headers=signed.headers+mapOf(
             "User-Agent" to playbackUserAgent, "Accept" to "application/json; charset=utf-8",
         ))
     }
     companion object {
+        private const val DETAIL_SEASONS_WAIT_CAP_MS = 1_500L
+        internal val MULTI_VIDEO_MODEL_HOSTS = listOf(
+            "api5-normal-sinfonlineb.fqnovel.com",
+            "api5-normal-sinfonlinea.fqnovel.com",
+            "api5-normal-lf.fqnovel.com",
+            "api5-normal-hl.fqnovel.com",
+        )
+        internal val SINGLE_VIDEO_MODEL_HOSTS = listOf(
+            "api5-normal-lf.fqnovel.com",
+            "api5-normal-sinfonlinec.fqnovel.com",
+            "reading.snssdk.com",
+        )
         private val SLUG_PATTERN = Regex("[a-z0-9-]+")
         private val LISTED_EPISODE_PATTERN = Regex("""全\s*(\d+)\s*集""")
         private val BVC2_PATTERN = Regex("(^|[^a-z0-9])bvc2([^a-z0-9]|$)")

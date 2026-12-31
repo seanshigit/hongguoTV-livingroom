@@ -170,5 +170,47 @@ class WaterfallFlowAuditTest {
                 waterfallSrc.contains("deferForLayout = true") &&
                 waterfallSrc.contains("!recyclerView.isLayoutRequested"),
         )
+        assertTrue(
+            "PosterWaterfallView.CardHolder must NOT be an inner class (prevents cross-tab sharedCardPool closure poisoning) and must unbind/clear in onViewRecycled",
+            !waterfallSrc.contains("private inner class CardHolder") &&
+                waterfallSrc.contains("private class CardHolder(") &&
+                waterfallSrc.contains("var boundOwner: PosterWaterfallView? = null") &&
+                waterfallSrc.contains("override fun onViewRecycled(holder: CardHolder)"),
+        )
+        assertTrue(
+            "SeriesPreview must unbind/clear ArtworkLoader on cache hit, blank URL, and 80ms cold-debounce miss to prevent wrong hero poster on card switch",
+            homeSrc.contains("onClearCover?.invoke(iv, false)") &&
+                homeSrc.contains("onClearCover?.invoke(iv, true)") &&
+                homeSrc.contains("url == lastThumbUrl && isAttachedToWindow"),
+        )
+        val artworkSrc = readSource("ArtworkLoader.kt")
+        assertTrue(
+            "ArtworkLoader must expose unbind/clear, detachJob on window detach, and repaint cleared views",
+            artworkSrc.contains("fun unbind(view: ImageView)") &&
+                artworkSrc.contains("fun clear(view: ImageView)") &&
+                artworkSrc.contains("override fun onViewDetachedFromWindow(v: View) { detachJob(binding) }") &&
+                artworkSrc.contains("(binding.applied == key && view.drawable != null)"),
+        )
+        assertTrue(
+            "PosterWaterfallView must recover cleared mCachedViews covers in onViewAttachedToWindow (BUG-A1) and SeriesPreview in onAttachedToWindow (BUG-A2)",
+            waterfallSrc.contains("override fun onViewAttachedToWindow(holder: CardHolder)") &&
+                waterfallSrc.contains("holder.boundOwner === this@PosterWaterfallView && holder.image.drawable == null") &&
+                homeSrc.contains("override fun onAttachedToWindow()"),
+        )
+        assertTrue(
+            "MainActivity must preserve Search waterfall on tab switch (BUG-B1), refresh summary/state on SearchSessionExpiredException (BUG-B2), guard homeFromCache on hot append (BUG-B3), cancel hydration before cache hit, defer catalog refresh behind open TvTools modal (BUG-REG-2), and preview focused collection item",
+            mainSrc.contains("NavTab.SEARCH -> query.isNotBlank() && catalog.isEmpty()") &&
+                mainSrc.contains("searchSummaryText()+\" · 会话已过期，请重新搜索\"") &&
+                mainSrc.contains("if(homeFromCache) return") &&
+                mainSrc.indexOf("homeHydrateScope?.cancelAsync(io)") in 0 until mainSrc.indexOf("val slug=DiscoveryShelves.categorySlugFor(shelfKey)") &&
+                mainSrc.contains("pendingCatalogRefreshAfterModal=true") &&
+                mainSrc.contains("val previewItem=wf.getItemByKey(catalogFocus)?.series ?: catalog.firstOrNull { it.id==catalogFocus }"),
+        )
+        assertTrue(
+            "ArtworkLoader must offload cancelPage call cancellation off UI thread and call prepareToDraw() on worker thread; HomeScreen must skip unchanged active-channel submits",
+            artworkSrc.contains("hongguotv-artwork-cancel") &&
+                artworkSrc.contains("prepareToDraw()") &&
+                homeSrc.contains("lastActiveChannelSig"),
+        )
     }
 }

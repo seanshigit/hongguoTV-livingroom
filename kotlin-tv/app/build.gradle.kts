@@ -19,8 +19,8 @@ android {
         minSdk = 26
         targetSdk = 36
         testInstrumentationRunner = System.getenv("HONGGUOTV_TEST_RUNNER") ?: "com.hongguotv.nativeapp.TvAcceptance"
-        versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: if (sideBySide) 35 else 61
-        versionName = System.getenv("HONGGUOTV_VERSION_NAME") ?: if (sideBySide) "0.14.20-playbackfix" else "0.14.46-local"
+        versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: if (sideBySide) 35 else 62
+        versionName = System.getenv("HONGGUOTV_VERSION_NAME") ?: if (sideBySide) "0.14.20-playbackfix" else "0.14.47-local"
         manifestPlaceholders["appLabel"] = if (sideBySide) "红果客厅影院 兼容版" else "红果客厅影院"
         buildConfigField("boolean", "SIDE_BY_SIDE", sideBySide.toString())
     }
@@ -49,6 +49,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation(project(":core")) { exclude(group = "org.json") }
     implementation("androidx.media3:media3-exoplayer:1.11.2")
+    implementation("androidx.media3:media3-effect:1.11.2")
     implementation("androidx.media3:media3-ui:1.11.2")
     testImplementation("junit:junit:4.13.2")
 }

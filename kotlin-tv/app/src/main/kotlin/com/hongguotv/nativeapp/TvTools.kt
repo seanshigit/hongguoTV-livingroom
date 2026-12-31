@@ -11,6 +11,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -19,6 +20,7 @@ import android.widget.*
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import com.hongguotv.core.EpisodeTarget
+import com.hongguotv.core.PhoneLoginClient
 import com.hongguotv.core.PhoneSearchServer
 import com.hongguotv.core.LibraryTransferServer
 import com.hongguotv.core.BackupData
@@ -34,6 +36,7 @@ class TvTools(private val activity: Activity) {
     private var dialog: AlertDialog?=null
     private var dialogCleanup: (() -> Unit)?=null
     private var accountRefresh: (() -> Unit)?=null
+    var onModalClosed: (() -> Unit)?=null
     val showing: Boolean get()=dialog?.isShowing==true
     private var phone: java.io.Closeable?=null
     private fun dp(value: Int)=(value*activity.resources.displayMetrics.density).toInt()
@@ -104,12 +107,21 @@ class TvTools(private val activity: Activity) {
                 phone?.close(); phone=null; dialog=null
                 val cleanup=dialogCleanup; dialogCleanup=null; cleanup?.invoke()
                 if(anchor?.isAttachedToWindow==true) anchor.requestFocus()
+                onModalClosed?.invoke()
             }
         }
         next.show()
         styleDialogWindowAndButtons(next)
     }
-    fun close() { dialog?.dismiss(); phone?.close(); phone=null }
+    fun close() {
+        val previous = dialog
+        dialog = null
+        phone?.close(); phone = null
+        val cleanup = dialogCleanup; dialogCleanup = null
+        cleanup?.invoke()
+        previous?.dismiss()
+        if (previous != null) onModalClosed?.invoke()
+    }
     fun destroy() { close(); worker.shutdownNow() }
     fun info(title: String,message: String,anchor: View?) = open(AlertDialog.Builder(activity).setTitle(title).setMessage(message).setPositiveButton("知道了",null).create(),anchor)
     fun refreshAccount() { accountRefresh?.invoke() }
@@ -420,6 +432,10 @@ class TvTools(private val activity: Activity) {
             primary = true,
             onFocusHint = { focusHint.text = "当前选中：刷新二维码 · 按确认重新获取登录二维码" },
         ) { start() }
+        val phoneBtn = modalButton(
+            title = "手机号登录",
+            onFocusHint = { focusHint.text = "当前选中：手机号登录 · 支持区号与海外手机号短信验证码登录" },
+        ) { phoneAccount(manager, anchor) }
         val closeBtn = modalButton(
             title = "关闭",
             onFocusHint = { focusHint.text = "当前选中：关闭 · 按确认返回设置" },
@@ -439,6 +455,12 @@ class TvTools(private val activity: Activity) {
             },
         )
         footer.addView(
+            phoneBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(10)
+            },
+        )
+        footer.addView(
             closeBtn,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginStart = dp(10)
@@ -452,10 +474,14 @@ class TvTools(private val activity: Activity) {
         )
 
         refreshBtn.nextFocusLeftId = refreshBtn.id
-        refreshBtn.nextFocusRightId = closeBtn.id
+        refreshBtn.nextFocusRightId = phoneBtn.id
         refreshBtn.nextFocusUpId = refreshBtn.id
         refreshBtn.nextFocusDownId = refreshBtn.id
-        closeBtn.nextFocusLeftId = refreshBtn.id
+        phoneBtn.nextFocusLeftId = refreshBtn.id
+        phoneBtn.nextFocusRightId = closeBtn.id
+        phoneBtn.nextFocusUpId = phoneBtn.id
+        phoneBtn.nextFocusDownId = phoneBtn.id
+        closeBtn.nextFocusLeftId = phoneBtn.id
         closeBtn.nextFocusRightId = closeBtn.id
         closeBtn.nextFocusUpId = closeBtn.id
         closeBtn.nextFocusDownId = closeBtn.id
@@ -469,12 +495,433 @@ class TvTools(private val activity: Activity) {
         next = AlertDialog.Builder(activity).setView(container).create()
         open(next, anchor) { manager.cancelQr(); accountRefresh = null }
         next.window?.setLayout(
-            (activity.resources.displayMetrics.widthPixels * 0.60f).toInt().coerceAtMost(dp(620)),
+            (activity.resources.displayMetrics.widthPixels * 0.68f).toInt().coerceAtMost(dp(720)),
             ViewGroup.LayoutParams.WRAP_CONTENT,
         )
         closeBtn.requestFocus()
         closeBtn.post { if (dialog === next && next.isShowing && !preferRefreshFocus) closeBtn.requestFocus() }
         start()
+    }
+
+    private fun phoneAccount(manager: OfficialAccountManager, anchor: View?) {
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(20), dp(22), dp(20))
+            clipToPadding = false
+            clipChildren = false
+        }
+        root.addView(
+            TextView(activity).apply {
+                text = "手机号登录红果账号"
+                textSize = TvStyle.TEXT_HEADING_SP
+                setTextColor(TvStyle.text)
+                setTypeface(null, Typeface.BOLD)
+            },
+        )
+        root.addView(
+            TextView(activity).apply {
+                text = "支持中国大陆（+86）及港澳台、海外区号短信验证码登录，登录成功后同步云端收藏与观看历史。"
+                textSize = TvStyle.TEXT_CONTROL_SP
+                setTextColor(TvStyle.muted)
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            },
+        )
+
+        var selectedCode = "+86"
+        var selectedRegion = "中国大陆"
+        var childPicker: AlertDialog? = null
+        var cooldownUntil = 0L
+        var cooldownTarget = ""
+        var pendingTarget = ""
+        var sentTarget = ""
+        var sending = false
+        var verifying = false
+
+        val focusHint = TextView(activity).apply {
+            text = "当前选中：地区区号 · 按确认切换国家/地区区号"
+            textSize = TvStyle.TEXT_META_SP
+            setTextColor(TvStyle.accent)
+        }
+        val status = TextView(activity).apply {
+            text = "请选择区号并输入手机号，再点击「获取验证码」"
+            textSize = TvStyle.TEXT_CONTROL_SP
+            setTextColor(TvStyle.muted)
+        }
+        val statusPanel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = TvStyle.panelBackground(activity)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            addView(status)
+        }
+
+        fun hideIme(v: View) {
+            (activity.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager)
+                ?.hideSoftInputFromWindow(v.windowToken, 0)
+        }
+
+        fun styledField(
+            hintText: String,
+            inputType: Int,
+            hintDesc: String,
+            maxLength: Int = 20,
+            imeAction: Int = android.view.inputmethod.EditorInfo.IME_ACTION_DONE,
+        ): EditText = EditText(activity).apply {
+            id = View.generateViewId()
+            hint = hintText
+            setHintTextColor(TvStyle.muted)
+            setTextColor(TvStyle.text)
+            textSize = TvStyle.TEXT_CONTROL_SP
+            this.inputType = inputType
+            isSingleLine = true
+            filters = arrayOf(android.text.InputFilter.LengthFilter(maxLength))
+            imeOptions = imeAction
+            minHeight = dp(TvStyle.MIN_TARGET_DP)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = TvStyle.cardBackground(activity)
+            setOnFocusChangeListener { _, focused ->
+                TvStyle.applyFocusElevation(this, focused)
+                if (focused && hintDesc.isNotEmpty()) focusHint.text = hintDesc
+            }
+        }
+
+        lateinit var next: AlertDialog
+        lateinit var areaBtn: TextView
+        lateinit var sendBtn: TextView
+        lateinit var loginBtn: TextView
+        val phoneInput = styledField(
+            "请输入手机号（不含区号，如 13800138000 / 912345678）",
+            InputType.TYPE_CLASS_PHONE,
+            "当前选中：手机号输入框 · 输入后按方向键下进入验证码或获取验证码",
+            maxLength = 15,
+            imeAction = android.view.inputmethod.EditorInfo.IME_ACTION_NEXT,
+        )
+        val codeInput = styledField(
+            "请输入 4—8 位短信验证码",
+            InputType.TYPE_CLASS_NUMBER,
+            "当前选中：验证码输入框 · 填完后按「验证登录」完成登录",
+            maxLength = 8,
+            imeAction = android.view.inputmethod.EditorInfo.IME_ACTION_DONE,
+        )
+
+        fun currentTarget(): String = "$selectedCode|${phoneInput.text.toString().trim()}"
+        fun remainingCooldownSeconds(target: String = currentTarget()): Int {
+            if (cooldownTarget.isEmpty() || target != cooldownTarget) return 0
+            return ((cooldownUntil - android.os.SystemClock.elapsedRealtime() + 999L) / 1000L).toInt().coerceAtLeast(0)
+        }
+
+        fun updateAreaLabel() {
+            areaBtn.text = "地区区号：$selectedCode $selectedRegion ▾"
+            if (!sending) {
+                val left = remainingCooldownSeconds()
+                sendBtn.text = if (left > 0) "重发(${left}s)" else "获取验证码"
+            }
+        }
+
+        fun openCustomCodePicker() {
+            childPicker?.dismiss()
+            val input = styledField("输入 1—3 位区号数字（如 1 / 44 / 61 / 886）", InputType.TYPE_CLASS_NUMBER, "", maxLength = 3)
+            input.setText(selectedCode.removePrefix("+"))
+            val box = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(12), dp(20), dp(8))
+                addView(input, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+            val picker = AlertDialog.Builder(activity)
+                .setTitle("自定义区号")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确定") { _, _ ->
+                    val digits = input.text.toString().filter(Char::isDigit)
+                    if (digits.matches(Regex("[1-9]\\d{0,2}"))) {
+                        val known = PhoneLoginClient.countryForCode(digits)
+                        selectedCode = "+$digits"
+                        selectedRegion = known?.name ?: "自定义区号"
+                        updateAreaLabel()
+                        status.text = "已选择 $selectedCode $selectedRegion，请输入手机号"
+                        status.setTextColor(TvStyle.text)
+                    } else {
+                        status.text = "区号需为 1—3 位数字（不以 0 开头）"
+                        status.setTextColor(TvStyle.accent)
+                    }
+                    if (dialog === next && next.isShowing) phoneInput.requestFocus()
+                }
+                .create()
+            picker.setOnDismissListener { if (childPicker === picker) childPicker = null }
+            childPicker = picker
+            picker.show()
+            styleDialogWindowAndButtons(picker)
+            input.requestFocus()
+        }
+
+        fun openAreaPicker() {
+            childPicker?.dismiss()
+            val labels = PhoneLoginClient.COUNTRIES.map { "${it.code}  ${it.name}" } + "自定义区号…"
+            val picker = AlertDialog.Builder(activity)
+                .setTitle("选择国家 / 地区区号")
+                .setItems(labels.toTypedArray()) { _, idx ->
+                    if (idx in PhoneLoginClient.COUNTRIES.indices) {
+                        val chosen = PhoneLoginClient.COUNTRIES[idx]
+                        selectedCode = chosen.code
+                        selectedRegion = chosen.name
+                        updateAreaLabel()
+                        status.text = "已选择 $selectedCode $selectedRegion，请输入手机号"
+                        status.setTextColor(TvStyle.text)
+                        if (dialog === next && next.isShowing) phoneInput.requestFocus()
+                    } else {
+                        openCustomCodePicker()
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .create()
+            picker.setOnDismissListener { if (childPicker === picker) childPicker = null }
+            childPicker = picker
+            picker.show()
+            styleDialogWindowAndButtons(picker)
+            picker.listView?.requestFocus()
+        }
+
+        areaBtn = modalButton(
+            title = "地区区号：$selectedCode $selectedRegion ▾",
+            onFocusHint = { focusHint.text = "当前选中：地区区号 · 按确认切换大陆/港澳台/海外区号" },
+        ) { hideIme(phoneInput); openAreaPicker() }
+
+        val cooldownTicker = object : Runnable {
+            override fun run() {
+                if (dialog !== next || !next.isShowing) return
+                val overallLeft = ((cooldownUntil - android.os.SystemClock.elapsedRealtime() + 999L) / 1000L).toInt()
+                if (overallLeft > 0) {
+                    val targetLeft = remainingCooldownSeconds()
+                    if (!sending) sendBtn.text = if (targetLeft > 0) "重发(${targetLeft}s)" else "获取验证码"
+                    main.postDelayed(this, 1000L)
+                } else {
+                    cooldownTarget = ""
+                    if (!sending) sendBtn.text = "获取验证码"
+                }
+            }
+        }
+
+        val phoneEvents = object : OfficialAccountManager.PhoneEvents {
+            override fun codeSent(maskedMobile: String, retrySeconds: Int) {
+                if (dialog !== next || !next.isShowing) return
+                sending = false
+                cooldownTarget = pendingTarget
+                sentTarget = pendingTarget
+                cooldownUntil = android.os.SystemClock.elapsedRealtime() + retrySeconds * 1000L
+                main.removeCallbacks(cooldownTicker)
+                cooldownTicker.run()
+                status.text = "验证码已发送至 $maskedMobile，请输入短信验证码后点击「验证登录」"
+                status.setTextColor(TvStyle.text)
+                codeInput.requestFocus()
+            }
+
+            override fun signedIn(name: String) {
+                if (dialog === next) {
+                    next.dismiss()
+                    account(manager, anchor)
+                }
+            }
+
+            override fun failed(message: String, canRetryCode: Boolean) {
+                if (dialog !== next || !next.isShowing) return
+                sending = false
+                verifying = false
+                val left = remainingCooldownSeconds()
+                sendBtn.text = if (left > 0) "重发(${left}s)" else "获取验证码"
+                loginBtn.text = "验证登录"
+                status.text = message
+                status.setTextColor(TvStyle.accent)
+                if (canRetryCode) codeInput.requestFocus() else sendBtn.requestFocus()
+            }
+        }
+
+        sendBtn = modalButton(
+            title = "获取验证码",
+            onFocusHint = { focusHint.text = "当前选中：获取验证码 · 发送短信登录验证码到所填号码" },
+        ) {
+            hideIme(phoneInput)
+            if (sending || verifying) return@modalButton
+            val rawNum = phoneInput.text.toString().trim()
+            if (rawNum.isEmpty()) {
+                status.text = "请先输入手机号"
+                status.setTextColor(TvStyle.accent)
+                phoneInput.requestFocus()
+                return@modalButton
+            }
+            val target = "$selectedCode|$rawNum"
+            val left = remainingCooldownSeconds(target)
+            if (left > 0) {
+                status.text = "请等待 ${left} 秒后再重新获取验证码"
+                status.setTextColor(TvStyle.accent)
+                return@modalButton
+            }
+            pendingTarget = target
+            sending = true
+            sendBtn.text = "发送中…"
+            status.text = "正在发送短信验证码…"
+            status.setTextColor(TvStyle.muted)
+            manager.sendPhoneCode(selectedCode, rawNum, phoneEvents)
+        }
+
+        loginBtn = modalButton(
+            title = "验证登录",
+            primary = true,
+            onFocusHint = { focusHint.text = "当前选中：验证登录 · 提交验证码并同步云端收藏与记录" },
+        ) {
+            hideIme(codeInput)
+            if (sending || verifying) return@modalButton
+            val target = currentTarget()
+            if (sentTarget.isEmpty()) {
+                status.text = "请先点击「获取验证码」"
+                status.setTextColor(TvStyle.accent)
+                sendBtn.requestFocus()
+                return@modalButton
+            }
+            if (target != sentTarget) {
+                status.text = "手机号或区号已修改，请重新获取验证码"
+                status.setTextColor(TvStyle.accent)
+                sendBtn.requestFocus()
+                return@modalButton
+            }
+            val code = codeInput.text.toString().trim()
+            if (!code.matches(Regex("[0-9]{4,8}"))) {
+                status.text = "请输入 4—8 位数字验证码"
+                status.setTextColor(TvStyle.accent)
+                codeInput.requestFocus()
+                return@modalButton
+            }
+            verifying = true
+            loginBtn.text = "登录中…"
+            status.text = "正在验证登录…"
+            status.setTextColor(TvStyle.muted)
+            manager.verifyPhoneCode(code, phoneEvents)
+        }
+
+        phoneInput.setOnEditorActionListener { v, actionId, _ ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_NEXT ||
+                actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE ||
+                actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND
+            ) {
+                hideIme(v)
+                if (sentTarget.isNotEmpty() && currentTarget() == sentTarget) codeInput.requestFocus()
+                else sendBtn.requestFocus()
+                true
+            } else false
+        }
+        codeInput.setOnEditorActionListener { v, actionId, _ ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE ||
+                actionId == android.view.inputmethod.EditorInfo.IME_ACTION_GO
+            ) {
+                hideIme(v)
+                loginBtn.requestFocus()
+                true
+            } else false
+        }
+
+        val qrBtn = modalButton(
+            title = "扫码登录",
+            onFocusHint = { focusHint.text = "当前选中：扫码登录 · 切换回红果 App 扫码登录" },
+        ) { hideIme(phoneInput); account(manager, anchor) }
+
+        val closeBtn = modalButton(
+            title = "关闭",
+            onFocusHint = { focusHint.text = "当前选中：关闭 · 按确认返回设置" },
+        ) { hideIme(phoneInput); next.dismiss() }
+
+        root.addView(
+            areaBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(14)
+            },
+        )
+        root.addView(
+            phoneInput,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(10)
+            },
+        )
+        root.addView(
+            codeInput,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(10)
+            },
+        )
+        root.addView(
+            statusPanel,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(12)
+            },
+        )
+
+        val actions = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipToPadding = false
+            clipChildren = false
+        }
+        actions.addView(sendBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(10) })
+        actions.addView(loginBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(10) })
+        actions.addView(qrBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(10) })
+        actions.addView(closeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(
+            actions,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(14)
+            },
+        )
+        root.addView(
+            focusHint,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(12)
+            },
+        )
+
+        areaBtn.nextFocusLeftId = areaBtn.id
+        areaBtn.nextFocusRightId = areaBtn.id
+        areaBtn.nextFocusUpId = areaBtn.id
+        areaBtn.nextFocusDownId = phoneInput.id
+        phoneInput.nextFocusUpId = areaBtn.id
+        phoneInput.nextFocusDownId = codeInput.id
+        codeInput.nextFocusUpId = phoneInput.id
+        codeInput.nextFocusDownId = sendBtn.id
+        sendBtn.nextFocusLeftId = sendBtn.id
+        sendBtn.nextFocusRightId = loginBtn.id
+        sendBtn.nextFocusUpId = codeInput.id
+        sendBtn.nextFocusDownId = sendBtn.id
+        loginBtn.nextFocusLeftId = sendBtn.id
+        loginBtn.nextFocusRightId = qrBtn.id
+        loginBtn.nextFocusUpId = codeInput.id
+        loginBtn.nextFocusDownId = loginBtn.id
+        qrBtn.nextFocusLeftId = loginBtn.id
+        qrBtn.nextFocusRightId = closeBtn.id
+        qrBtn.nextFocusUpId = codeInput.id
+        qrBtn.nextFocusDownId = qrBtn.id
+        closeBtn.nextFocusLeftId = qrBtn.id
+        closeBtn.nextFocusRightId = closeBtn.id
+        closeBtn.nextFocusUpId = codeInput.id
+        closeBtn.nextFocusDownId = closeBtn.id
+
+        val container = ScrollView(activity).apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
+            isFillViewport = true
+            addView(root)
+        }
+        next = AlertDialog.Builder(activity).setView(container).create()
+        open(next, anchor) {
+            main.removeCallbacks(cooldownTicker)
+            childPicker?.dismiss()
+            childPicker = null
+            manager.cancelPhoneLogin()
+            accountRefresh = null
+        }
+        next.window?.setLayout(
+            (activity.resources.displayMetrics.widthPixels * 0.66f).toInt().coerceAtMost(dp(680)),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        areaBtn.requestFocus()
+        areaBtn.post { if (dialog === next && next.isShowing) areaBtn.requestFocus() }
     }
     fun confirm(title: String,message: String,anchor: View?,action: ()->Unit) {
         val next=AlertDialog.Builder(activity).setTitle(title).setMessage(message).setNegativeButton("取消",null).setPositiveButton("确认") { _,_-> action() }.create()

@@ -47,6 +47,7 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
             changed(); return
         }
         val ticket = ++epoch
+        val startedWithAccount = library.isUsingAccountFavorites()
         val owned = RequestScope()
         scope = owned
         running = true
@@ -88,6 +89,10 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
                         if (ticket != epoch) return@post
                         futureRef?.let { activeJobs.remove(it) }
                         inFlight--
+                        if (library.isUsingAccountFavorites() != startedWithAccount) {
+                            stop()
+                            return@post
+                        }
                         if (aborted) {
                             finishIfDone()
                             return@post

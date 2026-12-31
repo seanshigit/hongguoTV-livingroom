@@ -142,6 +142,53 @@ class AccountDialogFocusAuditTest {
             Regex("""closeBtn\.post\s*\{[^}]*closeBtn\.requestFocus\(\)[^}]*\}""").containsMatchIn(accountBody) &&
                 accountBody.contains("refreshBtn.requestFocus()"),
         )
+        assertTrue(
+            "QR dialog must offer 手机号登录 entry and phoneAccount must use modalButton with country code picker",
+            accountBody.contains("\"手机号登录\"") &&
+                toolsSrc.contains("private fun phoneAccount(") &&
+                toolsSrc.contains("PhoneLoginClient.COUNTRIES") &&
+                !extractFunctionBody(toolsSrc, toolsSrc.indexOf("private fun phoneAccount(")).contains("Button(activity)"),
+        )
+
+        val closeBody = extractFunctionBody(toolsSrc, toolsSrc.indexOf("fun close("))
+        assertTrue(
+            "TvTools.close() must synchronously run dialogCleanup, clear dialog, close phone, and dismiss previous (BUG-C1)",
+            closeBody.contains("val previous = dialog") &&
+                closeBody.contains("val cleanup = dialogCleanup") &&
+                closeBody.contains("cleanup?.invoke()") &&
+                closeBody.contains("previous?.dismiss()"),
+        )
+        val phoneBody = extractFunctionBody(toolsSrc, toolsSrc.indexOf("private fun phoneAccount("))
+        assertTrue(
+            "TvTools.phoneAccount() must track per-target monotonic cooldown via SystemClock.elapsedRealtime() and cooldownTarget (BUG-C4), guard SMS phone mismatch via sentTarget, set IME actions/filters, and hide soft keyboard (BUG-REG-1)",
+            phoneBody.contains("SystemClock.elapsedRealtime()") &&
+                phoneBody.contains("cooldownTarget") &&
+                phoneBody.contains("sentTarget") &&
+                phoneBody.contains("IME_ACTION_NEXT") &&
+                phoneBody.contains("IME_ACTION_DONE") &&
+                phoneBody.contains("hideSoftInputFromWindow") &&
+                phoneBody.contains("LengthFilter(maxLength)") &&
+                phoneBody.contains("hintDesc.isNotEmpty()") &&
+                !phoneBody.contains("System.currentTimeMillis()"),
+        )
+
+        val accountMgrSrc = readSource("OfficialAccountManager.kt")
+        val startQrBody = extractFunctionBody(accountMgrSrc, accountMgrSrc.indexOf("fun startQr("))
+        val sendBody = extractFunctionBody(accountMgrSrc, accountMgrSrc.indexOf("fun sendPhoneCode("))
+        val verifyBody = extractFunctionBody(accountMgrSrc, accountMgrSrc.indexOf("fun verifyPhoneCode("))
+        assertTrue(
+            "OfficialAccountManager.startQr() must cancelPhoneLogin() first and assign qrFuture inside synchronized(lock) (BUG-C3/C4)",
+            startQrBody.contains("cancelPhoneLogin()") &&
+                startQrBody.contains("qrFuture = submitted"),
+        )
+        assertTrue(
+            "sendPhoneCode() and verifyPhoneCode() must invoke events.failed on early return, load passportPrefs on phoneWorker, and guard phoneFuture under lock (BUG-C2/C4)",
+            sendBody.contains("events.failed(\"当前状态暂不可发送验证码\", canRetryCode = false)") &&
+                verifyBody.contains("events.failed(\"当前状态暂不可验证登录\", canRetryCode = false)") &&
+                sendBody.indexOf("phoneWorker.submit") in 0 until sendBody.indexOf("passportPrefs.getString(\"intl_device\"") &&
+                sendBody.contains("phoneFuture = submitted") &&
+                verifyBody.contains("phoneFuture = submitted"),
+        )
     }
 
     @Test

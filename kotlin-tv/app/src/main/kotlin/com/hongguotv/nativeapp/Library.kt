@@ -37,6 +37,7 @@ class Library(context: Context) {
     private val homePrefs by lazy { app.getSharedPreferences("native-home-cache-v1", Context.MODE_PRIVATE) }
     private val legacyCollectionPrefs by lazy { app.getSharedPreferences("native-season-collections-v1", Context.MODE_PRIVATE) }
     private val collectionPrefs by lazy { app.getSharedPreferences("native-season-collections-v2", Context.MODE_PRIVATE) }
+    private val devicePlaybackPrefs by lazy { app.getSharedPreferences("native-device-playback-v1", Context.MODE_PRIVATE) }
     private val collectionCache = mutableMapOf<String, SeasonCollection>()
     private val seriesToCollectionStem = mutableMapOf<String, String>()
     private val writes = LatestWriteQueue<String, () -> Any?>("hongguotv-library-write", write = { batch -> commit(prefs, batch) },
@@ -44,6 +45,8 @@ class Library(context: Context) {
     private val homeWrites = LatestWriteQueue<String, () -> Any?>("hongguotv-home-write", write = { batch -> commit(homePrefs, batch) },
         failed = { Log.w("HongguoTV", "Home cache commit failed") })
     private var index: LibraryIndex? = null
+    private var localDecoderMode: DecoderMode = DecoderMode.AUTO
+    private var localVideoEnhanceMode: VideoEnhanceMode = VideoEnhanceMode.OFF
     private var accountHistory: LibraryIndex? = null
     private var accountEvents: AccountHistoryEvents? = null
     private var accountFavorites: MutableList<Series>? = null
@@ -102,7 +105,9 @@ class Library(context: Context) {
                     val col = RelatedWorks.decodeCollection(encoded) ?: return@forEach
                     collections[col.stem] = col
                 }
-                Triple(loaded, cached, Pair(stamps, collections))
+                val decMode = DecoderMode.fromStored(devicePlaybackPrefs.getString("decoderMode", null))
+                val enhMode = VideoEnhanceMode.fromStored(devicePlaybackPrefs.getString("videoEnhanceMode", null))
+                Triple(loaded, cached, Triple(stamps, collections, decMode to enhMode))
             }
             main.post {
                 loading = false
@@ -110,8 +115,10 @@ class Library(context: Context) {
                 val ready = readyCallbacks.toList(); readyCallbacks.clear()
                 val errors = errorCallbacks.toList(); errorCallbacks.clear()
                 result.onSuccess { (loaded, cached, meta) ->
-                    val (stamps, collections) = meta
+                    val (stamps, collections, deviceModes) = meta
                     index = loaded; homes.putAll(cached); homeSavedAt.putAll(stamps)
+                    localDecoderMode = deviceModes.first
+                    localVideoEnhanceMode = deviceModes.second
                     collections.values.forEach { col ->
                         collectionCache[col.stem] = col
                         col.seasons.forEach { w -> seriesToCollectionStem[w.series.id] = col.stem }
@@ -163,6 +170,7 @@ class Library(context: Context) {
         }
         writes.submit(batch)
     }
+    fun isUsingAccountFavorites(): Boolean = accountFavorites != null
     fun favorites() = accountFavorites?.toList() ?: state().favorites()
     fun guestFavorites() = state().favorites()
     fun favorite(id: String) = accountFavorites?.any { it.id == id } ?: state().favorite(id)
@@ -285,6 +293,22 @@ class Library(context: Context) {
             if (next != playbackCacheMb) {
                 state().settings = state().settings.copy(playbackCacheMb = next)
                 put("playbackCacheMb", next)
+            }
+        }
+    var decoderMode: DecoderMode
+        get() = localDecoderMode
+        set(value) {
+            if (value != localDecoderMode) {
+                localDecoderMode = value
+                if (!closed) devicePlaybackPrefs.edit().putString("decoderMode", value.storedValue).apply()
+            }
+        }
+    var videoEnhanceMode: VideoEnhanceMode
+        get() = localVideoEnhanceMode
+        set(value) {
+            if (value != localVideoEnhanceMode) {
+                localVideoEnhanceMode = value
+                if (!closed) devicePlaybackPrefs.edit().putString("videoEnhanceMode", value.storedValue).apply()
             }
         }
     fun snapshot() = state().snapshot()

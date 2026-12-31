@@ -57,26 +57,53 @@ internal class CommentTransport(
             "device_id" to identity.values.getValue("device_id"),
         )
         val body = payload.toString().toByteArray(Charsets.UTF_8)
-        val base = "https://api5-normal-sinfonlineb.fqnovel.com/novel/commentapi/comment/list/$episode/v1/"
-        val signed = signer.signJsonPost(base, values, body)
-        val request = Request.Builder()
-            .url(signed.url)
-            .header("User-Agent", "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)")
-            .header("Accept", "application/json")
-            .header("X-XS-From-Web", "0")
-            .header("Sdk-Version", "2")
-            .header("Comment-Source", source.toString())
-            .header("Server-Channel", channel.toString())
-            .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
-        signed.headers.forEach { (k, v) -> request.header(k, v) }
-        if (identity.cookie.isNotBlank()) request.header("Cookie", identity.cookie)
-        return RequestScope.execute(http.newCall(request.build())) { response ->
-            if (!response.isSuccessful) throw IOException("弹幕读取失败（HTTP ${response.code}）")
-            val bytes = response.body?.byteStream()?.let { readCommentBytes(it, 2 * 1024 * 1024) }
-                ?: throw IOException("弹幕响应为空")
-            if (bytes.size > 2 * 1024 * 1024) throw IOException("弹幕响应过大")
-            JSONObject(String(bytes, Charsets.UTF_8))
+        var lastFailure: IOException? = null
+        for (host in HOSTS) {
+            RequestScope.ensureActive()
+            val base = "https://$host/novel/commentapi/comment/list/$episode/v1/"
+            val signed = signer.signJsonPost(base, values, body)
+            val request = Request.Builder()
+                .url(signed.url)
+                .header("User-Agent", "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)")
+                .header("Accept", "application/json")
+                .header("X-XS-From-Web", "0")
+                .header("Sdk-Version", "2")
+                .header("Comment-Source", source.toString())
+                .header("Server-Channel", channel.toString())
+                .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            signed.headers.forEach { (k, v) -> request.header(k, v) }
+            if (identity.cookie.isNotBlank()) request.header("Cookie", identity.cookie)
+            try {
+                return RequestScope.execute(http.newCall(request.build())) { response ->
+                    if (!response.isSuccessful) {
+                        throw HttpStatusException(
+                            response.code,
+                            response.header("Retry-After"),
+                            "弹幕读取失败（HTTP ${response.code}）",
+                        )
+                    }
+                    val bytes = response.body?.byteStream()?.let { readCommentBytes(it, 2 * 1024 * 1024) }
+                        ?: throw IOException("弹幕响应为空")
+                    if (bytes.size > 2 * 1024 * 1024) throw IOException("弹幕响应过大")
+                    JSONObject(String(bytes, Charsets.UTF_8))
+                }
+            } catch (error: IOException) {
+                RequestScope.ensureActive()
+                if (!NetworkRetry.isTransient(error)) throw error
+                if (lastFailure == null) lastFailure = error
+                else if (error !== lastFailure) lastFailure.addSuppressed(error)
+            }
         }
+        throw lastFailure ?: IOException("弹幕读取失败")
+    }
+
+    companion object {
+        internal val HOSTS = listOf(
+            "api5-normal-sinfonlineb.fqnovel.com",
+            "api5-normal-sinfonlinec.fqnovel.com",
+            "api5-normal-lf.fqnovel.com",
+            "api5-normal-sinfonlinea.fqnovel.com",
+        )
     }
 }
 
@@ -84,8 +111,9 @@ internal class CommentTransport(
 class TimedComments(
     http: OkHttpClient = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).followRedirects(false).build(),
     playbackSession: PlaybackDeviceSession = PlaybackDeviceSession.shared,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
-    private val transport = CommentTransport(playbackSession, http)
+    private val transport = CommentTransport(playbackSession, http, PlaybackV5Signer(clock))
     private val cache = linkedMapOf<String, Pair<Long, String>>()
 
     fun clearCache() = synchronized(cache) { cache.clear() }
@@ -97,7 +125,7 @@ class TimedComments(
         val key = "$series/$episode/$start/$duration/$cursor"
         synchronized(cache) {
             cache[key]
-                ?.takeIf { System.currentTimeMillis() - it.first < 60000 }
+                ?.takeIf { clock() - it.first in 0L until 60000L }
                 ?.let { return JSONObject(it.second) }
         }
         val payload = JSONObject()
@@ -121,7 +149,7 @@ class TimedComments(
             )
         val result = parse(transport.read(episode, payload, 601, 1000), series, episode, start, duration)
         synchronized(cache) {
-            cache[key] = System.currentTimeMillis() to result.toString()
+            cache[key] = clock() to result.toString()
             while (cache.size > 64) cache.remove(cache.keys.first())
         }
         return result

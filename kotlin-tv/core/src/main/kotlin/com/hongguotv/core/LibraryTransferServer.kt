@@ -39,8 +39,11 @@ class LibraryTransferServer(address: String,private val backup: String,private v
             while(!stopped.get() && System.nanoTime()<deadline) {
                 val socket=try { listener.accept() } catch(_: SocketTimeoutException) { continue }
                 active=socket
-                socket.use { it.soTimeout=2000; if(!stopped.get()) runCatching { handle(it) } }
-                active=null
+                try {
+                    socket.use { it.soTimeout=2000; if(!stopped.get()) runCatching { handle(it) } }
+                } finally {
+                    active=null
+                }
             }
         } catch(_: Exception) { /* Closing the TV dialog interrupts accept/read. */ }
         finally { if(!stopped.get()) expire() else close() }
@@ -87,7 +90,7 @@ class LibraryTransferServer(address: String,private val backup: String,private v
             val count=input.read(bytes,offset,minOf(8192,length-offset)); if(count<0) return; offset+=count
         }
         val data=runCatching { LibraryBackup.decode(bytes.toString(Charsets.UTF_8)) }.getOrNull() ?: return respond(socket,400,"备份格式无效，请选择本应用导出的 JSON 文件")
-        if(stopped.get() || System.nanoTime()>=deadline) return respond(socket,410,"二维码已过期")
+        if(System.nanoTime()>=deadline || !stopped.compareAndSet(false,true)) return respond(socket,410,"二维码已过期")
         try { respond(socket,200,"已发送到电视，请用遥控器确认恢复。确认前不会更改记录。") }
         finally { close(); onImport(data) }
     }

@@ -49,7 +49,11 @@
 
 - ZXing core（本机生成手机输入与更新二维码）：https://github.com/zxing/zxing — Apache-2.0
 - Kotlin 标准库：https://github.com/JetBrains/kotlin — Apache-2.0
-- AndroidX Media3：https://github.com/androidx/media — Apache-2.0
+- AndroidX Media3（含 `media3-exoplayer` / `media3-effect` / `media3-ui`）：https://github.com/androidx/media — Apache-2.0
+- AMD FidelityFX CAS（Contrast Adaptive Sharpening 着色器算法参考）：https://github.com/GPUOpen-Effects/FidelityFX-CAS — MIT
+- AMD FidelityFX FSR 1.0（EASU / RCAS 着色器算法参考）：https://github.com/GPUOpen-Effects/FidelityFX-FSR — MIT
+- Qualcomm Snapdragon Game Super Resolution 1（SGSR 1 空间超分着色器算法参考）：https://github.com/SnapdragonGameStudios/snapdragon-gsr — BSD-3-Clause
+- Anime4K（漫剧解析式去模糊与高光钳位算法参考）：https://github.com/bloc97/Anime4K — MIT
 - OkHttp / Okio：https://github.com/square/okhttp / https://github.com/square/okio — Apache-2.0
 - Bouncy Castle SM3：https://github.com/bcgit/bc-java — MIT
 - jsoup（仅解析官网 HTML，不执行网页脚本）：https://jsoup.org/ — MIT

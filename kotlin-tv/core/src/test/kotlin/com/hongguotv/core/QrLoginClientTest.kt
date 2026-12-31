@@ -97,4 +97,94 @@ class QrLoginClientTest {
         val login = QrLoginClient(http, PlaybackDeviceSession { DeviceRegister.Registered("333", "444") })
         assertThrows(IOException::class.java) { login.verify(session) }
     }
+
+    @Test
+    fun failedCompletionClearsTokenAndCookiesSoSubsequentPollCannotReuseStaleSession() {
+        var checkCalls = 0
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            when (request.url.encodedPath) {
+                "/passport/web/get_qrcode/" -> response(
+                    request,
+                    JSONObject().put("message", "success").put(
+                        "data",
+                        JSONObject().put("token", "fixture-token").put("qrcode", png()).put("expire_time", 180),
+                    ).toString(),
+                    "csrf=fixture; Path=/; Secure",
+                )
+                "/passport/web/check_qrconnect/" -> {
+                    checkCalls++
+                    response(request, """{"message":"success","data":{"status":"confirmed","redirect_url":"https://hongguoduanju.com/passport/finish"}}""")
+                }
+                "/passport/finish" -> response(request, "ok") // Missing sessionid -> complete() fails!
+                else -> error("Unexpected endpoint: ${request.url.encodedPath}")
+            }
+        }.build()
+        val login = QrLoginClient(http, PlaybackDeviceSession { DeviceRegister.Registered("333", "444") }) { 1_700_000_000_000L }
+        login.start()
+        assertThrows(IOException::class.java) { login.poll() }
+        assertEquals(1, checkCalls)
+        // Token must have been cleared by finally { cancel() }, so a second poll does not hit the network.
+        val afterFail = assertThrows(IOException::class.java) { login.poll() }
+        assertTrue(afterFail.message.orEmpty().contains("结束"))
+        assertEquals(1, checkCalls)
+    }
+
+    @Test
+    fun concurrentCancelDoesNotBlockOnInFlightHttpAndVerifyUsesIsolatedCookies() {
+        val qrEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseQr = java.util.concurrent.CountDownLatch(1)
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            when (request.url.encodedPath) {
+                "/passport/web/get_qrcode/" -> {
+                    qrEntered.countDown()
+                    releaseQr.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    response(
+                        request,
+                        JSONObject().put("message", "success").put(
+                            "data",
+                            JSONObject().put("token", "stale-token").put("qrcode", png()).put("expire_time", 180),
+                        ).toString(),
+                        "csrf=stale; Path=/",
+                    )
+                }
+                "/passport/account/info/v2/" -> {
+                    assertFalse("verify() must not leak start()/poll() csrf cookies", request.header("Cookie").orEmpty().contains("csrf="))
+                    response(request, """{"message":"success","data":{"user_id_str":"123","name":"并发校验"}}""")
+                }
+                else -> error("Unexpected endpoint: ${request.url.encodedPath}")
+            }
+        }.build()
+        val login = QrLoginClient(http, PlaybackDeviceSession { DeviceRegister.Registered("333", "444") }) { 1_700_000_000_000L }
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val startFuture = pool.submit<Result<QrChallenge>> { runCatching { login.start() } }
+            assertTrue(qrEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+            // cancel() returns immediately without blocking on start()'s HTTP call.
+            val t0 = System.nanoTime()
+            login.cancel()
+            val cancelMs = (System.nanoTime() - t0) / 1_000_000.0
+            assertTrue("QrLoginClient.cancel() must not block on in-flight HTTP, took ${cancelMs}ms", cancelMs < 100.0)
+
+            // verify() executes cleanly using isolated localJar while start() is still blocked in-flight.
+            val existing = AccountSession(
+                "123",
+                "原名",
+                "sessionid=existing",
+                VendorConstants.device + mapOf("device_id" to "333", "iid" to "444", "cdid" to "11111111-2222-3333-4444-555555555555"),
+            )
+            login.verify(existing)
+
+            releaseQr.countDown()
+            val outcome = startFuture.get(3, java.util.concurrent.TimeUnit.SECONDS)
+            assertTrue("Stale start() after cancel() must fail with IOException", outcome.exceptionOrNull() is IOException)
+            // Token must not have been committed.
+            assertThrows(IOException::class.java) { login.poll() }
+        } finally {
+            releaseQr.countDown()
+            pool.shutdownNow()
+        }
+    }
 }

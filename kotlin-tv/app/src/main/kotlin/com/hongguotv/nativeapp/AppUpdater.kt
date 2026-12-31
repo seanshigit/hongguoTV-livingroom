@@ -27,7 +27,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
 /** Foreground-only updater: no background service, and no networking or prompts during playback. */
-class AppUpdater(private val activity: Activity, private val idle: () -> Boolean) {
+class AppUpdater(
+    private val activity: Activity,
+    private val idle: () -> Boolean,
+    private val styleDialog: (AlertDialog) -> Unit = {},
+) {
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val channel = AppUpdateChannel.forPackageName(activity.packageName)
@@ -127,13 +131,16 @@ class AppUpdater(private val activity: Activity, private val idle: () -> Boolean
             .setNegativeButton("稍后", null).setPositiveButton("检查更新", null).create()
         dialog = next
         next.setOnDismissListener {
-            if (dialog === next) { dialog = null; statusView = null }
-            if (active) {
-                val target = from?.takeIf { it.isAttachedToWindow } ?: activity.currentFocus
-                target?.requestFocus()
+            if (dialog === next) {
+                dialog = null; statusView = null
+                if (active) {
+                    val target = from?.takeIf { it.isAttachedToWindow } ?: activity.currentFocus
+                    target?.requestFocus()
+                }
             }
         }
         next.show()
+        styleDialog(next)
         next.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { when { ready -> install(); available != null -> download(true); else -> check(true) } }
         next.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
             available?.let { preferences.edit().putLong("deferred_code", it.versionCode).putLong("deferred_until", System.currentTimeMillis()+24*60*60*1000L).apply() }
@@ -142,7 +149,7 @@ class AppUpdater(private val activity: Activity, private val idle: () -> Boolean
         renderActions()
         next.getButton(AlertDialog.BUTTON_POSITIVE).post { if (dialog === next) next.getButton(AlertDialog.BUTTON_POSITIVE).requestFocus() }
     }
-    private fun <T> work(action: (Int) -> T, done: (T) -> Unit) {
+    private fun <T> work(action: (Int) -> T, showOnError: Boolean = false, done: (T) -> Unit) {
         busy = true; renderActions(); val ticket = ++generation
         task = worker.submit {
             try {
@@ -152,6 +159,7 @@ class AppUpdater(private val activity: Activity, private val idle: () -> Boolean
                 main.post { if (active && generation == ticket) {
                     busy = false; ready = false; retryAfter = System.currentTimeMillis()+30*60*1000L
                     updateStatus(if (e is IOException) e.message ?: "更新失败，请重试" else "更新校验失败，请重试"); renderActions()
+                    if (showOnError && dialog == null) show(anchor?.takeIf { it.isAttachedToWindow } ?: activity.currentFocus)
                 } }
             }
         }
@@ -200,7 +208,7 @@ class AppUpdater(private val activity: Activity, private val idle: () -> Boolean
     private fun install() {
         val update = available ?: return
         if (busy || !active || !ready) return
-        work({ validateApk(update) }) {
+        work({ validateApk(update) }, showOnError = true) {
             try {
                 if (!activity.packageManager.canRequestPackageInstalls()) {
                     permissionRequested = true
@@ -210,7 +218,11 @@ class AppUpdater(private val activity: Activity, private val idle: () -> Boolean
                     activity.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).apply { clipData = ClipData.newRawUri("更新安装包", uri) })
                 }
-            } catch (_: Exception) { permissionRequested = false; updateStatus("电视未提供安装或授权入口，请通过系统文件管理器安装新版") }
+            } catch (_: Exception) {
+                permissionRequested = false
+                updateStatus("电视未提供安装或授权入口，请通过系统文件管理器安装新版")
+                if (dialog == null) show(anchor?.takeIf { it.isAttachedToWindow } ?: activity.currentFocus)
+            }
         }
     }
 }

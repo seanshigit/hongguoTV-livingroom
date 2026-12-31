@@ -369,4 +369,25 @@ class PlaybackCacheTest {
             directory.deleteRecursively()
         }
     }
+
+    @Test fun oversizedWriteAndWriteAsyncAreRejectedWithoutEvictingValidEntries() {
+        val directory = Files.createTempDirectory("hongguotv-playback-cache-oversized").toFile()
+        val cache = PlaybackCache(directory, 16)
+        try {
+            val valid = ByteArray(8) { (it + 7).toByte() }
+            cache.write("ep:keep", 0, valid)
+            assertArrayEquals(valid, cache.read("ep:keep", 0, 8))
+
+            // Both sync write and async writeAsync > limit must be rejected without thrashing existing valid entries.
+            cache.write("ep:too-big-sync", 0, ByteArray(24) { 1 })
+            cache.writeAsync("ep:too-big-async", 0, ByteArray(24) { 2 })
+            assertNull(cache.read("ep:too-big-sync", 0, 24))
+            assertNull(cache.read("ep:too-big-async", 0, 24))
+            assertArrayEquals("Oversized writes must never evict existing cached entries", valid, cache.read("ep:keep", 0, 8))
+            assertEquals(8L, cache.stats().bytes)
+        } finally {
+            cache.close()
+            directory.deleteRecursively()
+        }
+    }
 }

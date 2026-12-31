@@ -87,15 +87,24 @@ internal class FeedCache(
 
     private val lock = Any()
     private val entries = LinkedHashMap<String, CachedEntry>(capacity + 1, 0.75f, true)
+    private val generations = HashMap<String, Long>()
+
+    fun generationOf(key: String): Long = synchronized(lock) { generations[key] ?: 0L }
+
+    fun bumpGeneration(key: String): Long = synchronized(lock) {
+        val next = (generations[key] ?: 0L) + 1L
+        generations[key] = next
+        entries.remove(key)
+        next
+    }
 
     fun get(key: String): FeedSnapshot? = synchronized(lock) {
-        val entry = entries[key] ?: return null
-        val age = clock() - entry.snapshot.updatedAt
-        if (age !in 0L..ttlMs) {
-            entries.remove(key)
-            return null
-        }
-        entry.snapshot
+        getLiveEntryLocked(key)?.snapshot
+    }
+
+    fun getWithGeneration(key: String): Pair<Long, FeedSnapshot?> = synchronized(lock) {
+        val gen = generations[key] ?: 0L
+        gen to getLiveEntryLocked(key)?.snapshot
     }
 
     fun put(snapshot: FeedSnapshot, seenIds: HashSet<String>? = null) = synchronized(lock) {
@@ -104,21 +113,39 @@ internal class FeedCache(
         trimLocked()
     }
 
-    fun update(key: String, transform: (FeedSnapshot?, HashSet<String>?) -> Pair<FeedSnapshot, HashSet<String>?>): FeedSnapshot =
+    fun putIfGeneration(expectedGen: Long, snapshot: FeedSnapshot, seenIds: HashSet<String>? = null): Boolean =
         synchronized(lock) {
-            val existing = entries[key]?.let { entry ->
-                val age = clock() - entry.snapshot.updatedAt
-                if (age in 0L..ttlMs) entry else {
-                    entries.remove(key)
-                    null
-                }
-            }
-            val (updated, updatedSeen) = transform(existing?.snapshot, existing?.seenIds)
-            entries.remove(updated.key)
-            entries[updated.key] = CachedEntry(updated, updatedSeen)
+            if ((generations[snapshot.key] ?: 0L) != expectedGen) return false
+            entries.remove(snapshot.key)
+            entries[snapshot.key] = CachedEntry(snapshot, seenIds)
             trimLocked()
-            updated
+            true
         }
+
+    fun updateIfGeneration(
+        key: String,
+        expectedGen: Long,
+        transform: (FeedSnapshot?, HashSet<String>?) -> Pair<FeedSnapshot, HashSet<String>?>?,
+    ): FeedSnapshot? = synchronized(lock) {
+        if ((generations[key] ?: 0L) != expectedGen) return null
+        val existing = getLiveEntryLocked(key)
+        val result = transform(existing?.snapshot, existing?.seenIds) ?: return null
+        val (updated, updatedSeen) = result
+        entries.remove(updated.key)
+        entries[updated.key] = CachedEntry(updated, updatedSeen)
+        trimLocked()
+        updated
+    }
+
+    private fun getLiveEntryLocked(key: String): CachedEntry? {
+        val entry = entries[key] ?: return null
+        val age = clock() - entry.snapshot.updatedAt
+        if (age !in 0L..ttlMs) {
+            entries.remove(key)
+            return null
+        }
+        return entry
+    }
 
     fun remove(key: String) = synchronized(lock) {
         entries.remove(key)
@@ -144,7 +171,7 @@ internal class FeedCache(
     }
 }
 
-/** Thread-safe bounded LRU + TTL cache for prefetched raw [CatalogPage] slices (`"$key#p$page"`). */
+/** Thread-safe bounded LRU + TTL cache for prefetched raw [CatalogPage] slices (`"$key#g$gen#p$page"`). */
 internal class TimedSliceCache(
     private val clock: () -> Long = System::currentTimeMillis,
     private val capacity: Int = FeedCache.DEFAULT_CAPACITY,
@@ -241,35 +268,40 @@ internal class SingleFlight(
             }
         }
         if (startedNew) {
-            try {
-                executor.execute {
-                    var result: T? = null
-                    var failure: Throwable? = null
-                    try {
-                        result = flight.scope.run(loader)
-                    } catch (t: Throwable) {
-                        failure = t
-                    } finally {
-                        synchronized(lock) {
-                            if (inFlight[key] === flight) {
-                                inFlight.remove(key)
+            val alreadyCancelled = synchronized(lock) { flight.cancelled }
+            if (alreadyCancelled) {
+                flight.future.completeExceptionally(IOException("请求已取消"))
+            } else {
+                try {
+                    executor.execute {
+                        var result: T? = null
+                        var failure: Throwable? = null
+                        try {
+                            result = flight.scope.run(loader)
+                        } catch (t: Throwable) {
+                            failure = t
+                        } finally {
+                            synchronized(lock) {
+                                if (inFlight[key] === flight) {
+                                    inFlight.remove(key)
+                                }
+                            }
+                            if (failure != null) {
+                                flight.future.completeExceptionally(failure)
+                            } else {
+                                @Suppress("UNCHECKED_CAST")
+                                flight.future.complete(result as T)
                             }
                         }
-                        if (failure != null) {
-                            flight.future.completeExceptionally(failure)
-                        } else {
-                            @Suppress("UNCHECKED_CAST")
-                            flight.future.complete(result as T)
+                    }
+                } catch (rejected: Throwable) {
+                    synchronized(lock) {
+                        if (inFlight[key] === flight) {
+                            inFlight.remove(key)
                         }
                     }
+                    flight.future.completeExceptionally(rejected)
                 }
-            } catch (rejected: Throwable) {
-                synchronized(lock) {
-                    if (inFlight[key] === flight) {
-                        inFlight.remove(key)
-                    }
-                }
-                flight.future.completeExceptionally(rejected)
             }
         }
         return object : Handle<T> {
@@ -312,16 +344,20 @@ internal class SingleFlight(
     }
 
     fun cancelAll() {
-        val activeScopes = synchronized(lock) {
-            val scopes = ArrayList<RequestScope>(inFlight.size)
+        val activeFlights = synchronized(lock) {
+            val flights = ArrayList<Flight<*>>(inFlight.size)
             for (flight in inFlight.values) {
                 flight.cancelled = true
-                scopes += flight.scope
+                flights += flight
             }
             inFlight.clear()
-            scopes
+            flights
         }
-        activeScopes.forEach { it.cancelAsync(cancelExecutor) }
+        val cancelledError = IOException("请求已取消")
+        activeFlights.forEach { flight ->
+            flight.future.completeExceptionally(cancelledError)
+            flight.scope.cancelAsync(cancelExecutor)
+        }
     }
 
     internal fun activeCount(): Int = synchronized(lock) { inFlight.size }

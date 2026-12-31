@@ -57,25 +57,52 @@ class QrLoginClient(
 ) {
     private val http = http.newBuilder().followRedirects(false).followSslRedirects(false).cookieJar(CookieJar.NO_COOKIES).build()
     private val base = "https://hongguoduanju.com/".toHttpUrl()
+    private val stateLock = Any()
     private val cookies = mutableListOf<Cookie>()
+    private var attemptGen = 0L
     private var token: String? = null
     private var expiresAt = 0L
 
     private fun allowed(url: HttpUrl) = url.isHttps && url.username.isEmpty() && url.password.isEmpty() &&
         url.port == 443 && url.fragment == null && (url.host == base.host || url.host.endsWith(".${base.host}"))
 
-    private fun request(url: HttpUrl): Pair<Int, Pair<String, String?>> {
+    private fun request(
+        url: HttpUrl,
+        expectedGen: Long? = null,
+        localJar: MutableList<Cookie>? = null,
+    ): Pair<Int, Pair<String, String?>> {
         if (!allowed(url)) throw IOException("扫码登录跳转地址无效")
+        val now = clock()
+        val cookieHeader = if (localJar != null) {
+            localJar.filter { it.expiresAt > now && it.matches(url) }.joinToString("; ") { "${it.name}=${it.value}" }
+        } else {
+            synchronized(stateLock) {
+                if (expectedGen != null && attemptGen != expectedGen) throw IOException("扫码会话已结束")
+                cookies.filter { it.expiresAt > now && it.matches(url) }.joinToString("; ") { "${it.name}=${it.value}" }
+            }
+        }
         val request = Request.Builder().url(url)
             .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
             .header("Referer", base.toString()).header("Origin", "https://${base.host}")
             .header("Accept", "application/json, text/javascript")
-        val current = cookies.filter { it.expiresAt > clock() && it.matches(url) }
-        if (current.isNotEmpty()) request.header("Cookie", current.joinToString("; ") { "${it.name}=${it.value}" })
+        if (cookieHeader.isNotEmpty()) request.header("Cookie", cookieHeader)
         return RequestScope.execute(http.newCall(request.build())) { response ->
-            Cookie.parseAll(url, response.headers).forEach { cookie ->
-                cookies.removeAll { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
-                if (cookie.expiresAt > clock()) cookies += cookie
+            val parsed = Cookie.parseAll(url, response.headers)
+            val stamp = clock()
+            if (localJar != null) {
+                parsed.forEach { cookie ->
+                    localJar.removeAll { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
+                    if (cookie.expiresAt > stamp) localJar += cookie
+                }
+            } else {
+                synchronized(stateLock) {
+                    if (expectedGen == null || attemptGen == expectedGen) {
+                        parsed.forEach { cookie ->
+                            cookies.removeAll { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
+                            if (cookie.expiresAt > stamp) cookies += cookie
+                        }
+                    }
+                }
             }
             val body = response.body ?: throw IOException("扫码登录响应为空")
             val buffer = ByteArray(8192); val output = ByteArrayOutputStream()
@@ -91,13 +118,18 @@ class QrLoginClient(
         }
     }
 
-    private fun webJson(path: String, params: Map<String, String> = emptyMap()): JSONObject {
+    private fun webJson(
+        path: String,
+        params: Map<String, String> = emptyMap(),
+        expectedGen: Long? = null,
+        localJar: MutableList<Cookie>? = null,
+    ): JSONObject {
         val url = base.newBuilder().encodedPath(path)
             .addQueryParameter("aid", "513755").addQueryParameter("passport_jssdk_version", "3.4.10")
             .addQueryParameter("passport_jssdk_type", "normal").addQueryParameter("account_sdk_source", "web")
             .addQueryParameter("is_from_ttaccountsdk", "1").addQueryParameter("language", "zh")
         params.forEach { (key, value) -> url.addQueryParameter(key, value) }
-        val (status, response) = request(url.build())
+        val (status, response) = request(url.build(), expectedGen = expectedGen, localJar = localJar)
         if (status != 200) throw IOException("扫码登录服务暂不可用")
         val payload = try { JSONObject(response.first) } catch (e: Exception) { throw IOException("扫码登录响应无效", e) }
         if (payload.has("code") && payload.optInt("code", -1) != 0 ||
@@ -106,8 +138,14 @@ class QrLoginClient(
     }
 
     fun start(): QrChallenge {
-        cancel()
-        val data = webJson("/passport/web/get_qrcode/", mapOf("next" to base.toString()))
+        val gen = synchronized(stateLock) {
+            attemptGen++
+            token = null
+            expiresAt = 0L
+            cookies.clear()
+            attemptGen
+        }
+        val data = webJson("/passport/web/get_qrcode/", mapOf("next" to base.toString()), expectedGen = gen)
         val nextToken = data.str("token")
         if (nextToken.isBlank() || nextToken.length > 8192) throw IOException("二维码响应无效")
         val image = data.str("qrcode").substringAfter("base64,", data.str("qrcode"))
@@ -121,67 +159,93 @@ class QrLoginClient(
         val raw = data.optLong("expire_time", 180)
         val seconds = when { raw > 1_000_000_000_000L -> (raw - now) / 1000; raw > 1_000_000_000L -> raw - now / 1000; else -> raw }
         if (seconds <= 0) throw IOException("二维码已过期")
-        expiresAt = now + minOf(seconds, 600) * 1000
-        token = nextToken
-        return QrChallenge(png, expiresAt)
+        val nextExpiry = now + minOf(seconds, 600) * 1000
+        synchronized(stateLock) {
+            if (attemptGen != gen) throw IOException("扫码会话已结束")
+            expiresAt = nextExpiry
+            token = nextToken
+        }
+        return QrChallenge(png, nextExpiry)
     }
 
     fun poll(): QrPoll {
-        val currentToken = token ?: throw IOException("扫码会话已结束")
-        if (clock() >= expiresAt) { cancel(); return QrPoll(QrLoginResult.EXPIRED) }
-        val data = webJson("/passport/web/check_qrconnect/", mapOf("next" to base.toString(), "token" to currentToken))
+        val (gen, currentToken, currentExpiry) = synchronized(stateLock) {
+            val activeToken = token ?: throw IOException("扫码会话已结束")
+            Triple(attemptGen, activeToken, expiresAt)
+        }
+        if (clock() >= currentExpiry) { cancel(); return QrPoll(QrLoginResult.EXPIRED) }
+        val data = webJson(
+            "/passport/web/check_qrconnect/",
+            mapOf("next" to base.toString(), "token" to currentToken),
+            expectedGen = gen,
+        )
         return when (data.str("status")) {
             "", "1", "new", "pending" -> QrPoll(QrLoginResult.WAITING)
             "2", "scanned" -> QrPoll(QrLoginResult.SCANNED)
             "4", "cancelled" -> { cancel(); QrPoll(QrLoginResult.CANCELLED) }
             "5", "expired" -> { cancel(); QrPoll(QrLoginResult.EXPIRED) }
-            "3", "confirmed" -> QrPoll(QrLoginResult.SIGNED_IN, complete(data.str("redirect_url")))
+            "3", "confirmed" -> QrPoll(QrLoginResult.SIGNED_IN, complete(data.str("redirect_url"), gen))
             else -> throw IOException("扫码状态无效，请重新扫码")
         }
     }
 
-    private fun complete(redirect: String): AccountSession {
-        if (redirect.isNotBlank()) {
-            var next = base.resolve(redirect) ?: throw IOException("扫码登录跳转地址无效")
-            var finished = false
-            repeat(5) {
-                if (!finished) {
-                    val (status, response) = request(next)
-                    if (status == 200) finished = true
-                    else if (status in setOf(301, 302, 303, 307, 308) && !response.second.isNullOrBlank())
-                        next = next.resolve(response.second!!) ?: throw IOException("扫码登录跳转地址无效")
-                    else throw IOException("扫码登录确认失败")
+    private fun complete(redirect: String, expectedGen: Long): AccountSession {
+        try {
+            if (redirect.isNotBlank()) {
+                var next = base.resolve(redirect) ?: throw IOException("扫码登录跳转地址无效")
+                var finished = false
+                repeat(5) {
+                    if (!finished) {
+                        val (status, response) = request(next, expectedGen = expectedGen)
+                        if (status == 200) finished = true
+                        else if (status in setOf(301, 302, 303, 307, 308) && !response.second.isNullOrBlank())
+                            next = next.resolve(response.second!!) ?: throw IOException("扫码登录跳转地址无效")
+                        else throw IOException("扫码登录确认失败")
+                    }
                 }
+                if (!finished) throw IOException("扫码登录跳转次数过多")
             }
-            if (!finished) throw IOException("扫码登录跳转次数过多")
+            val now = clock()
+            val webCookies = synchronized(stateLock) {
+                if (attemptGen != expectedGen) throw IOException("扫码会话已结束")
+                cookies.filter { it.expiresAt > now && it.matches(base) && it.name != "install_id" }
+            }
+            if (webCookies.none { it.name in setOf("sessionid", "sessionid_ss") && it.value.isNotBlank() }) throw IOException("扫码登录未取得会话")
+            val profile = webJson("/passport/account/info/v2/", expectedGen = expectedGen)
+            val uid = profile.str("user_id_str").ifBlank { profile.str("user_id") }
+            if (!uid.matches(Regex("[1-9][0-9]{0,29}"))) throw IOException("扫码账号身份无效")
+            val name = listOf(profile.str("name"), profile.str("screen_name"), profile.str("username"))
+                .firstOrNull { it.isNotBlank() }?.filterNot(Char::isISOControl)?.take(100) ?: "红果用户"
+            val registered = device.profile(http)
+            synchronized(stateLock) {
+                if (attemptGen != expectedGen) throw IOException("扫码会话已结束")
+            }
+            val values = linkedMapOf<String, String>()
+            webCookies.forEach { values[it.name] = it.value }
+            registered.cookie.split(';').map(String::trim).filter { '=' in it }.forEach { values[it.substringBefore('=')] = it.substringAfter('=') }
+            return AccountSession(uid, name, values.entries.joinToString("; ") { "${it.key}=${it.value}" }, registered.values)
+        } finally {
+            cancel()
         }
-        val webCookies = cookies.filter { it.expiresAt > clock() && it.matches(base) && it.name != "install_id" }
-        if (webCookies.none { it.name in setOf("sessionid", "sessionid_ss") && it.value.isNotBlank() }) throw IOException("扫码登录未取得会话")
-        val profile = webJson("/passport/account/info/v2/")
-        val uid = profile.str("user_id_str").ifBlank { profile.str("user_id") }
-        if (!uid.matches(Regex("[1-9][0-9]{0,29}"))) throw IOException("扫码账号身份无效")
-        val name = listOf(profile.str("name"), profile.str("screen_name"), profile.str("username"))
-            .firstOrNull { it.isNotBlank() }?.filterNot(Char::isISOControl)?.take(100) ?: "红果用户"
-        val registered = device.profile(http)
-        val values = linkedMapOf<String, String>()
-        webCookies.forEach { values[it.name] = it.value }
-        registered.cookie.split(';').map(String::trim).filter { '=' in it }.forEach { values[it.substringBefore('=')] = it.substringAfter('=') }
-        val session = AccountSession(uid, name, values.entries.joinToString("; ") { "${it.key}=${it.value}" }, registered.values)
-        token = null
-        cookies.clear()
-        return session
     }
 
-    fun cancel() { token = null; expiresAt = 0; cookies.clear() }
+    fun cancel() {
+        synchronized(stateLock) {
+            attemptGen++
+            token = null
+            expiresAt = 0L
+            cookies.clear()
+        }
+    }
+
     fun verify(session: AccountSession) {
         cancel()
+        val localJar = mutableListOf<Cookie>()
         session.cookieHeader.split(';').map(String::trim).filter(String::isNotBlank).forEach { pair ->
-            Cookie.parse(base, "$pair; Secure; Path=/")?.let { cookies += it }
+            Cookie.parse(base, "$pair; Secure; Path=/")?.let { localJar += it }
         }
-        try {
-            val data = webJson("/passport/account/info/v2/")
-            val uid = data.str("user_id_str").ifBlank { data.str("user_id") }
-            if (uid != session.userId) throw IOException("登录账号已变化，请重新扫码")
-        } finally { cookies.clear() }
+        val data = webJson("/passport/account/info/v2/", localJar = localJar)
+        val uid = data.str("user_id_str").ifBlank { data.str("user_id") }
+        if (uid != session.userId) throw IOException("登录账号已变化，请重新扫码")
     }
 }

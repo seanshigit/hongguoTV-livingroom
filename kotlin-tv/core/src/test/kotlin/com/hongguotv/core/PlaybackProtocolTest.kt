@@ -57,7 +57,7 @@ class PlaybackProtocolTest {
         val http = client { request ->
             requests += request
             if (request.method == "GET") "" else {
-                assertEquals("reading.snssdk.com", request.url.host)
+                assertEquals("api5-normal-lf.fqnovel.com", request.url.host)
                 assertEquals("/novel/player/video_model/v1/", request.url.encodedPath)
                 assertEquals("74732", request.url.queryParameter("version_code"))
                 assertEquals("gzip", request.header("Content-Encoding"))

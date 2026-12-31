@@ -746,4 +746,271 @@ class FeedWaterfallTest {
             )
         }
     }
+
+    @Test
+    fun singleFlightCancelAllUnblocksQueuedWaitersOnShutdown() {
+        val blockerStarted = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        val singleThreadPool = Executors.newSingleThreadExecutor()
+        val cancelPool = Executors.newSingleThreadExecutor()
+        val sf = SingleFlight(singleThreadPool, cancelPool)
+        val callerPool = Executors.newSingleThreadExecutor()
+        try {
+            // Occupy the single worker thread so the SingleFlight task remains QUEUED.
+            singleThreadPool.execute {
+                blockerStarted.countDown()
+                try {
+                    releaseBlocker.await(5, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            assertTrue(blockerStarted.await(3, TimeUnit.SECONDS))
+
+            val waiterFuture = callerPool.submit<Result<String>> {
+                runCatching { sf.execute("queued-only") { "never-runs" } }
+            }
+            val waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (sf.activeCount() < 1 && System.nanoTime() < waitDeadline) {
+                Thread.sleep(5)
+            }
+            assertEquals(1, sf.activeCount())
+
+            // Simulate ContentRepository.close(): cancelAll() + shutdownNow() drops queued runnable.
+            sf.cancelAll()
+            singleThreadPool.shutdownNow()
+
+            val result = waiterFuture.get(2, TimeUnit.SECONDS)
+            assertTrue(
+                "Queued SingleFlight waiter must unblock with IOException on cancelAll(), got $result",
+                result.exceptionOrNull() is IOException,
+            )
+        } finally {
+            releaseBlocker.countDown()
+            singleThreadPool.shutdownNow()
+            cancelPool.shutdownNow()
+            callerPool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun forceRefreshFencesGenerationBypassesStaleFlightAndRejectsNonContiguousMoreAppend() {
+        val moreP3Entered = CountDownLatch(1)
+        val releaseMoreP3 = CountDownLatch(1)
+        val generationFlag = AtomicInteger(1)
+
+        repo { request, _ ->
+            val page = request.url.queryParameter("page")?.toIntOrNull() ?: 1
+            val gen = generationFlag.get()
+            if (gen == 1 && page == 3) {
+                moreP3Entered.countDown()
+                releaseMoreP3.await(5, TimeUnit.SECONDS)
+                categoryHtml(page = 3, totalPages = 5, count = 24, idBase = 10_000 + 48)
+            } else if (gen == 2 && page == 2) {
+                // Degrade v2 initial load to page 1 only (loadedPages = 1) so stale p3 would create a {1, 3} gap if unguarded!
+                throw IOException("v2 p2 transient failure")
+            } else {
+                categoryHtml(page = page, totalPages = 5, count = 24, idBase = gen * 10_000 + (page - 1) * 24)
+            }
+        }.use { r ->
+            val key = FeedKeys.category(CategoryLibrary.REAL, "romance")
+            val initialV1 = r.loadWaterfallInitial(key)
+            assertEquals(2, initialV1.loadedPages)
+            assertEquals(48, initialV1.items.size)
+
+            // Start loadWaterfallMore(key) for page 3 (blocks in interceptor).
+            val pool = Executors.newSingleThreadExecutor()
+            try {
+                val moreFuture = pool.submit<FeedSnapshot> { r.loadWaterfallMore(key) }
+                assertTrue(moreP3Entered.await(3, TimeUnit.SECONDS))
+
+                // Concurrently run force=true refresh under v2 (commits loadedPages = 1 with fresh v2 items).
+                generationFlag.set(2)
+                val forcedV2 = r.loadWaterfallInitial(key, force = true)
+                assertEquals(1, forcedV2.loadedPages)
+                assertEquals(24, forcedV2.items.size)
+                assertTrue(forcedV2.items.first().id.toInt() in 30_001..30_024)
+
+                // Release stale v1 page-3 response: MUST NOT overwrite or append onto v2's loadedPages = 1!
+                releaseMoreP3.countDown()
+                moreFuture.get(3, TimeUnit.SECONDS)
+
+                val current = r.peekFeed(key)
+                assertNotNull(current)
+                assertEquals("Stale p3 must not append onto force-refreshed p1", 1, current!!.loadedPages)
+                assertEquals(24, current.items.size)
+                assertTrue(current.items.all { it.id.toInt() in 30_001..30_024 })
+            } finally {
+                releaseMoreP3.countDown()
+                pool.shutdownNow()
+            }
+        }
+    }
+
+    @Test
+    fun detailWithSeasonsCancelsSiblingSeasonsCallWhenDetailFailsWithoutCancellingParentScope() {
+        val seasonsStarted = CountDownLatch(1)
+        val seasonsCancelled = CountDownLatch(1)
+        val parentScope = RequestScope()
+        val series = Series("7005", "测试剧", badge = "全 20 集")
+
+        repo { request, call ->
+            if (request.url.encodedPath == "/detail") {
+                assertTrue(seasonsStarted.await(3, TimeUnit.SECONDS))
+                throw IOException("detail upstream failure")
+            } else if (request.url.encodedPath.contains("single_col_same_ip_series") ||
+                request.url.queryParameter("from") == "single_col_same_ip_series"
+            ) {
+                seasonsStarted.countDown()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (!call.isCanceled() && System.nanoTime() < deadline) {
+                    try {
+                        Thread.sleep(10)
+                    } catch (_: InterruptedException) {
+                        val spinEnd = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+                        while (!call.isCanceled() && System.nanoTime() < spinEnd) Thread.onSpinWait()
+                        break
+                    }
+                }
+                if (call.isCanceled()) {
+                    seasonsCancelled.countDown()
+                    throw IOException("Canceled")
+                }
+                """{"code":0,"data":[]}"""
+            } else {
+                throw IOException("fallback unavailable")
+            }
+        }.use { r ->
+            assertThrows(IOException::class.java) {
+                parentScope.run { r.detailWithSeasons(series) }
+            }
+            assertTrue(
+                "detail() failure must immediately cancel sibling seasons OkHttp Call via child scope",
+                seasonsCancelled.await(3, TimeUnit.SECONDS),
+            )
+            // Parent RequestScope itself must remain uncancelled!
+            parentScope.run { RequestScope.ensureActive() }
+        }
+    }
+
+    @Test
+    fun prewarmQueueSaturationReclaimsRejectedTokensUnderAbortPolicy() {
+        val blockFirstBatch = CountDownLatch(1)
+        val firstBatchEntered = CountDownLatch(2)
+        val released = AtomicBoolean(false)
+        repo { request, _ ->
+            if (!released.get()) {
+                firstBatchEntered.countDown()
+                blockFirstBatch.await(5, TimeUnit.SECONDS)
+            }
+            val page = request.url.queryParameter("page")?.toIntOrNull() ?: 1
+            if (request.url.encodedPath.startsWith("/rank/")) {
+                val slug = request.url.encodedPath.removePrefix("/rank/")
+                val board = CatalogTaxonomy.rankBoards.first { it.slug == slug }
+                rankHtml(board, page, 2)
+            } else {
+                categoryHtml(page, 2, count = 24)
+            }
+        }.use { r ->
+            // Build > 40 distinct feed keys to overflow prewarmExecutor's 2 workers + 32 queue.
+            val keys = buildList {
+                CatalogTaxonomy.defaultCategories(CategoryLibrary.REAL).forEach { add(FeedKeys.category(CategoryLibrary.REAL, it.slug)) }
+                CatalogTaxonomy.defaultCategories(CategoryLibrary.COMIC).forEach { add(FeedKeys.category(CategoryLibrary.COMIC, it.slug)) }
+            }
+            assertTrue(keys.size >= 45)
+            // Submit first 2 to occupy both prewarm workers, then saturate queue with the rest.
+            r.prefetchFeed(keys[0])
+            r.prefetchFeed(keys[1])
+            assertTrue(firstBatchEntered.await(3, TimeUnit.SECONDS))
+            for (i in 2 until keys.size) {
+                r.prefetchFeed(keys[i])
+            }
+            // The last key was rejected by AbortPolicy; once queue drains, re-calling prefetchFeed(lastKey) MUST succeed!
+            val lastKey = keys.last()
+            released.set(true)
+            blockFirstBatch.countDown()
+            val drainDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (r.peekFeed(keys[30]) == null && System.nanoTime() < drainDeadline) {
+                Thread.sleep(15)
+            }
+            r.prefetchFeed(lastKey)
+            val warmDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (r.peekFeed(lastKey) == null && System.nanoTime() < warmDeadline) {
+                Thread.sleep(15)
+            }
+            assertNotNull("Rejected prewarm token must be reclaimed so later prefetchFeed succeeds", r.peekFeed(lastKey))
+        }
+    }
+
+    @Test
+    fun closeUnblocksBothPreForceQueuedWaiterAndPostForceWaiterWithoutOrphaning() {
+        val workersOccupied = CountDownLatch(4)
+        val releaseWorkers = CountDownLatch(1)
+        val targetKey = FeedKeys.category(CategoryLibrary.REAL, "romance")
+        val blockerA = FeedKeys.category(CategoryLibrary.REAL, "period")
+        val blockerB = FeedKeys.category(CategoryLibrary.REAL, "comeback")
+
+        val repository = repo { request, _ ->
+            val path = request.url.encodedPath
+            if (path.endsWith("/period") || path.endsWith("/comeback")) {
+                workersOccupied.countDown()
+                try {
+                    releaseWorkers.await(10, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("Interrupted")
+                }
+            }
+            val page = request.url.queryParameter("page")?.toIntOrNull() ?: 1
+            categoryHtml(page = page, totalPages = 5, count = 24)
+        }
+
+        val callers = Executors.newFixedThreadPool(4)
+        try {
+            // 1. Occupy all 4 feedExecutor threads with blockerA (p1+p2) and blockerB (p1+p2).
+            val blockAFuture = callers.submit<Result<FeedSnapshot>> { runCatching { repository.loadWaterfallInitial(blockerA) } }
+            val blockBFuture = callers.submit<Result<FeedSnapshot>> { runCatching { repository.loadWaterfallInitial(blockerB) } }
+            assertTrue("All 4 feedExecutor workers must become occupied", workersOccupied.await(5, TimeUnit.SECONDS))
+
+            // 2. Enqueue pre-force loadWaterfallInitial(targetKey, force = false): its p1 & p2 flights stay QUEUED.
+            val preForceFuture = callers.submit<Result<FeedSnapshot>> {
+                runCatching { repository.loadWaterfallInitial(targetKey, force = false) }
+            }
+            val preDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (repository.activeFlightCount() < 6 && System.nanoTime() < preDeadline) {
+                Thread.sleep(5)
+            }
+            assertEquals("Expected 4 running + 2 queued pre-force flights", 6, repository.activeFlightCount())
+
+            // 3. Enqueue post-force loadWaterfallInitial(targetKey, force = true): generation-keyed slices MUST NOT
+            //    overwrite or orphan the 2 pre-force flights in SingleFlight.inFlight!
+            val postForceFuture = callers.submit<Result<FeedSnapshot>> {
+                runCatching { repository.loadWaterfallInitial(targetKey, force = true) }
+            }
+            val postDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (repository.activeFlightCount() < 8 && System.nanoTime() < postDeadline) {
+                Thread.sleep(5)
+            }
+            assertEquals(
+                "Generation-keyed slices must track pre-force AND post-force flights simultaneously (4+2+2=8)",
+                8,
+                repository.activeFlightCount(),
+            )
+
+            // 4. Close repository while releaseWorkers is STILL held: BOTH pre-force and post-force waiters must unblock!
+            repository.close()
+            val preOutcome = preForceFuture.get(3, TimeUnit.SECONDS)
+            val postOutcome = postForceFuture.get(3, TimeUnit.SECONDS)
+            assertTrue("Pre-force queued waiter must unblock with IOException, got $preOutcome", preOutcome.exceptionOrNull() is IOException)
+            assertTrue("Post-force queued waiter must unblock with IOException, got $postOutcome", postOutcome.exceptionOrNull() is IOException)
+
+            releaseWorkers.countDown()
+            assertTrue(blockAFuture.get(3, TimeUnit.SECONDS).exceptionOrNull() is IOException)
+            assertTrue(blockBFuture.get(3, TimeUnit.SECONDS).exceptionOrNull() is IOException)
+        } finally {
+            releaseWorkers.countDown()
+            repository.close()
+            callers.shutdownNow()
+        }
+    }
 }

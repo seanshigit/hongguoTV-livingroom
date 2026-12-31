@@ -29,7 +29,9 @@ import com.hongguotv.core.PlaybackDeviceSession
 import com.hongguotv.core.RequestScope
 import com.hongguotv.core.TimedComments
 import java.util.concurrent.ConcurrentLinkedDeque
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -53,6 +55,9 @@ class TvDanmaku(
     http: OkHttpClient,
     private val player: () -> Player?,
     private val identity: () -> Pair<String, String>?,
+    private val isForeground: () -> Boolean = { true },
+    private val styleDialog: (AlertDialog) -> Unit = {},
+    private val cancelExecutor: Executor? = null,
 ) {
     private companion object {
         const val DEFAULT_FONT_DP = 22
@@ -166,7 +171,7 @@ class TvDanmaku(
     private var workerStyleSig = ""
 
     private val freeSlabs = ConcurrentLinkedDeque<BitmapSlab>()
-    @Volatile private var freeSlabCount = 0
+    private val freeSlabCount = AtomicInteger(0)
 
     // Protects SurfaceHolder lifecycle between MainThread surfaceDestroyed and renderThread lockHardwareCanvas.
     private val surfaceLock = Any()
@@ -187,6 +192,7 @@ class TvDanmaku(
     private var loading = false
     private var failedAt = 0L
     private var dialog: AlertDialog? = null
+    val showing: Boolean get() = dialog?.isShowing == true
     private val pageRanges = linkedMapOf<Long, CommentWindowRange>()
     private val pageItems = linkedMapOf<Long, List<DanmakuItem>>()
 
@@ -326,9 +332,9 @@ class TvDanmaku(
 
     private fun offerFreeSlab(slab: BitmapSlab?) {
         if (slab == null || destroyed) return
-        if (freeSlabCount >= MAX_FREE_SLABS) return
+        if (freeSlabCount.get() >= MAX_FREE_SLABS) return
         freeSlabs.offerFirst(slab)
-        freeSlabCount = freeSlabs.size
+        freeSlabCount.incrementAndGet()
     }
 
     private fun acquireWorkerSlab(requiredWidth: Int, height: Int): BitmapSlab? {
@@ -340,15 +346,15 @@ class TvDanmaku(
             val candidate = iter.next()
             if (candidate.height != height) {
                 iter.remove()
+                freeSlabCount.decrementAndGet()
                 continue
             }
             if (candidate.bucketWidth in bucketW..maxAcceptW) {
                 iter.remove()
-                freeSlabCount = freeSlabs.size
+                freeSlabCount.decrementAndGet()
                 return candidate
             }
         }
-        freeSlabCount = freeSlabs.size
         return runCatching {
             val bmp = Bitmap.createBitmap(bucketW, height.coerceIn(1, 512), Bitmap.Config.ARGB_8888)
             BitmapSlab(bmp, bucketW, height.coerceIn(1, 512))
@@ -450,8 +456,13 @@ class TvDanmaku(
 
     fun reset() {
         generation++
-        scope?.cancel()
+        val oldScope = scope
         scope = null
+        if (!destroyed) {
+            runCatching { oldScope?.cancelAsync(cancelExecutor ?: prepWorker) }.onFailure { oldScope?.cancel() }
+        } else {
+            oldScope?.cancel()
+        }
         loading = false
         failedAt = 0L
         pageRanges.clear()
@@ -474,7 +485,7 @@ class TvDanmaku(
         renderHandler.removeCallbacksAndMessages(null)
         renderThread.quitSafely()
         freeSlabs.clear()
-        freeSlabCount = 0
+        freeSlabCount.set(0)
         netWorker.shutdownNow()
         prepWorker.shutdownNow()
     }
@@ -546,7 +557,13 @@ class TvDanmaku(
         }
     }
 
-    fun showSettings(anchor: View, onChanged: () -> Unit = {}) {
+    fun showSettings(
+        anchor: View,
+        inPlayer: Boolean = true,
+        initialSelection: Int = 0,
+        onChanged: () -> Unit = {},
+    ) {
+        if (destroyed || !isForeground()) return
         dialog?.dismiss()
         val fontSteps = listOf(18 to "小", 22 to "标准", 26 to "大", 30 to "特大")
         val speedSteps = listOf(11000 to "较慢", DEFAULT_TRAVEL_MS to "标准", 6200 to "较快")
@@ -563,7 +580,7 @@ class TvDanmaku(
             val curArea = DanmakuArea.fromPreference(prefs.getString("area", null))
             val curDensity = DanmakuDensity.fromPreference(prefs.getString("density", null))
             val merge = prefs.getBoolean("merge", true)
-            return arrayOf(
+            val base = mutableListOf(
                 "弹幕开关：${if (enabled) "已开启" else "已关闭"}",
                 "显示区域：${curArea.label}",
                 "弹幕字号：$fontLabel",
@@ -571,8 +588,9 @@ class TvDanmaku(
                 "滚动速度：$speedLabel",
                 "弹幕密度：${curDensity.label}",
                 "合并重复弹幕：${if (merge) "开启" else "关闭"}",
-                "重新加载本集弹幕",
             )
+            if (inPlayer) base += "重新加载本集弹幕"
+            return base.toTypedArray()
         }
 
         val builder = AlertDialog.Builder(activity)
@@ -619,7 +637,7 @@ class TvDanmaku(
                         main.removeCallbacks(tick)
                         main.post(tick)
                     }
-                } else {
+                } else if (!(which == 0 && !enabled)) {
                     val sv = surfaceView
                     if (sv != null && sv.width > 0 && sv.height > 0 && !destroyed) {
                         val nextStyle = buildStyleConfig(sv.width, sv.height)
@@ -637,17 +655,29 @@ class TvDanmaku(
                 onChanged()
                 popup.dismiss()
                 if (which != 7) {
-                    main.post { if (anchor.isAttachedToWindow) showSettings(anchor, onChanged) }
+                    main.post {
+                        if (!destroyed && isForeground() && anchor.isAttachedToWindow) {
+                            showSettings(anchor, inPlayer = inPlayer, initialSelection = which, onChanged = onChanged)
+                        }
+                    }
                 }
             }
             .setNegativeButton("关闭", null)
         val d = builder.create()
         dialog = d
         d.setOnDismissListener {
-            if (dialog === d) dialog = null
-            if (anchor.isAttachedToWindow) anchor.requestFocus()
+            if (dialog === d) {
+                dialog = null
+                if (!destroyed && isForeground() && anchor.isAttachedToWindow) anchor.requestFocus()
+            }
         }
         d.show()
+        styleDialog(d)
+        d.listView?.let { lv ->
+            val maxIdx = (lv.count - 1).coerceAtLeast(0)
+            lv.setSelection(initialSelection.coerceIn(0, maxIdx))
+            lv.requestFocus()
+        }
     }
 
     /**
@@ -1013,26 +1043,40 @@ class TvDanmaku(
             }
             val batchToWarm = candidates ?: return
             val ticket = generation
-            prepWorker.submit {
-                if (ticket != generation || destroyed) return@submit
-                configureWorkerPaints(curStyle)
-                val out = ArrayList<RasterizedItem>(batchToWarm.size)
-                for (j in batchToWarm.indices) {
-                    if (ticket != generation || destroyed) break
-                    val b = batchToWarm[j]
-                    rasterizeOnWorker(b, curStyle)?.let { slab ->
-                        out += RasterizedItem(b.key, slab)
+            try {
+                prepWorker.submit {
+                    val out = ArrayList<RasterizedItem>(batchToWarm.size)
+                    var posted = false
+                    try {
+                        if (ticket == generation && !destroyed) {
+                            configureWorkerPaints(curStyle)
+                            for (j in batchToWarm.indices) {
+                                if (ticket != generation || destroyed) break
+                                val b = batchToWarm[j]
+                                rasterizeOnWorker(b, curStyle)?.let { slab ->
+                                    out += RasterizedItem(b.key, slab)
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        if (!destroyed) {
+                            posted = renderHandler.post {
+                                for (j in batchToWarm.indices) inflightRasterKeys.remove(batchToWarm[j].key)
+                                if (!activeState || ticket != generation || curStyle.generation != style?.generation) {
+                                    for (item in out) offerFreeSlab(item.slab)
+                                    return@post
+                                }
+                                storeRasterizedBatch(out)
+                            }
+                        }
+                        if (!posted) {
+                            for (item in out) offerFreeSlab(item.slab)
+                        }
                     }
                 }
-                if (destroyed) return@submit
-                renderHandler.post {
-                    for (j in batchToWarm.indices) inflightRasterKeys.remove(batchToWarm[j].key)
-                    if (!activeState || ticket != generation || curStyle.generation != style?.generation) {
-                        for (item in out) offerFreeSlab(item.slab)
-                        return@post
-                    }
-                    storeRasterizedBatch(out)
-                }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                for (j in batchToWarm.indices) inflightRasterKeys.remove(batchToWarm[j].key)
             }
         }
 

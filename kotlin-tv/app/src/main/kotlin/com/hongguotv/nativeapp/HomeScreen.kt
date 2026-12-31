@@ -23,6 +23,7 @@ class SeriesPreview(
     metadata: Boolean = true,
     private val onLoadCover: ((ImageView, String) -> Unit)? = null,
     private val getCachedThumb: ((String) -> Bitmap?)? = null,
+    private val onClearCover: ((ImageView, Boolean) -> Unit)? = null,
 ) : LinearLayout(context) {
     private val dp = resources.displayMetrics.density
     private fun d(n: Int) = (n * dp).toInt()
@@ -62,7 +63,7 @@ class SeriesPreview(
     private val thumbLoadRunnable = Runnable {
         val iv = thumb ?: return@Runnable
         val url = pendingThumbUrl
-        if (url.isNotBlank() && isAttachedToWindow) onLoadCover?.invoke(iv, url)
+        if (url.isNotBlank() && url == lastThumbUrl && isAttachedToWindow) onLoadCover?.invoke(iv, url)
     }
 
     init {
@@ -85,8 +86,27 @@ class SeriesPreview(
         show(null, "")
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        thumb?.let { iv ->
+            val url = lastThumbUrl
+            if (url.isNotBlank() && iv.drawable == null) {
+                removeCallbacks(thumbLoadRunnable)
+                pendingThumbUrl = url
+                val cached = getCachedThumb?.invoke(url)
+                if (cached != null) {
+                    onClearCover?.invoke(iv, false)
+                    iv.setImageBitmap(cached)
+                } else {
+                    postDelayed(thumbLoadRunnable, 80L)
+                }
+            }
+        }
+    }
+
     override fun onDetachedFromWindow() {
         removeCallbacks(thumbLoadRunnable)
+        thumb?.let { onClearCover?.invoke(it, false) }
         super.onDetachedFromWindow()
     }
 
@@ -125,12 +145,14 @@ class SeriesPreview(
                 removeCallbacks(thumbLoadRunnable)
                 pendingThumbUrl = url
                 if (url.isBlank()) {
-                    iv.setImageDrawable(null)
+                    onClearCover?.invoke(iv, true) ?: iv.setImageDrawable(null)
                 } else {
                     val cached = getCachedThumb?.invoke(url)
                     if (cached != null) {
+                        onClearCover?.invoke(iv, false)
                         iv.setImageBitmap(cached)
                     } else {
+                        onClearCover?.invoke(iv, true) ?: iv.setImageDrawable(null)
                         postDelayed(thumbLoadRunnable, 80L)
                     }
                 }
@@ -156,6 +178,7 @@ class HomeScreen(
     sharedPool: RecyclerView.RecycledViewPool? = null,
     private val onChannelActivated: (String) -> Unit = {},
     private val onNearBottom: (String, Int, Int, Int) -> Unit = { _, _, _, _ -> },
+    private val clearCover: ((ImageView) -> Unit)? = null,
 ) : LinearLayout(context) {
     data class Entry(val series: Series, val label: String, val resume: Boolean = false, val progress: Int? = null)
     data class Shelf(val key: String, val title: String, val entries: List<Entry>, val more: (() -> Unit)? = null)
@@ -191,12 +214,14 @@ class HomeScreen(
         verticalChromeDp = if (large) 205 else 185,
         loadCover = loadCover,
         sharedPool = sharedPool,
+        clearCover = clearCover,
     )
     private val channels = linkedMapOf<String, TextView>()
     private val positions = linkedMapOf<String, ChannelPosition>()
     private val shelfMap = linkedMapOf<String, Shelf>()
     private var shelves = mutableListOf<Shelf>()
     private var lastRailSig: List<Pair<String, String>> = emptyList()
+    private var lastActiveChannelSig: String = ""
     private var active = "hot"
     private var lastFocus = ""
     private var footerMore: (() -> Unit)? = null
@@ -305,7 +330,33 @@ class HomeScreen(
         )
     }
 
+    private fun channelSignature(key: String, entries: List<Entry>): String {
+        val sb = StringBuilder(entries.size * 48 + 16)
+        sb.append(key).append('#').append(entries.size)
+        for (i in entries.indices) {
+            val e = entries[i]
+            sb.append('|').append(e.series.id).append(':').append(e.series.cover).append(':').append(e.label).append(':').append(e.progress ?: -1).append(':').append(if (e.resume) '1' else '0')
+        }
+        return sb.toString()
+    }
+
     fun updateShelves(next: List<Shelf>, requestFocus: Boolean = hasFocus()) {
+        val filtered = next.filter { it.entries.isNotEmpty() || it.key == "hot" }
+        val nextRailSig = filtered.map { it.key to it.title }
+        val nextActiveShelf = filtered.firstOrNull { it.key == active }
+        if (nextRailSig == lastRailSig && nextActiveShelf != null) {
+            val nextSig = channelSignature(active, nextActiveShelf.entries)
+            if (nextSig == lastActiveChannelSig) {
+                this.shelves = filtered.toMutableList()
+                shelfMap.clear()
+                filtered.forEach { shelf ->
+                    shelfMap[shelf.key] = shelf
+                    channels[shelf.key]?.contentDescription = "${shelf.title}，${shelf.entries.size} 部，确认切换频道"
+                }
+                if (requestFocus && !hasFocus()) enterContent()
+                return
+            }
+        }
         val position = capturePosition()
         render(next, position.focus, requestFocus, footerMore, position, footerOpenCategories)
     }
@@ -330,6 +381,7 @@ class HomeScreen(
         if (idx >= 0) shelves[idx] = updated
         channels[shelfKey]?.contentDescription = "${updated.title}，${updated.entries.size} 部，确认切换频道"
         if (shelfKey == active) {
+            lastActiveChannelSig = channelSignature(active, updated.entries)
             count.text = "${updated.entries.size} 部"
             waterfall.appendItems(uniqueAdded.map { toCardItem(shelfKey, updated.title, it) })
         }
@@ -448,6 +500,7 @@ class HomeScreen(
         val shelf = shelfMap[active]
         val shelfTitle = shelf?.title ?: "热门发现"
         val entries = shelf?.entries.orEmpty()
+        lastActiveChannelSig = channelSignature(active, entries)
         heading.text = shelfTitle
         count.text = "${entries.size} 部"
         val saved = positions[active]

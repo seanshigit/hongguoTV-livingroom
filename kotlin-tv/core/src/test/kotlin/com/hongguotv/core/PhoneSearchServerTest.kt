@@ -76,4 +76,21 @@ class PhoneSearchServerTest {
             assertTrue(runCatching { request(server) }.isFailure)
         }
     }
+
+    @Test fun `close interrupts an active stalled client socket without firing callbacks`() {
+        val callbacks=java.util.concurrent.atomic.AtomicInteger(0)
+        val server=PhoneSearchServer("127.0.0.1",{ callbacks.incrementAndGet() },{ callbacks.incrementAndGet() })
+        Socket("127.0.0.1",URI(server.url).port).use { socket ->
+            socket.soTimeout=1500
+            socket.getOutputStream().write("POST /".toByteArray())
+            Thread.sleep(80)
+            val t0=System.nanoTime()
+            server.close()
+            assertEquals(-1,runCatching { socket.getInputStream().read() }.getOrDefault(-1))
+            val ms=(System.nanoTime()-t0)/1_000_000.0
+            assertTrue("Active client socket must abort immediately on close(), took ${ms}ms",ms<1000.0)
+        }
+        Thread.sleep(60)
+        assertEquals(0,callbacks.get())
+    }
 }

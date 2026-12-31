@@ -234,4 +234,12 @@ class RelatedWorksTest {
         assertEquals(1, relatedParsed.size)
         assertEquals(60, relatedParsed.single().episodeCount)
     }
+
+    @Test fun parseSeriesSeasonsTreats101116AndNullDataAsAuthoritativeEmptyStandalone() {
+        assertEquals(emptyList<RelatedWork>(), RelatedWorks.parseSeriesSeasons("""{"code":101116,"message":"no collection"}"""))
+        assertEquals(emptyList<RelatedWork>(), RelatedWorks.parseSeriesSeasons("""{"code":0,"data":null}"""))
+        assertThrows(java.io.IOException::class.java) {
+            RelatedWorks.parseSeriesSeasons("""{"code":500,"message":"internal error"}""")
+        }
+    }
 }

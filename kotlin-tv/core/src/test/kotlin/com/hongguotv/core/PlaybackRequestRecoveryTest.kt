@@ -47,7 +47,7 @@ class PlaybackRequestRecoveryTest {
     fun emptyPrimaryResponseTriesCurrentSingleEpisodeEndpoint() {
         val paths = mutableListOf<String>()
         val http = client { request ->
-            assertEquals(if (request.method == "GET") "api5-normal-sinfonlineb.fqnovel.com" else "reading.snssdk.com", request.url.host)
+            assertEquals(if (request.method == "GET") "api5-normal-sinfonlineb.fqnovel.com" else "api5-normal-lf.fqnovel.com", request.url.host)
             paths += request.url.encodedPath
             if (request.method == "POST") JSONObject().put("code",0)
                 .put("data",JSONObject(model).getJSONObject("data").getJSONObject("123")).toString() else ""
@@ -57,29 +57,41 @@ class PlaybackRequestRecoveryTest {
     }
 
     @Test
-    fun emptyOrTransientSingleModelUsesTheLfHostForTheSameEpisode() {
+    fun emptyOrTransientSingleModelFailsOverAcrossLfSinfonlinecAndReadingHosts() {
         for (failure in listOf(null, SocketTimeoutException("test timeout"))) {
             val requests = mutableListOf<Request>()
             val http = client { request ->
                 requests += request
                 when (request.url.host) {
                     "api5-normal-sinfonlineb.fqnovel.com" -> ""
-                    "reading.snssdk.com" -> failure?.let { throw it } ?: ""
-                    "api5-normal-lf.fqnovel.com" -> model
+                    "api5-normal-lf.fqnovel.com" -> failure?.let { throw it } ?: ""
+                    "api5-normal-sinfonlinec.fqnovel.com" -> failure?.let { throw it } ?: ""
+                    "reading.snssdk.com" -> model
                     else -> error("unexpected host ${request.url.host}")
                 }
             }
             assertEquals("https://example.test/video", ContentRepository(http, playbackSession = session).stream("123").url)
-            assertEquals(listOf("api5-normal-sinfonlineb.fqnovel.com", "reading.snssdk.com", "api5-normal-lf.fqnovel.com"), requests.map { it.url.host })
+            assertEquals(
+                listOf(
+                    "api5-normal-sinfonlineb.fqnovel.com",
+                    "api5-normal-lf.fqnovel.com",
+                    "api5-normal-sinfonlinec.fqnovel.com",
+                    "reading.snssdk.com",
+                ),
+                requests.map { it.url.host },
+            )
             val first = requests[1]
-            val fallback = requests[2]
-            assertEquals("POST", fallback.method)
-            assertEquals(first.url.encodedPath, fallback.url.encodedPath)
-            assertEquals(first.url.queryParameter("device_id"), fallback.url.queryParameter("device_id"))
-            assertEquals(first.url.queryParameter("iid"), fallback.url.queryParameter("iid"))
-            assertEquals(first.header("x-ss-stub"), fallback.header("x-ss-stub"))
-            assertNotNull(fallback.header("x-ss-stub"))
-            assertNotNull(fallback.header("x-medusa"))
+            val second = requests[2]
+            val fallback = requests[3]
+            for (candidate in listOf(second, fallback)) {
+                assertEquals("POST", candidate.method)
+                assertEquals(first.url.encodedPath, candidate.url.encodedPath)
+                assertEquals(first.url.queryParameter("device_id"), candidate.url.queryParameter("device_id"))
+                assertEquals(first.url.queryParameter("iid"), candidate.url.queryParameter("iid"))
+                assertEquals(first.header("x-ss-stub"), candidate.header("x-ss-stub"))
+                assertNotNull(candidate.header("x-ss-stub"))
+                assertNotNull(candidate.header("x-medusa"))
+            }
         }
     }
 
@@ -105,26 +117,56 @@ class PlaybackRequestRecoveryTest {
         allowRenewed = false
         assertThrows(IOException::class.java) { repository.stream("123") }
         assertEquals("at most two registrations per playback", 4, registrations)
-        assertEquals(listOf("333", "555", "555", "555", "555"), requestedDevices)
+        assertEquals(listOf("333", "555", "555", "555", "555", "555"), requestedDevices)
     }
 
     @Test
-    fun transientPrimaryFailuresSwitchToPreloadWithoutRepeatingGetOrRegisteringAgain() {
+    fun transientPrimaryFailuresFailOverDistinctGetHostsThenSwitchToPreloadWithoutRegisteringAgain() {
         for (failure in listOf(SocketTimeoutException("test timeout"), HttpStatusException(503, null, "test 503"))) {
             var registrations = 0
             val identity = PlaybackDeviceSession { registrations++; DeviceRegister.Registered("333", "444") }
-            val requests = mutableListOf<String>()
+            val requests = mutableListOf<Pair<String, String>>()
             val http = client { request ->
-                requests += request.method
+                requests += request.method to request.url.host
                 assertEquals("333", request.url.queryParameter("device_id"))
                 if (request.method == "GET") throw failure
-                assertEquals("reading.snssdk.com", request.url.host)
+                assertEquals("api5-normal-lf.fqnovel.com", request.url.host)
                 model
             }
             assertEquals("https://example.test/video", ContentRepository(http, playbackSession = identity).stream("123").url)
-            assertEquals(listOf("GET", "POST"), requests)
+            assertEquals(
+                listOf(
+                    "GET" to "api5-normal-sinfonlineb.fqnovel.com",
+                    "GET" to "api5-normal-sinfonlinea.fqnovel.com",
+                    "GET" to "api5-normal-lf.fqnovel.com",
+                    "GET" to "api5-normal-hl.fqnovel.com",
+                    "POST" to "api5-normal-lf.fqnovel.com",
+                ),
+                requests,
+            )
             assertEquals(1, registrations)
         }
+    }
+
+    @Test
+    fun transientPrimaryGetFailsOverToSecondaryHostWithoutFallingBackToSingleEpisodePost() {
+        var registrations = 0
+        val identity = PlaybackDeviceSession { registrations++; DeviceRegister.Registered("333", "444") }
+        val hosts = mutableListOf<String>()
+        val http = client { request ->
+            hosts += "${request.method}:${request.url.host}"
+            when (request.url.host) {
+                "api5-normal-sinfonlineb.fqnovel.com" -> throw SocketTimeoutException("sinfonlineb timeout")
+                "api5-normal-sinfonlinea.fqnovel.com" -> model
+                else -> error("unexpected host ${request.url.host}")
+            }
+        }
+        assertEquals("https://example.test/video", ContentRepository(http, playbackSession = identity).stream("123").url)
+        assertEquals(
+            listOf("GET:api5-normal-sinfonlineb.fqnovel.com", "GET:api5-normal-sinfonlinea.fqnovel.com"),
+            hosts,
+        )
+        assertEquals(1, registrations)
     }
 
     @Test

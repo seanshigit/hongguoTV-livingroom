@@ -116,6 +116,9 @@ class ArtworkLoader(context: Context) {
     private val workers = Executors.newFixedThreadPool(workerCount) { runnable ->
         Thread(runnable, "hongguotv-artwork").apply { priority = Thread.NORM_PRIORITY - 1 }
     }
+    private val cancelExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "hongguotv-artwork-cancel").apply { isDaemon = true }
+    }
     private val signal = Object()
     private val pending = PriorityQueue<Job>(compareBy<Job> { it.priority }.thenBy { it.order })
     private val jobs = mutableMapOf<Key, Job>()
@@ -178,7 +181,7 @@ class ArtworkLoader(context: Context) {
         binding.layout = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> request(binding) }
         binding.attach = object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) { request(binding) }
-            override fun onViewDetachedFromWindow(v: View) { unbind(binding) }
+            override fun onViewDetachedFromWindow(v: View) { detachJob(binding) }
         }
         if (exactHit != null) {
             binding.key = exactKey
@@ -199,7 +202,7 @@ class ArtworkLoader(context: Context) {
         // Nearest-64px bucketed key shares decoded bitmaps across Home, Category, Ranking, and Search grids.
         val key = bucketKey(binding.url, width, height)
         if (binding.key != key) { detachJob(binding); binding.key = key; binding.failed = null }
-        if (binding.applied == key || binding.failed == key) return
+        if ((binding.applied == key && view.drawable != null) || binding.failed == key) return
         cache.get(key)?.let { bitmap -> view.setImageBitmap(bitmap); binding.applied = key; return }
         var cancelled: Job? = null
         synchronized(signal) {
@@ -249,6 +252,17 @@ class ArtworkLoader(context: Context) {
         cancelled?.call?.cancel()
     }
 
+    /** Detach any active/in-flight request bound to [view] without altering its current drawable. */
+    fun unbind(view: ImageView) {
+        bindings[view]?.let(::unbind)
+    }
+
+    /** Detach any active/in-flight request bound to [view] and clear its displayed drawable. */
+    fun clear(view: ImageView) {
+        unbind(view)
+        view.setImageDrawable(null)
+    }
+
     private fun unbind(binding: Binding) {
         binding.view.get()?.let { view ->
             view.removeOnLayoutChangeListener(binding.layout)
@@ -268,7 +282,10 @@ class ArtworkLoader(context: Context) {
         val cancelled = synchronized(signal) {
             jobs.values.toList().also { list -> list.forEach(::cancelLocked); signal.notifyAll() }
         }
-        cancelled.forEach { it.call?.cancel() }
+        if (cancelled.isNotEmpty()) {
+            runCatching { cancelExecutor.execute { cancelled.forEach { it.call?.cancel() } } }
+                .onFailure { cancelled.forEach { it.call?.cancel() } }
+        }
         if (clearMemory) {
             cache.evictAll()
             synchronized(lastKeyByUrl) { lastKeyByUrl.evictAll() }
@@ -294,6 +311,7 @@ class ArtworkLoader(context: Context) {
         cancelPage(clearMemory = true)
         synchronized(signal) { signal.notifyAll() }
         workers.shutdownNow()
+        cancelExecutor.shutdownNow()
         // TLS socket pool disposal can block and must not happen on the UI thread.
         Thread({
             http.dispatcher.cancelAll()
@@ -398,11 +416,15 @@ class ArtworkLoader(context: Context) {
         if (job.cancelled) { decoded.recycle(); return null }
         // Let HWUI GPU scale posters within 2x of target pixel area, keeping LruCache memory bounded
         // while avoiding redundant CPU downscaling for near-target decodes.
-        if (decoded.width.toLong() * decoded.height <= width.toLong() * height * 2L) return decoded
+        if (decoded.width.toLong() * decoded.height <= width.toLong() * height * 2L) {
+            decoded.prepareToDraw()
+            return decoded
+        }
         val result = try { Bitmap.createScaledBitmap(decoded, width, height, true) }
         catch (problem: Throwable) { decoded.recycle(); throw problem }
         if (result !== decoded) decoded.recycle()
         if (job.cancelled) { result.recycle(); return null }
+        result.prepareToDraw()
         return result
     }
 }

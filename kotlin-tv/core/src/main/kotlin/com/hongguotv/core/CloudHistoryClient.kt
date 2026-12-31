@@ -56,8 +56,7 @@ class CloudHistoryClient(
         "/reading/distribution/bookshelf_folder/detail/v1/",
         "/reading/bookapi/bookshelf/video/update/v1/",
     )
-    private val idPattern = Regex("[1-9][0-9]{0,29}")
-    private var verified = false
+    @Volatile private var verified = false
     private fun confirmedZero(value: Any?): Boolean = when (value) {
         is Number -> value.toString().toBigDecimalOrNull()?.compareTo(java.math.BigDecimal.ZERO) == 0
         is String -> value == "0"
@@ -78,42 +77,48 @@ class CloudHistoryClient(
             .header("Accept", "application/json").header("Cookie", session.cookieHeader)
             .header("x-ss-dp", "8662").header("x-tt-store-region", "cn").header("x-tt-store-region-src", "did")
         if (bytes != null) request.post(bytes.toRequestBody("application/json; charset=utf-8".toMediaType()))
-        return RequestScope.execute(http.newCall(request.build())) { response ->
-            if (response.code != 200) throw IOException("云端账号接口连接失败（HTTP ${response.code}）")
-            val serverTime = response.header("Date")?.let { header -> runCatching {
-                java.time.ZonedDateTime.parse(header, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
-            }.getOrNull() }
-            if (serverTime != null && kotlin.math.abs(System.currentTimeMillis() - serverTime) > 5 * 60_000) throw CloudClockException()
-            val body = response.body ?: throw IOException("云端账号响应为空")
-            val output = ByteArrayOutputStream(); val buffer = ByteArray(8192)
-            body.byteStream().use { input ->
-                while (true) {
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    if (output.size() + n > 4 * 1024 * 1024) throw IOException("云端账号响应过大")
-                    output.write(buffer, 0, n)
+        val built = request.build()
+        val action: () -> JSONObject = {
+            RequestScope.execute(http.newCall(built)) { response ->
+                if (response.code != 200) {
+                    throw HttpStatusException(response.code, response.header("Retry-After"), "云端账号接口连接失败（HTTP ${response.code}）")
                 }
-            }
-            val result = try { JSONObject(output.toString("UTF-8")) } catch (_: Exception) { throw IOException("云端账号响应无效") }
-            val data = result.optJSONObject("data")
-            if (path == "/passport/account/info/v2/") {
-                if (!result.optString("message").equals("success", true) || data == null) throw CloudIdentityException()
-            } else if (!confirmedZero(result.opt("code")) || (data?.has("error_code") == true && !confirmedZero(data.opt("error_code")))) {
-                val value = if (!confirmedZero(result.opt("code"))) result.opt("code") else data?.opt("error_code")
-                val code = value?.toString()?.takeIf { it.matches(Regex("-?[0-9]{1,10}")) }
-                val operation = when {
-                    path.contains("read_history") -> "历史"
-                    path.contains("read_progress") -> "进度"
-                    else -> "系列"
+                val serverTime = response.header("Date")?.let { header -> runCatching {
+                    java.time.ZonedDateTime.parse(header, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+                }.getOrNull() }
+                if (serverTime != null && kotlin.math.abs(System.currentTimeMillis() - serverTime) > 5 * 60_000) throw CloudClockException()
+                val body = response.body ?: throw IOException("云端账号响应为空")
+                val output = ByteArrayOutputStream(); val buffer = ByteArray(8192)
+                body.byteStream().use { input ->
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        if (output.size() + n > 4 * 1024 * 1024) throw IOException("云端账号响应过大")
+                        output.write(buffer, 0, n)
+                    }
                 }
-                if (code == null) throw IOException("云端未确认同步，请重试")
-                throw IOException("云端${operation}接口错误（代码 $code）")
+                val result = try { JSONObject(output.toString("UTF-8")) } catch (_: Exception) { throw IOException("云端账号响应无效") }
+                val data = result.optJSONObject("data")
+                if (path == "/passport/account/info/v2/") {
+                    if (!result.optString("message").equals("success", true) || data == null) throw CloudIdentityException()
+                } else if (!confirmedZero(result.opt("code")) || (data?.has("error_code") == true && !confirmedZero(data.opt("error_code")))) {
+                    val codeVal = if (!confirmedZero(result.opt("code"))) result.opt("code") else data?.opt("error_code")
+                    val code = codeVal?.toString()?.takeIf { ERROR_CODE_REGEX.matches(it) }
+                    val operation = when {
+                        path.contains("read_history") -> "历史"
+                        path.contains("read_progress") -> "进度"
+                        else -> "系列"
+                    }
+                    if (code == null) throw IOException("云端未确认同步，请重试")
+                    throw IOException("云端${operation}接口错误（代码 $code）")
+                }
+                result
             }
-            result
         }
+        return if (bytes == null) NetworkRetry.execute(built, action) else action()
     }
 
-    private fun verifyIdentity() {
+    fun verifyIdentity() {
         if (verified) return
         val profile = call("/passport/account/info/v2/").optJSONObject("data") ?: throw CloudIdentityException()
         val uid = profile.str("user_id_str").ifBlank { profile.str("user_id") }
@@ -150,7 +155,7 @@ class CloudHistoryClient(
             val rows = block.optJSONArray("video_data") ?: throw IOException("剧集资料响应无效")
             if (rows.length() > 0) hasSeasonRows = true
             val valid = (0 until rows.length()).map { rows.optJSONObject(it) ?: throw IOException("剧集资料响应无效") }
-            val ids = valid.map { it.str("series_id_str").ifBlank { it.str("series_id") } }.filter(idPattern::matches).toSet()
+            val ids = valid.map { it.str("series_id_str").ifBlank { it.str("series_id") } }.filter(ID_REGEX::matches).toSet()
             if (ids.size < 2) continue
             val target = valid.firstOrNull { it.str("series_id_str").ifBlank { it.str("series_id") } == id } ?: continue
             val count = target.optInt("episode_cnt", target.optInt("episode_total_cnt", 0))
@@ -200,11 +205,11 @@ class CloudHistoryClient(
                 val row = list.optJSONObject(i) ?: throw IOException("云端历史条目无效")
                 if (row.optBoolean("is_delete", false)) continue
                 val id = row.str("book_id_str").ifBlank { row.str("book_id") }
-                if (!idPattern.matches(id)) throw IOException("云端历史编号无效")
+                if (!ID_REGEX.matches(id)) throw IOException("云端历史编号无效")
                 val index = row.optInt("vid_index", 0)
                 val timestamp = epoch(row.optLong("read_timestamp_ms", 0))
                 if (index !in 1..10000 || timestamp <= 0) throw IOException("云端历史进度无效")
-                val episode = row.str("vid").takeIf { idPattern.matches(it) }.orEmpty()
+                val episode = row.str("vid").takeIf { ID_REGEX.matches(it) }.orEmpty()
                 val title = org.jsoup.Jsoup.parse(row.str("book_name").ifBlank { row.str("series_title") }).text().ifBlank { "剧集 $id" }.take(200)
                 val series = Series(id, title, cover(row.str("thumb_url").ifBlank { row.str("series_cover_url") }), badge = row.optInt("episode_cnt").takeIf { it > 0 }?.let { "全 $it 集" }.orEmpty())
                 val position = row.optLong("current_play_position", 0).coerceIn(0, 604_800_000)
@@ -227,7 +232,7 @@ class CloudHistoryClient(
                 val time = epoch(item.optLong("last_watch_time", 0))
                 if (index in 1..10000 && time > previous.updatedAt) {
                     val changedEpisode = index - 1 != previous.episodeIndex
-                    val episode = item.str("vid").ifBlank { item.str("item_id") }.takeIf(idPattern::matches)
+                    val episode = item.str("vid").ifBlank { item.str("item_id") }.takeIf(ID_REGEX::matches)
                         ?: if (changedEpisode) "" else previous.episodeId
                     val key = listOf("current_play_time", "current_play_position").firstOrNull { item.has(it) && !item.isNull(it) }
                     val position = if (key == null) {
@@ -247,7 +252,7 @@ class CloudHistoryClient(
     }
 
     fun upload(progress: BackupProgress) {
-        if (!idPattern.matches(progress.series.id) || !idPattern.matches(progress.episodeId) || progress.episodeIndex !in 0..9999 ||
+        if (!ID_REGEX.matches(progress.series.id) || !ID_REGEX.matches(progress.episodeId) || progress.episodeIndex !in 0..9999 ||
             progress.position !in 0..604_800_000 || progress.duration !in 0..604_800_000 || progress.updatedAt <= 0) throw IOException("播放进度无效")
         if (progress.updatedAt > System.currentTimeMillis() + 5 * 60_000) throw CloudClockException()
         verifyIdentity()
@@ -294,33 +299,43 @@ class CloudHistoryClient(
             .header("x-ss-dp", "8662").header("x-tt-store-region", "cn").header("x-tt-store-region-src", "did")
         if (bytes != null) request.post(bytes.toRequestBody("application/json; charset=utf-8".toMediaType()))
         val transport = if (retryOnConnectionFailure) http else http.newBuilder().retryOnConnectionFailure(false).build()
-        return RequestScope.execute(transport.newCall(request.build())) { response ->
-            if (response.code != 200) throw AccountEndpointStatusException(response.code, "云端账号接口连接失败（HTTP ${response.code}）")
-            val serverTime = response.header("Date")?.let { header -> runCatching {
-                java.time.ZonedDateTime.parse(header, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
-            }.getOrNull() }
-            if (serverTime != null && kotlin.math.abs(System.currentTimeMillis() - serverTime) > 5 * 60_000) throw CloudClockException()
-            val body = response.body ?: throw IOException("云端账号响应为空")
-            val output = ByteArrayOutputStream(); val buffer = ByteArray(8192)
-            body.byteStream().use { input ->
-                while (true) {
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    if (output.size() + n > 4 * 1024 * 1024) throw IOException("云端账号响应过大")
-                    output.write(buffer, 0, n)
+        val built = request.build()
+        val action: () -> JSONObject = {
+            RequestScope.execute(transport.newCall(built)) { response ->
+                if (response.code != 200) {
+                    val msg = "云端账号接口连接失败（HTTP ${response.code}）"
+                    if (bytes == null && response.code in listOf(408, 500, 502, 503, 504)) {
+                        throw HttpStatusException(response.code, response.header("Retry-After"), msg)
+                    }
+                    throw AccountEndpointStatusException(response.code, msg)
                 }
+                val serverTime = response.header("Date")?.let { header -> runCatching {
+                    java.time.ZonedDateTime.parse(header, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+                }.getOrNull() }
+                if (serverTime != null && kotlin.math.abs(System.currentTimeMillis() - serverTime) > 5 * 60_000) throw CloudClockException()
+                val body = response.body ?: throw IOException("云端账号响应为空")
+                val output = ByteArrayOutputStream(); val buffer = ByteArray(8192)
+                body.byteStream().use { input ->
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        if (output.size() + n > 4 * 1024 * 1024) throw IOException("云端账号响应过大")
+                        output.write(buffer, 0, n)
+                    }
+                }
+                val result = try { JSONObject(output.toString("UTF-8")) } catch (_: Exception) { throw IOException("云端收藏响应无效") }
+                val data = result.optJSONObject("data")
+                if (!confirmedZero(result.opt("code")) || (data?.has("error_code") == true && !confirmedZero(data.opt("error_code")))) {
+                    val codeValue = if (!confirmedZero(result.opt("code"))) result.opt("code") else data?.opt("error_code")
+                    val code = codeValue?.toString()?.takeIf { ERROR_CODE_REGEX.matches(it) }
+                    val operation = if (path.contains("bookshelf_folder")) "收藏夹" else "收藏"
+                    if (code == null) throw IOException("云端未确认同步，请重试")
+                    throw IOException("云端${operation}接口错误（代码 $code）")
+                }
+                result
             }
-            val result = try { JSONObject(output.toString("UTF-8")) } catch (_: Exception) { throw IOException("云端收藏响应无效") }
-            val data = result.optJSONObject("data")
-            if (!confirmedZero(result.opt("code")) || (data?.has("error_code") == true && !confirmedZero(data.opt("error_code")))) {
-                val codeValue = if (!confirmedZero(result.opt("code"))) result.opt("code") else data?.opt("error_code")
-                val code = codeValue?.toString()?.takeIf { it.matches(Regex("-?[0-9]{1,10}")) }
-                val operation = if (path.contains("bookshelf_folder")) "收藏夹" else "收藏"
-                if (code == null) throw IOException("云端未确认同步，请重试")
-                throw IOException("云端${operation}接口错误（代码 $code）")
-            }
-            result
         }
+        return if (bytes == null) NetworkRetry.execute(built, action) else action()
     }
 
     fun readFavorites(): List<CloudFavorite> {
@@ -376,7 +391,7 @@ class CloudHistoryClient(
                 val row = rows.optJSONObject(i) ?: continue
                 val id = row.str("folder_id_str").ifBlank { row.str("folder_id") }
                 val name = org.jsoup.Jsoup.parse(row.str("folder_name").ifBlank { row.str("name") }).text().trim().take(80)
-                if (idPattern.matches(id) && name.isNotBlank()) folders += FolderMeta(id, name)
+                if (ID_REGEX.matches(id) && name.isNotBlank()) folders += FolderMeta(id, name)
             }
             if (data.optBoolean("has_more", false) != true) break
             val next = data.optInt("next_offset", -1)
@@ -417,7 +432,7 @@ class CloudHistoryClient(
                 .ifBlank { row.str("series_id_str").ifBlank { row.str("series_id") } }
                 .ifBlank { row.str("book_id_str").ifBlank { row.str("book_id") } }
             val title = row.str("series_title").ifBlank { video.str("title") }.ifBlank { row.str("book_name") }
-            if (!id.matches(Regex("[0-9]{1,30}")) || title.isBlank()) return@mapNotNull null
+            if (!ID_REGEX.matches(id) || title.isBlank()) return@mapNotNull null
             val cleanTitle = org.jsoup.Jsoup.parse(title).text().trim().ifBlank { "剧集 $id" }.take(200)
             val coverUrl = cover(
                 row.str("series_cover_url")
@@ -447,7 +462,7 @@ class CloudHistoryClient(
             .firstNotNullOfOrNull { src ->
                 listOf("series_id_str", "series_id", "book_id_str", "book_id")
                     .map { src.str(it) }
-                    .firstOrNull { it.matches(Regex("[0-9]{1,30}")) }
+                    .firstOrNull { ID_REGEX.matches(it) }
             } ?: return null
         val title = listOf(
             row.str("series_title"), row.str("book_name"), row.str("title"),
@@ -503,7 +518,7 @@ class CloudHistoryClient(
     }
 
     fun setFavorite(seriesId: String, add: Boolean) {
-        if (!idPattern.matches(seriesId)) throw IOException("剧集编号无效")
+        if (!ID_REGEX.matches(seriesId)) throw IOException("剧集编号无效")
         verifyIdentity()
         val entry = JSONObject()
             .put("book_id", seriesId)
@@ -526,5 +541,10 @@ class CloudHistoryClient(
             )
         }
         callAccount("/reading/bookapi/bookshelf/video/update/v1/", value = body, retryOnConnectionFailure = false)
+    }
+
+    companion object {
+        private val ID_REGEX = Regex("[1-9][0-9]{0,29}")
+        private val ERROR_CODE_REGEX = Regex("-?[0-9]{1,10}")
     }
 }

@@ -7,28 +7,61 @@ import java.io.IOException
 import java.util.concurrent.Executor
 
 /** Cancels only the work owned by one navigation/playback intent, including body reads. */
-class RequestScope {
+class RequestScope private constructor(private val parent: RequestScope?) {
+    constructor() : this(null)
+
     @Volatile private var cancelled = false
     private val calls = mutableSetOf<Call>()
+    private val children = mutableSetOf<RequestScope>()
+
+    fun child(): RequestScope {
+        val sub = RequestScope(this)
+        val alreadyCancelled = synchronized(this) {
+            if (cancelled) {
+                true
+            } else {
+                children += sub
+                false
+            }
+        }
+        if (alreadyCancelled) sub.cancel()
+        return sub
+    }
+
+    fun detachFromParent() {
+        parent?.let { p ->
+            synchronized(p) { p.children -= this }
+        }
+    }
 
     fun cancel() {
-        val active = synchronized(this) {
+        val activeCalls: List<Call>
+        val activeChildren: List<RequestScope>
+        synchronized(this) {
             cancelled = true
-            calls.toList().also { calls.clear() }
+            activeCalls = calls.toList().also { calls.clear() }
+            activeChildren = children.toList().also { children.clear() }
         }
-        active.forEach { it.cancel() }
+        detachFromParent()
+        activeChildren.forEach { it.cancel() }
+        activeCalls.forEach { it.cancel() }
     }
 
     fun cancelAsync(executor: Executor) {
-        val active = synchronized(this) {
+        val activeCalls: List<Call>
+        val activeChildren: List<RequestScope>
+        synchronized(this) {
             cancelled = true
-            calls.toList().also { calls.clear() }
+            activeCalls = calls.toList().also { calls.clear() }
+            activeChildren = children.toList().also { children.clear() }
         }
-        if (active.isEmpty()) return
+        detachFromParent()
+        activeChildren.forEach { it.cancelAsync(executor) }
+        if (activeCalls.isEmpty()) return
         try {
-            executor.execute { active.forEach { runCatching { it.cancel() } } }
+            executor.execute { activeCalls.forEach { runCatching { it.cancel() } } }
         } catch (_: Exception) {
-            active.forEach { runCatching { it.cancel() } }
+            activeCalls.forEach { runCatching { it.cancel() } }
         }
     }
 

@@ -4,6 +4,8 @@ package com.hongguotv.core
 import java.io.Closeable
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -133,6 +135,9 @@ class PlaybackCache internal constructor(
             if (limit == 0L) {
                 generation++
                 clearPendingLocked()
+            } else if (pendingByName.isNotEmpty()) {
+                val oversized = pendingByName.values.filter { it.bytes.size.toLong() > limit }.map { it.name }
+                for (name in oversized) removePendingLocked(name)
             }
             evicted = initEvicted + collectEvictionsLocked()
         }
@@ -262,12 +267,13 @@ class PlaybackCache internal constructor(
      */
     fun writeAsync(key: String, start: Long, bytes: ByteArray) {
         if (closed || bytes.isEmpty() || start < 0 || start > Long.MAX_VALUE - bytes.size) return
-        if (limit == 0L || bytes.size > MAX_PENDING_BYTES) return
+        val maxAllowed = limit
+        if (maxAllowed <= 0L || bytes.size.toLong() > maxAllowed || bytes.size > MAX_PENDING_BYTES) return
         val hash = keyHash(key)
         val targetName = "$hash-$start-${bytes.size}.seg"
         var shouldSchedule = false
         synchronized(lock) {
-            if (closed || limit == 0L) return
+            if (closed || limit <= 0L || bytes.size.toLong() > limit) return
             removePendingLocked(targetName)
             while (pendingBytes + bytes.size > MAX_PENDING_BYTES && pendingByName.isNotEmpty()) {
                 val oldestKey = pendingByName.keys.first()
@@ -325,10 +331,11 @@ class PlaybackCache internal constructor(
 
     fun write(key: String, start: Long, bytes: ByteArray) {
         if (closed || bytes.isEmpty() || start < 0 || start > Long.MAX_VALUE - bytes.size) return
-        if (limit == 0L) return
+        val maxAllowed = limit
+        if (maxAllowed <= 0L || bytes.size.toLong() > maxAllowed) return
         val hash = keyHash(key)
         val expectedGen = synchronized(lock) {
-            if (closed || limit == 0L) return
+            if (closed || limit <= 0L || bytes.size.toLong() > limit) return
             generation
         }
         persistSegment(hash, start, bytes, expectedGen, staged = null)
@@ -343,7 +350,7 @@ class PlaybackCache internal constructor(
     ) {
         var initEvicted: List<File> = emptyList()
         val active = synchronized(lock) {
-            if (closed || limit == 0L || generation != expectedGen) return@synchronized false
+            if (closed || limit <= 0L || bytes.size.toLong() > limit || generation != expectedGen) return@synchronized false
             initEvicted = ensureSeededLocked()
             true
         }
@@ -374,7 +381,7 @@ class PlaybackCache internal constructor(
             if (staged != null && pendingByName[targetName] === staged) {
                 removePendingLocked(targetName)
             }
-            if (closed || limit == 0L || generation != expectedGen || !stillStaged) {
+            if (closed || limit <= 0L || bytes.size.toLong() > limit || generation != expectedGen || !stillStaged) {
                 discardTemp = true
             } else {
                 val published = runCatching {
@@ -508,13 +515,18 @@ class PlaybackCache internal constructor(
             if (start < 0L || length <= 0L || start > Long.MAX_VALUE - length) continue
 
             val file = File(root, name)
-            if (!file.isFile) continue
-            val actualBytes = file.length()
+            val attrs = try {
+                Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+            } catch (_: Exception) {
+                continue
+            }
+            if (!attrs.isRegularFile) continue
+            val actualBytes = attrs.size()
             if (actualBytes < length) {
                 file.delete()
                 continue
             }
-            val mtime = file.lastModified()
+            val mtime = attrs.lastModifiedTime().toMillis()
             val hash = if (lastHash.length == 64 && name.regionMatches(0, lastHash, 0, 64)) {
                 lastHash
             } else {

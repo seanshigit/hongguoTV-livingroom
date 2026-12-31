@@ -122,7 +122,7 @@ class ContentRepositoryTest {
     @Test fun streamRetriesAnEmptyProviderResponseWithAFreshSignedRequest() {
         var calls=0
         val repo=repository { request ->
-            if(request.url.host in listOf("api5-normal-sinfonlineb.fqnovel.com", "reading.snssdk.com")) {
+            if(request.url.host in listOf("api5-normal-sinfonlineb.fqnovel.com", "api5-normal-lf.fqnovel.com", "reading.snssdk.com")) {
                 calls++
                 if(calls<2) "" else JSONObject().put("code",0).put("data",JSONObject().put("123",JSONObject().put("video_model",
                     JSONObject().put("fallback_api","https://example.com/good")))).toString()
@@ -812,5 +812,93 @@ class ContentRepositoryTest {
         val bareSlashParsed = ComicRank.parse(bareSlashHtml, 1)
         assertEquals("123", bareSlashParsed.items.single().id)
         assertTrue(bareSlashParsed.hasMore)
+    }
+
+    @Test fun seriesSeasons101116NegativeCacheAvoidsRetryStormAndDetailWithSeasonsCapsWaitAt1500Ms() {
+        var now = 10_000L
+        var calls101116 = 0
+        var callsNullData = 0
+        val repo = repository(clock = { now }) { request ->
+            when (request.url.queryParameter("book_id")) {
+                "123456" -> {
+                    calls101116++
+                    """{"code":101116,"message":"no series collection"}"""
+                }
+                "654321" -> {
+                    callsNullData++
+                    """{"code":0,"data":null}"""
+                }
+                else -> error("unexpected book_id=${request.url.queryParameter("book_id")}")
+            }
+        }
+        // 1. First call returns emptyList() on first host (no 3-host retry storm) and caches negative result.
+        assertEquals(emptyList<RelatedWork>(), repo.seriesSeasons("123456"))
+        assertEquals(1, calls101116)
+        val t0 = System.nanoTime()
+        assertEquals(emptyList<RelatedWork>(), repo.seriesSeasons("123456"))
+        val cachedMs = (System.nanoTime() - t0) / 1_000_000.0
+        assertEquals(1, calls101116)
+        assertTrue("Warm 101116 negative cache hit must be < 5 ms, got ${cachedMs}ms", cachedMs < 5.0)
+        val resolved = repo.resolveSeasonCollection(Series("123456", "单季剧"), currentEpisodeCount = 60)
+        assertTrue(resolved.authoritative)
+        assertNull(resolved.collection)
+        assertEquals(1, calls101116)
+
+        // 2. code == 0 with data == null also caches authoritative empty standalone.
+        assertEquals(emptyList<RelatedWork>(), repo.seriesSeasons("654321"))
+        assertEquals(1, callsNullData)
+        assertEquals(emptyList<RelatedWork>(), repo.seriesSeasons("654321"))
+        assertEquals(1, callsNullData)
+
+        // 3. detailWithSeasons caps extra wait after detail() completes at ~1500 ms and cancels slow seasons Call.
+        val seasonsCancelled = java.util.concurrent.CountDownLatch(1)
+        val detailJson = JSONObject().put(
+            "loaderData",
+            JSONObject().put(
+                "detail_page",
+                JSONObject().put(
+                    "seriesDetail",
+                    JSONObject()
+                        .put("series_id", "777888")
+                        .put("series_name", "慢系列剧测试")
+                        .put("episode_cnt", 2)
+                        .put("vid_list", JSONArray(listOf("9001", "9002"))),
+                ),
+            ),
+        )
+        val slowHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            if (req.url.encodedPath == "/detail") {
+                Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body("<script>_ROUTER_DATA=$detailJson;</script>".toResponseBody()).build()
+            } else {
+                val call = chain.call()
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(6)
+                while (!call.isCanceled() && System.nanoTime() < deadline) {
+                    try {
+                        Thread.sleep(10)
+                    } catch (_: InterruptedException) {
+                        val spin = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(1)
+                        while (!call.isCanceled() && System.nanoTime() < spin) Thread.onSpinWait()
+                        break
+                    }
+                }
+                if (call.isCanceled()) {
+                    seasonsCancelled.countDown()
+                    throw IOException("Canceled")
+                }
+                Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body("""{"code":0,"data":[]}""".toResponseBody()).build()
+            }
+        }.build()
+        ContentRepository(slowHttp, playbackSession = PlaybackDeviceSession { DeviceRegister.Registered("12345", "67890") }).use { slowRepo ->
+            val startNs = System.nanoTime()
+            val bundle = slowRepo.detailWithSeasons(Series("777888", "慢系列剧测试"))
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+            assertEquals(listOf("9001", "9002"), bundle.detail.episodes)
+            assertNull("Timed-out seasons future must degrade collection to null", bundle.collection)
+            assertTrue("detailWithSeasons tail cap must finish well before 10s timeout, took ${elapsedMs}ms", elapsedMs in 1_300.0..3_500.0)
+            assertTrue("Timed-out seasons HTTP Call must be cancelled", seasonsCancelled.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        }
     }
 }

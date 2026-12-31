@@ -15,6 +15,8 @@ import com.hongguotv.core.CloudClockException
 import com.hongguotv.core.CloudIdentityException
 import com.hongguotv.core.CloudSyncDiagnostics
 import com.hongguotv.core.CloudPending
+import com.hongguotv.core.PassportDevice
+import com.hongguotv.core.PhoneLoginClient
 import com.hongguotv.core.QrChallenge
 import com.hongguotv.core.QrLoginClient
 import com.hongguotv.core.QrLoginResult
@@ -37,6 +39,11 @@ class OfficialAccountManager(
         fun state(value: QrLoginResult)
         fun failed(message: String)
         fun signedIn(name: String)
+    }
+    interface PhoneEvents {
+        fun codeSent(maskedMobile: String, retrySeconds: Int)
+        fun signedIn(name: String)
+        fun failed(message: String, canRetryCode: Boolean = false)
     }
     data class Status(
         val signedIn: Boolean,
@@ -65,9 +72,11 @@ class OfficialAccountManager(
     private val vault = AccountVault(app)
     private val prefs = app.getSharedPreferences("official-history-v1", Context.MODE_PRIVATE)
     private val favPrefs = app.getSharedPreferences("official-favorites-v1", Context.MODE_PRIVATE)
+    private val passportPrefs = app.getSharedPreferences("official-passport-v1", Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-account-sync") }
     private val qrWorker = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-account-qr") }
+    private val phoneWorker = Executors.newSingleThreadExecutor { task -> Thread(task, "hongguotv-account-phone") }
     private val lock = Any()
     private var session: AccountSession? = null
     private var history: CloudHistoryState? = null
@@ -76,9 +85,13 @@ class OfficialAccountManager(
     private var historyRevision = 0L
     private var favoritesRevision = 0L
     private var qrGeneration = 0L
+    private var phoneGeneration = 0L
     private var syncScope: RequestScope? = null
     private var qrScope: RequestScope? = null
     private var qrFuture: Future<*>? = null
+    private var phoneClient: PhoneLoginClient? = null
+    private var phoneScope: RequestScope? = null
+    private var phoneFuture: Future<*>? = null
     private var syncing = false
     private var syncAgain = false
     private var closing = false
@@ -287,8 +300,8 @@ class OfficialAccountManager(
             var deferredHistoryCount = 0
             try {
                 scope.run {
-                    QrLoginClient().verify(account)
                     val api = CloudHistoryClient(account)
+                    api.verifyIdentity()
                     var committed = persistBlocking(expected)
                     try {
                         stage = "云端记录读取"
@@ -412,73 +425,247 @@ class OfficialAccountManager(
     }
 
     fun startQr(events: QrEvents) {
+        cancelPhoneLogin()
         cancelQr()
         val attempt = synchronized(lock) {
-            if (closed || closing || session != null) return
+            if (closed || closing || session != null) {
+                main.post { events.failed("当前状态暂不可扫码登录") }
+                return
+            }
             val scope = RequestScope(); qrScope = scope
             ++qrGeneration to scope
         }
-        qrFuture = qrWorker.submit {
-            val (number, scope) = attempt
-            val client = QrLoginClient()
-            fun current() = synchronized(lock) { !closed && !closing && session == null && qrGeneration == number }
-            fun ui(action: () -> Unit) { main.post { if (current()) action() } }
-            try {
-                scope.run {
-                    val challenge = client.start()
-                    ui { events.challenge(challenge) }
-                    while (current()) {
-                        Thread.sleep(1800)
-                        val result = try { client.poll() } catch (error: java.io.IOException) {
-                            RequestScope.ensureActive()
-                            if (System.currentTimeMillis() >= challenge.expiresAt) throw error
-                            ui { events.failed("连接暂时中断，正在重试") }
-                            continue
-                        }
-                        when (result.state) {
-                            QrLoginResult.WAITING, QrLoginResult.SCANNED -> ui { events.state(result.state) }
-                            QrLoginResult.SIGNED_IN -> {
-                                val account = checkNotNull(result.session)
-                                disk.execute {
-                                    val success = runCatching {
-                                        synchronized(lock) {
-                                            check(!closed && !closing && session == null && qrGeneration == number)
-                                            val state = prefs.getString(key(account.userId), null)?.let { CloudHistoryState.decode(account.userId, it) }
-                                                ?: CloudHistoryState(account.userId)
-                                            val favState = favPrefs.getString(key(account.userId), null)?.let { CloudFavoritesState.decode(account.userId, it) }
-                                                ?: CloudFavoritesState(account.userId)
-                                            vault.save(account)
-                                            session = account; history = state; favorites = favState
-                                            generation++; historyRevision++; favoritesRevision++; qrScope = null
-                                            message = "正在同步收藏与观看记录"
-                                        }
-                                    }.isSuccess
-                                    if (success) {
-                                        val expected = synchronized(lock) { generation }
-                                        publishHistory(expected)
-                                        publishFavorites(expected)
-                                        main.post { if (!synchronized(lock) { closed }) { events.signedIn(account.displayName); changed(); requestSync() } }
-                                    } else ui { events.failed("账号保存失败，请重试") }
-                                }
-                                break
+        val submitted = try {
+            qrWorker.submit {
+                val (number, scope) = attempt
+                val client = QrLoginClient()
+                fun current() = synchronized(lock) { !closed && !closing && session == null && qrGeneration == number }
+                fun ui(action: () -> Unit) { main.post { if (current()) action() } }
+                try {
+                    scope.run {
+                        val challenge = client.start()
+                        ui { events.challenge(challenge) }
+                        while (current()) {
+                            Thread.sleep(1800)
+                            val result = try { client.poll() } catch (error: java.io.IOException) {
+                                RequestScope.ensureActive()
+                                if (System.currentTimeMillis() >= challenge.expiresAt) throw error
+                                ui { events.failed("连接暂时中断，正在重试") }
+                                continue
                             }
-                            QrLoginResult.EXPIRED, QrLoginResult.CANCELLED -> { ui { events.state(result.state) }; break }
+                            when (result.state) {
+                                QrLoginResult.WAITING, QrLoginResult.SCANNED -> ui { events.state(result.state) }
+                                QrLoginResult.SIGNED_IN -> {
+                                    val account = checkNotNull(result.session)
+                                    disk.execute {
+                                        val success = runCatching {
+                                            synchronized(lock) {
+                                                check(!closed && !closing && session == null && qrGeneration == number)
+                                                val state = prefs.getString(key(account.userId), null)?.let { CloudHistoryState.decode(account.userId, it) }
+                                                    ?: CloudHistoryState(account.userId)
+                                                val favState = favPrefs.getString(key(account.userId), null)?.let { CloudFavoritesState.decode(account.userId, it) }
+                                                    ?: CloudFavoritesState(account.userId)
+                                                vault.save(account)
+                                                session = account; history = state; favorites = favState
+                                                generation++; historyRevision++; favoritesRevision++; qrScope = null
+                                                message = "正在同步收藏与观看记录"
+                                            }
+                                        }.isSuccess
+                                        if (success) {
+                                            val expected = synchronized(lock) { generation }
+                                            publishHistory(expected)
+                                            publishFavorites(expected)
+                                            main.post { if (!synchronized(lock) { closed }) { events.signedIn(account.displayName); changed(); requestSync() } }
+                                        } else ui { events.failed("账号保存失败，请重试") }
+                                    }
+                                    break
+                                }
+                                QrLoginResult.EXPIRED, QrLoginResult.CANCELLED -> { ui { events.state(result.state) }; break }
+                            }
                         }
                     }
-                }
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            } catch (_: Exception) {
-                ui { events.failed("扫码登录暂不可用，请重新获取二维码") }
-            } finally { client.cancel() }
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                } catch (_: Exception) {
+                    ui { events.failed("扫码登录暂不可用，请重新获取二维码") }
+                } finally { client.cancel() }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            main.post { events.failed("扫码登录暂不可用，请重试") }
+            return
+        }
+        synchronized(lock) {
+            if (closed || closing || session != null || qrGeneration != attempt.first) {
+                submitted.cancel(true)
+            } else {
+                qrFuture = submitted
+            }
         }
     }
     fun cancelQr() {
-        synchronized(lock) { qrGeneration++; qrScope?.cancel(); qrScope = null; qrFuture?.cancel(true); qrFuture = null }
+        val oldScope: RequestScope?
+        val oldFuture: java.util.concurrent.Future<*>?
+        synchronized(lock) {
+            qrGeneration++
+            oldScope = qrScope; qrScope = null
+            oldFuture = qrFuture; qrFuture = null
+        }
+        oldScope?.cancel()
+        oldFuture?.cancel(true)
+    }
+
+    fun sendPhoneCode(countryCode: String, number: String, events: PhoneEvents) {
+        cancelQr()
+        val oldScope: RequestScope?
+        val oldFuture: java.util.concurrent.Future<*>?
+        val attempt = synchronized(lock) {
+            if (closed || closing || session != null) {
+                main.post { events.failed("当前状态暂不可发送验证码", canRetryCode = false) }
+                return
+            }
+            oldScope = phoneScope
+            oldFuture = phoneFuture
+            val scope = RequestScope()
+            phoneScope = scope
+            phoneFuture = null
+            Triple(++phoneGeneration, scope, phoneClient)
+        }
+        oldScope?.cancel()
+        oldFuture?.cancel(true)
+        val submitted = try {
+            phoneWorker.submit {
+                val (numberGen, scope, existingClient) = attempt
+                fun current() = synchronized(lock) { !closed && !closing && session == null && phoneGeneration == numberGen }
+                fun ui(action: () -> Unit) { main.post { if (current()) action() } }
+                try {
+                    val client = existingClient ?: run {
+                        val savedDevice = passportPrefs.getString("intl_device", null)?.let(PassportDevice::decode)
+                        val created = PhoneLoginClient(
+                            intlDevice = savedDevice,
+                            onIntlDevice = { dev -> passportPrefs.edit().putString("intl_device", dev.encode()).apply() },
+                        )
+                        synchronized(lock) {
+                            if (closed || closing || session != null || phoneGeneration != numberGen) {
+                                created.cancel()
+                                return@submit
+                            }
+                            phoneClient ?: created.also { phoneClient = it }
+                        }
+                    }
+                    val sent = scope.run { client.sendCode(countryCode, number) }
+                    ui { events.codeSent(sent.maskedMobile, sent.retrySeconds) }
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                } catch (error: IllegalArgumentException) {
+                    ui { events.failed(error.message ?: "手机号或区号格式有误", canRetryCode = false) }
+                } catch (error: PhoneLoginClient.Failure) {
+                    ui { events.failed(error.message ?: "验证码发送失败，请稍后重试", canRetryCode = error.canRetryCode) }
+                } catch (_: Exception) {
+                    ui { events.failed("验证码发送失败，请检查网络或改用扫码登录", canRetryCode = false) }
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            main.post { events.failed("验证码发送失败，请稍后重试", canRetryCode = false) }
+            return
+        }
+        synchronized(lock) {
+            if (closed || closing || session != null || phoneGeneration != attempt.first) {
+                submitted.cancel(true)
+            } else {
+                phoneFuture = submitted
+            }
+        }
+    }
+
+    fun verifyPhoneCode(code: String, events: PhoneEvents) {
+        val oldScope: RequestScope?
+        val oldFuture: java.util.concurrent.Future<*>?
+        val attempt = synchronized(lock) {
+            if (closed || closing || session != null) {
+                main.post { events.failed("当前状态暂不可验证登录", canRetryCode = false) }
+                return
+            }
+            val client = phoneClient
+            if (client == null) {
+                main.post { events.failed("请先获取短信验证码", canRetryCode = false) }
+                return
+            }
+            oldScope = phoneScope
+            oldFuture = phoneFuture
+            val scope = RequestScope()
+            phoneScope = scope
+            phoneFuture = null
+            Triple(++phoneGeneration, scope, client)
+        }
+        oldScope?.cancel()
+        oldFuture?.cancel(true)
+        val submitted = try {
+            phoneWorker.submit {
+                val (numberGen, scope, client) = attempt
+                fun current() = synchronized(lock) { !closed && !closing && session == null && phoneGeneration == numberGen }
+                fun ui(action: () -> Unit) { main.post { if (current()) action() } }
+                try {
+                    val account = scope.run { client.verifyCode(code) }
+                    disk.execute {
+                        val success = runCatching {
+                            synchronized(lock) {
+                                check(!closed && !closing && session == null && phoneGeneration == numberGen)
+                                val state = prefs.getString(key(account.userId), null)?.let { CloudHistoryState.decode(account.userId, it) }
+                                    ?: CloudHistoryState(account.userId)
+                                val favState = favPrefs.getString(key(account.userId), null)?.let { CloudFavoritesState.decode(account.userId, it) }
+                                    ?: CloudFavoritesState(account.userId)
+                                vault.save(account)
+                                session = account; history = state; favorites = favState
+                                generation++; historyRevision++; favoritesRevision++; phoneScope = null; phoneClient = null
+                                message = "正在同步收藏与观看记录"
+                            }
+                        }.isSuccess
+                        if (success) {
+                            val expected = synchronized(lock) { generation }
+                            publishHistory(expected)
+                            publishFavorites(expected)
+                            main.post { if (!synchronized(lock) { closed }) { events.signedIn(account.displayName); changed(); requestSync() } }
+                        } else ui { events.failed("账号保存失败，请重试", canRetryCode = false) }
+                    }
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                } catch (error: PhoneLoginClient.Failure) {
+                    ui { events.failed(error.message ?: "验证码验证失败，请重试", canRetryCode = error.canRetryCode) }
+                } catch (_: Exception) {
+                    ui { events.failed("登录未完成，请检查网络后重试", canRetryCode = true) }
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            main.post { events.failed("登录未完成，请重试", canRetryCode = false) }
+            return
+        }
+        synchronized(lock) {
+            if (closed || closing || session != null || phoneGeneration != attempt.first) {
+                submitted.cancel(true)
+            } else {
+                phoneFuture = submitted
+            }
+        }
+    }
+
+    fun cancelPhoneLogin() {
+        val oldScope: RequestScope?
+        val oldFuture: java.util.concurrent.Future<*>?
+        val oldClient: PhoneLoginClient?
+        synchronized(lock) {
+            phoneGeneration++
+            oldScope = phoneScope; phoneScope = null
+            oldFuture = phoneFuture; phoneFuture = null
+            oldClient = phoneClient; phoneClient = null
+        }
+        oldScope?.cancel()
+        oldFuture?.cancel(true)
+        oldClient?.cancel()
     }
 
     fun logout(done: (Boolean) -> Unit) {
         cancelQr()
+        cancelPhoneLogin()
         main.removeCallbacks(delayedSync)
         synchronized(lock) {
             if (closed || closing) {
@@ -529,12 +716,13 @@ class OfficialAccountManager(
 
     fun close() {
         cancelQr()
+        cancelPhoneLogin()
         synchronized(lock) {
             capture(generation)?.let { snapshot -> disk.execute { runCatching { commit(snapshot) } } }
             closed = true; generation++; syncScope?.cancel(); syncScope = null
         }
         main.removeCallbacks(delayedSync); main.removeCallbacks(periodic)
         delayedPending = false
-        worker.shutdownNow(); qrWorker.shutdownNow()
+        worker.shutdownNow(); qrWorker.shutdownNow(); phoneWorker.shutdownNow()
     }
 }

@@ -34,8 +34,18 @@ class NetworkRecoveryTest {
             count=0;val permanent=client { count++;code to "" }
             assertThrows(IOException::class.java) { ContentRepository(permanent).home() };assertEquals(1,count)
         }
-        count=0;val signed=client { count++;503 to "" }
-        assertThrows(IOException::class.java) { ContentRepository(signed).stream("123") };assertEquals(1,count)
+        val signedHosts = mutableListOf<String>()
+        val signed=client { signedHosts += it.url.host; 503 to "" }
+        assertThrows(IOException::class.java) { ContentRepository(signed).stream("123") }
+        assertEquals(
+            listOf("log5-applog-lf.fqnovel.com", "log5-applog-hl.fqnovel.com", "log5-applog-lq.fqnovel.com"),
+            signedHosts,
+        )
+        for (code in listOf(403, 429)) {
+            count=0; val permanentSigned=client { count++; code to "" }
+            assertThrows(IOException::class.java) { ContentRepository(permanentSigned).stream("123") }
+            assertEquals(1, count)
+        }
         count=0;val certificate=client { count++;throw SSLPeerUnverifiedException("certificate rejected") }
         assertThrows(SSLPeerUnverifiedException::class.java) { ContentRepository(certificate).home() };assertEquals(1,count)
     }

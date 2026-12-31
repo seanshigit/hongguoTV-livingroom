@@ -164,15 +164,16 @@ internal class Signer(private val clock: () -> Long = System::currentTimeMillis,
         }
         return output.base64()
     }
-    fun sign(base: String, values: Map<String,String>, body: ByteArray? = null): Request {
+    fun sign(base: String, values: Map<String,String>, body: ByteArray? = null, includeDeviceInQuery: Boolean = true): Request {
         val now = clock(); val ts = (now / 1000).toInt()
         val device = values + mapOf("iid" to (values["iid"] ?: visitorId()), "device_id" to (values["device_id"] ?: visitorId()))
+        val queryValues = if (includeDeviceInQuery) device else device.filterKeys { it != "device_id" && it != "iid" }
         val bodyMd5 = body?.let { digest("MD5", it) } ?: ByteArray(16)
         val tsLe = le32(ts)
         val sm3Digest = SM3Digest()
         val sm3Out = ByteArray(32)
-        val fastPath = "ts" !in device && "_rticket" !in device
-        val basePrefix = if (fastPath) "${encode(device)}&ts=$ts&_rticket=" else null
+        val fastPath = "ts" !in queryValues && "_rticket" !in queryValues
+        val basePrefix = if (fastPath) "${encode(queryValues)}&ts=$ts&_rticket=" else null
         val baseDigest = if (basePrefix != null) {
             val prefixBytes = basePrefix.toByteArray(Charsets.UTF_8)
             SM3Digest().apply { update(prefixBytes, 0, prefixBytes.size) }
@@ -192,7 +193,7 @@ internal class Signer(private val clock: () -> Long = System::currentTimeMillis,
                 sm3Digest.update(numBuf, p, numBuf.size - p)
                 sm3Digest.doFinal(sm3Out, 0)
             } else {
-                val q = encode(device + mapOf("ts" to ts.toString(), "_rticket" to ticket.toString()))
+                val q = encode(queryValues + mapOf("ts" to ts.toString(), "_rticket" to ticket.toString()))
                 val qb = q.toByteArray(Charsets.UTF_8)
                 sm3Digest.reset()
                 sm3Digest.update(qb, 0, qb.size)

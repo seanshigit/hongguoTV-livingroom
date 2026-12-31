@@ -34,6 +34,7 @@ class PosterWaterfallView(
     private val verticalChromeDp: Int = 180,
     private val loadCover: (ImageView, String, Int, Int, Int) -> Unit,
     sharedPool: RecyclerView.RecycledViewPool? = null,
+    private val clearCover: ((ImageView) -> Unit)? = null,
 ) : FrameLayout(context) {
 
     data class CardItem(
@@ -308,7 +309,7 @@ class PosterWaterfallView(
     fun getItemByKey(key: String): CardItem? = items.firstOrNull { it.key == key }
     fun columnCount(): Int = columns
 
-    private inner class CardHolder(
+    private class CardHolder(
         val card: LinearLayout,
         val artwork: FrameLayout,
         val image: ImageView,
@@ -318,7 +319,46 @@ class PosterWaterfallView(
         val title: TextView,
         val badge: TextView,
         val progressBar: ProgressBar,
-    ) : RecyclerView.ViewHolder(card)
+    ) : RecyclerView.ViewHolder(card) {
+        var boundOwner: PosterWaterfallView? = null
+    }
+
+    private fun handleCardClick(holder: CardHolder) {
+        val pos = holder.bindingAdapterPosition
+        if (pos in items.indices) {
+            val item = items[pos]
+            lastFocusedIndex = pos
+            lastFocusedKey = item.key
+            onCardClicked?.invoke(item, holder.card)
+        }
+    }
+
+    private fun handleCardLongClick(holder: CardHolder): Boolean {
+        val pos = holder.bindingAdapterPosition
+        if (pos in items.indices) {
+            val item = items[pos]
+            lastFocusedIndex = pos
+            lastFocusedKey = item.key
+            onCardLongClicked?.invoke(item, holder.card)
+            return true
+        }
+        return false
+    }
+
+    private fun handleCardFocus(holder: CardHolder, focused: Boolean) {
+        TvStyle.applyFocusElevation(holder.card, focused)
+        if (focused && !suppressFocusCallbacks) {
+            val pos = holder.bindingAdapterPosition
+            if (pos in items.indices) {
+                val item = items[pos]
+                lastFocusedIndex = pos
+                lastFocusedKey = item.key
+                loadCover(holder.image, item.series.cover, ArtworkLoader.PRIORITY_FOCUSED, posterWidthPx, posterHeightPx)
+                onCardFocused?.invoke(item, pos, holder.card)
+                triggerNearBottomIfNeeded(pos)
+            }
+        }
+    }
 
     private inner class CardAdapter : RecyclerView.Adapter<CardHolder>() {
         init {
@@ -401,59 +441,35 @@ class PosterWaterfallView(
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)).apply { topMargin = dp(3) },
             )
             val holder = CardHolder(card, artwork, image, rankBadge, rankTop3Bg, rankNormalBg, title, badge, progressBar)
-            card.setOnClickListener {
-                val pos = holder.bindingAdapterPosition
-                if (pos in items.indices) {
-                    val item = items[pos]
-                    lastFocusedIndex = pos
-                    lastFocusedKey = item.key
-                    onCardClicked?.invoke(item, card)
-                }
-            }
-            card.setOnLongClickListener {
-                val pos = holder.bindingAdapterPosition
-                if (pos in items.indices) {
-                    val item = items[pos]
-                    lastFocusedIndex = pos
-                    lastFocusedKey = item.key
-                    onCardLongClicked?.invoke(item, card)
-                    true
-                } else false
-            }
+            card.setOnClickListener { holder.boundOwner?.handleCardClick(holder) }
+            card.setOnLongClickListener { holder.boundOwner?.handleCardLongClick(holder) == true }
             card.setOnKeyListener { _, keyCode, event ->
+                val owner = holder.boundOwner ?: return@setOnKeyListener false
                 val pos = holder.bindingAdapterPosition
-                if (pos !in items.indices) return@setOnKeyListener false
+                if (pos !in owner.items.indices) return@setOnKeyListener false
                 when (keyCode) {
                     KeyEvent.KEYCODE_MENU -> {
-                        if (event.action == KeyEvent.ACTION_UP) {
-                            val item = items[pos]
-                            lastFocusedIndex = pos
-                            lastFocusedKey = item.key
-                            onCardLongClicked?.invoke(item, card)
-                        }
+                        if (event.action == KeyEvent.ACTION_UP) owner.handleCardLongClick(holder)
                         true
                     }
                     else -> false
                 }
             }
             card.setOnFocusChangeListener { _, focused ->
-                TvStyle.applyFocusElevation(card, focused)
-                if (focused && !suppressFocusCallbacks) {
-                    val pos = holder.bindingAdapterPosition
-                    if (pos in items.indices) {
-                        val item = items[pos]
-                        lastFocusedIndex = pos
-                        lastFocusedKey = item.key
-                        loadCover(holder.image, item.series.cover, ArtworkLoader.PRIORITY_FOCUSED, posterWidthPx, posterHeightPx)
-                        onCardFocused?.invoke(item, pos, card)
-                        triggerNearBottomIfNeeded(pos)
-                    }
-                }
+                val owner = holder.boundOwner
+                if (owner != null) owner.handleCardFocus(holder, focused)
+                else TvStyle.applyFocusElevation(card, focused)
             }
             return holder
         }
 
         override fun onBindViewHolder(holder: CardHolder, position: Int) {
+            holder.boundOwner = this@PosterWaterfallView
+            val artLp = holder.artwork.layoutParams
+            if (artLp != null && artLp.height != posterHeightPx) {
+                artLp.height = posterHeightPx
+                holder.artwork.layoutParams = artLp
+            }
             val item = items[position]
             holder.card.tag = item.key
             holder.card.contentDescription = item.contentDesc
@@ -479,6 +495,27 @@ class PosterWaterfallView(
             }
             val priority = if (holder.card.hasFocus()) ArtworkLoader.PRIORITY_FOCUSED else ArtworkLoader.PRIORITY_VISIBLE
             loadCover(holder.image, item.series.cover, priority, posterWidthPx, posterHeightPx)
+        }
+
+        override fun onViewAttachedToWindow(holder: CardHolder) {
+            super.onViewAttachedToWindow(holder)
+            if (holder.boundOwner === this@PosterWaterfallView && holder.image.drawable == null) {
+                val pos = holder.bindingAdapterPosition
+                if (pos in items.indices) {
+                    val item = items[pos]
+                    if (item.series.cover.isNotBlank()) {
+                        val priority = if (holder.card.hasFocus()) ArtworkLoader.PRIORITY_FOCUSED else ArtworkLoader.PRIORITY_VISIBLE
+                        loadCover(holder.image, item.series.cover, priority, posterWidthPx, posterHeightPx)
+                    }
+                }
+            }
+        }
+
+        override fun onViewRecycled(holder: CardHolder) {
+            holder.boundOwner = null
+            holder.card.tag = null
+            clearCover?.invoke(holder.image) ?: holder.image.setImageDrawable(null)
+            super.onViewRecycled(holder)
         }
     }
 

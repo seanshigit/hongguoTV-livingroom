@@ -342,4 +342,58 @@ class CloudHistoryClientTest {
         api.upload(restored.pending().single().progress)
         assertTrue(observed)
     }
+
+    @Test
+    fun favoritesRejectZeroIdAndReadOnlyGetsRetryTransient503WhilePostWritesDoNot() {
+        // 1. parseFavorites enforces ID_REGEX (rejects "0", accepts positive numeric IDs).
+        val rawFav = JSONObject(
+            """
+            {
+              "code": 0,
+              "data": {
+                "video_shelf_info": [
+                  {"series_id_str": "0", "series_title": "非法零编号"},
+                  {"series_id_str": "0123", "series_title": "前导零编号"},
+                  {"series_id_str": "778899", "series_title": "有效收藏剧", "collect_time": 1700000000}
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+        val favs = CloudHistoryClient(session, OkHttpClient()).parseFavorites(rawFav)
+        assertEquals(listOf("778899"), favs.map { it.series.id })
+
+        // 2. Read-only GET retries transient 503 and recovers; POST write never retries transient 503.
+        var listAttempts = 0
+        var writeAttempts = 0
+        val retryHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val r = chain.request()
+            when (r.url.encodedPath) {
+                "/passport/account/info/v2/" ->
+                    response(r, """{"message":"success","data":{"user_id_str":"123"}}""")
+                "/reading/bookapi/read_history/list/v" -> {
+                    listAttempts++
+                    if (listAttempts == 1) {
+                        Response.Builder().request(r).protocol(Protocol.HTTP_1_1)
+                            .code(503).message("unavailable").body("".toResponseBody()).build()
+                    } else {
+                        response(r, """{"code":0,"data":{"data_list":[],"has_more":false}}""")
+                    }
+                }
+                "/reading/bookapi/read_history/update/v" -> {
+                    writeAttempts++
+                    Response.Builder().request(r).protocol(Protocol.HTTP_1_1)
+                        .code(503).message("unavailable").body("".toResponseBody()).build()
+                }
+                else -> error("unexpected path ${r.url.encodedPath}")
+            }
+        }.build()
+        val api = CloudHistoryClient(session, retryHttp)
+        assertTrue(api.readHistory().isEmpty())
+        assertEquals("Read-only GET should retry transient 503 once and succeed", 2, listAttempts)
+
+        val p = BackupProgress(Series("123", "剧"), "456", 0, 1000, 60000, false, 1_700_000_000_000, CloudSeriesMetadata(10, 1, false))
+        assertThrows(IOException::class.java) { api.upload(p) }
+        assertEquals("POST write must NEVER retry transient 503", 1, writeAttempts)
+    }
 }

@@ -18,26 +18,50 @@ class PlaybackDeviceSession(
     private val clockNanos: () -> Long = System::nanoTime,
     private val register: (OkHttpClient) -> DeviceRegister.Registered? = { http ->
         val body = DeviceRegister.payload(VendorConstants.device)
-        val request = Request.Builder().url(DeviceRegister.url())
-        DeviceRegister.headers(body, VendorConstants.device).forEach { (key, value) ->
-            request.header(key, value)
-        }
-        request.post(body.toRequestBody("application/octet-stream".toMediaType()))
+        val headers = DeviceRegister.headers(body, VendorConstants.device)
         // Registration has no account cookies. Cancellation belongs to the requesting work scope.
         val transport = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
-        RequestScope.execute(transport.newCall(request.build())) { response ->
-            if (!response.isSuccessful) throw IOException("设备注册接口失败（HTTP ${response.code}）")
-            val body = response.body ?: throw IOException("设备注册接口响应为空")
-            val text = body.string()
-            if (text.isBlank()) throw IOException("设备注册接口返回空响应")
-            DeviceRegister.parse(text, response.headers("Set-Cookie"))
+        var lastFailure: IOException? = null
+        var registered: DeviceRegister.Registered? = null
+        for (endpoint in DeviceRegister.urls()) {
+            RequestScope.ensureActive()
+            val request = Request.Builder().url(endpoint)
+            headers.forEach { (key, value) -> request.header(key, value) }
+            request.post(body.toRequestBody("application/octet-stream".toMediaType()))
+            try {
+                val parsed = RequestScope.execute(transport.newCall(request.build())) { response ->
+                    if (!response.isSuccessful) {
+                        throw HttpStatusException(
+                            response.code,
+                            response.header("Retry-After"),
+                            "设备注册接口失败（HTTP ${response.code}）",
+                        )
+                    }
+                    val respBody = response.body ?: throw IOException("设备注册接口响应为空")
+                    val text = respBody.string()
+                    if (text.isBlank()) throw IOException("设备注册接口返回空响应")
+                    DeviceRegister.parse(text, response.headers("Set-Cookie"))
+                }
+                if (parsed != null) {
+                    registered = parsed
+                    break
+                }
+                lastFailure = IOException("设备注册未返回有效身份")
+            } catch (error: IOException) {
+                RequestScope.ensureActive()
+                if (error is HttpStatusException && !NetworkRetry.isTransient(error)) throw error
+                if (lastFailure == null) lastFailure = error
+                else if (error !== lastFailure) lastFailure.addSuppressed(error)
+            }
         }
+        registered ?: if (lastFailure != null) throw lastFailure else null
     }
 ) {
     companion object {
         val shared = PlaybackDeviceSession()
         private const val MAX_PREWARMED = 2
         private val PREWARM_TTL_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(90)
+        private val VALID_ID_REGEX = Regex("[1-9][0-9]{0,29}")
     }
 
     internal data class Profile(val values: Map<String, String>, val cookie: String)
@@ -94,10 +118,9 @@ class PlaybackDeviceSession(
         val now = clockNanos()
         while (refreshNanos.isNotEmpty() && now - refreshNanos.first >= java.util.concurrent.TimeUnit.MINUTES.toNanos(1)) refreshNanos.removeFirst()
         if (refreshNanos.size >= 6 || refreshNanos.peekLast()?.let { now - it < java.util.concurrent.TimeUnit.SECONDS.toNanos(5) } == true) return current
-        refreshNanos.addLast(now)
         ready = null
         return try {
-            profile(http)
+            profile(http).also { refreshNanos.addLast(now) }
         } catch (error: IOException) {
             ready = current
             RequestScope.ensureActive()
@@ -134,8 +157,7 @@ class PlaybackDeviceSession(
             } catch (error: IOException) {
                 throw PlaybackDeviceRegistrationException(error)
             }
-        val validId = Regex("[1-9][0-9]{0,29}")
-        if (!validId.matches(device.deviceId) || !validId.matches(device.installId))
+        if (!VALID_ID_REGEX.matches(device.deviceId) || !VALID_ID_REGEX.matches(device.installId))
             throw PlaybackDeviceRegistrationException()
         if (Thread.currentThread().isInterrupted) throw InterruptedIOException("播放请求已取消")
         return Profile(

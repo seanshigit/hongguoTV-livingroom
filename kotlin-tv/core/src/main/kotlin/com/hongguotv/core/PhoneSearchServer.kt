@@ -22,9 +22,9 @@ class PhoneSearchServer(
     ttlMillis: Long = 300_000
 ): Closeable {
     private val stopped=AtomicBoolean(false)
-    private val consumed=AtomicBoolean(false)
     private val localAddress=InetAddress.getByName(address).also { require(it.isLoopbackAddress || it.isSiteLocalAddress) }.hostAddress
     private val listener=ServerSocket(0,4).apply { soTimeout=500 }
+    @Volatile private var active: Socket?=null
     private val deadline=System.nanoTime()+ttlMillis.coerceIn(1,300_000)*1_000_000
     private val token=ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
     private val formToken=ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
@@ -34,19 +34,30 @@ class PhoneSearchServer(
     init {
         thread.start()
     }
-    override fun close() { stopped.set(true); runCatching { listener.close() } }
+    override fun close() {
+        stopped.set(true)
+        runCatching { listener.close() }
+        runCatching { active?.close() }
+    }
     private fun serve() {
         try {
             while(!stopped.get() && System.nanoTime()<deadline) {
                 val client=try { listener.accept() } catch(_: SocketTimeoutException) { continue }
-                client.use { socket ->
-                    socket.soTimeout=2000
-                    try { handle(socket) } catch(_: Exception) { /* Discard malformed or disconnected requests. */ }
+                active=client
+                try {
+                    client.use { socket ->
+                        socket.soTimeout=2000
+                        if(!stopped.get()) {
+                            try { handle(socket) } catch(_: Exception) { /* Discard malformed or disconnected requests. */ }
+                        }
+                    }
+                } finally {
+                    active=null
                 }
             }
         } catch(_: Exception) { /* Closing the dialog interrupts accept(). */ }
         finally {
-            val expired=!stopped.get() && !consumed.get()
+            val expired=stopped.compareAndSet(false,true)
             close()
             if(expired) onExpired()
         }
@@ -76,7 +87,7 @@ class PhoneSearchServer(
             val key=next.substring(0,at).lowercase(Locale.ROOT)
             if(headers.put(key,next.substring(at+1).trim())!=null) return respond(socket,400,"重复请求头")
         }
-        if(stopped.get() || consumed.get() || System.nanoTime()>=deadline) return respond(socket,410,"二维码已失效，请在电视上重新打开手机输入")
+        if(stopped.get() || System.nanoTime()>=deadline) return respond(socket,410,"二维码已失效，请在电视上重新打开手机输入")
         if(headers["host"]!=host || request[1] !in listOf("/$token","/$token/submit")) return respond(socket,404,"页面不存在")
         if(request[0]=="GET" && request[1]=="/$token") {
             return respond(socket,200,"""<h1>在电视上搜索</h1><p>输入剧名，电视会按当前选择的漫剧或短剧分类搜索。</p><form method="post" action="/$token/submit"><input name="query" maxlength="80" required autofocus placeholder="输入剧名或关键词" autocomplete="off"><input type="hidden" name="form_token" value="$formToken"><button>发送到电视</button></form><p>页面仅在电视的手机输入窗口打开期间有效，最长 5 分钟。</p>""")
@@ -94,7 +105,7 @@ class PhoneSearchServer(
         if(values.keys!=setOf("query","form_token")) return respond(socket,400,"请填写剧名")
         val query=runCatching { URLDecoder.decode(values.getValue("query"),"UTF-8").trim() }.getOrNull()
         if(query.isNullOrBlank() || query.length>80 || query.any { it.isISOControl() }) return respond(socket,400,"请输入 1—80 个字符的剧名")
-        if(stopped.get() || System.nanoTime()>=deadline || !consumed.compareAndSet(false,true)) return respond(socket,410,"二维码已失效")
+        if(System.nanoTime()>=deadline || !stopped.compareAndSet(false,true)) return respond(socket,410,"二维码已失效")
         try { respond(socket,200,"<h1>已发送到电视</h1><p>请回到电视查看搜索结果。</p>") }
         finally { close(); onQuery(query) }
     }

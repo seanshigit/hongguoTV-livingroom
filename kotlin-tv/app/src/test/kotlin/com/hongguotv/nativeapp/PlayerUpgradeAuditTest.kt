@@ -240,5 +240,53 @@ class PlayerUpgradeAuditTest {
             "showSpeedPicker(...) must call tvTools.styleDialog(dialog) after dialog.show()",
             speedShowIdx in 0 until speedStyleIdx,
         )
+        assertTrue(
+            "showTrackedModal and showSpeedPicker must mutually dismiss and guard OnDismissListener with foreground & identity check (BUG-D5)",
+            modalBody.contains("speedDialog?.let") &&
+                speedBody.contains("activeModal?.let") &&
+                speedBody.contains("if(speedDialog===dialog)") &&
+                speedBody.contains("if(foreground && anchor.isAttachedToWindow)"),
+        )
+
+        val danmakuSrc = readSource("TvDanmaku.kt")
+        val danmakuResetBody = extractFunctionBody(danmakuSrc, "fun reset(")
+        val danmakuSettingsBody = extractFunctionBody(danmakuSrc, "fun showSettings(")
+        val danmakuPrewarmBody = extractFunctionBody(danmakuSrc, "private fun scheduleLookaheadPrewarm(")
+        assertTrue(
+            "TvDanmaku must cancelAsync(cancelExecutor ?: prepWorker) in reset(), use AtomicInteger freeSlabCount, guard showSettings with !destroyed && isForeground() + inPlayer reload item + styleDialog + listView selection, and reclaim inflightRasterKeys in try/finally + catch",
+            danmakuResetBody.contains("cancelAsync(cancelExecutor ?: prepWorker)") &&
+                danmakuSrc.contains("AtomicInteger(0)") &&
+                danmakuSrc.contains("val showing: Boolean get() = dialog?.isShowing == true") &&
+                danmakuSettingsBody.contains("if (destroyed || !isForeground()) return") &&
+                danmakuSettingsBody.contains("if (!destroyed && isForeground() && anchor.isAttachedToWindow)") &&
+                danmakuSettingsBody.contains("if (inPlayer) base += \"重新加载本集弹幕\"") &&
+                danmakuSettingsBody.contains("styleDialog(d)") &&
+                danmakuSettingsBody.contains("lv.setSelection(") &&
+                danmakuSettingsBody.contains("else if (!(which == 0 && !enabled))") &&
+                danmakuPrewarmBody.contains("finally {") &&
+                danmakuPrewarmBody.contains("RejectedExecutionException"),
+        )
+
+        val updaterSrc = readSource("AppUpdater.kt")
+        val updaterShowBody = extractFunctionBody(updaterSrc, "fun show(")
+        val updaterInstallBody = extractFunctionBody(updaterSrc, "private fun install(")
+        assertTrue(
+            "AppUpdater must style dialogs via styleDialog(next), guard focus restore inside if (dialog === next), surface post-permission failures, and check !danmaku.showing in MainActivity idle predicate",
+            updaterShowBody.contains("styleDialog(next)") &&
+                updaterShowBody.contains("if (dialog === next) {") &&
+                updaterShowBody.indexOf("target?.requestFocus()") in updaterShowBody.indexOf("if (dialog === next) {") until updaterShowBody.indexOf("next.show()") &&
+                updaterInstallBody.contains("showOnError = true") &&
+                mainSrc.contains("!tvTools.showing && activeModal==null && speedDialog==null && !danmaku.showing"),
+        )
+
+        val libSrc = readSource("Library.kt")
+        val favMonSrc = readSource("FavoriteMonitor.kt")
+        assertTrue(
+            "Library + FavoriteMonitor + MainActivity must isolate guest vs account favorite checks (BUG-E3)",
+            libSrc.contains("fun isUsingAccountFavorites(): Boolean") &&
+                favMonSrc.contains("val startedWithAccount = library.isUsingAccountFavorites()") &&
+                favMonSrc.contains("if (library.isUsingAccountFavorites() != startedWithAccount)") &&
+                mainSrc.contains("if(status.signedIn!=lastAccountSignedIn)"),
+        )
     }
 }

@@ -14,12 +14,18 @@ fi
 MODE="${1:-patched}" # "patched" | "unpatched" | "both"
 
 MODULES=(
+  "PersistenceWriteQueue"
+  "WaterfallFeedCoalescing"
+  "RemoteVideoAndCacheLifecycle"
+  "LanEphemeralServerLifecycle"
   "NavigationPlayerLifecycle"
   "CloudAccountSync"
+  "AccountLoginLifecycle"
   "FavoriteCollectionMonitor"
-  "SearchPaginationSession"
-  "PersistenceWriteQueue"
-  "UpdaterAndDanmakuEngine"
+  "CatalogWaterfallAndSearch"
+  "ArtworkRecyclerLifecycle"
+  "DanmakuRenderSurfaceEngine"
+  "AppUpdaterLifecycle"
 )
 
 run_suite() {

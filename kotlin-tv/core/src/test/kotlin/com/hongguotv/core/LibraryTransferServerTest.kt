@@ -62,4 +62,15 @@ class LibraryTransferServerTest {
             assertTrue(expired.await(2,TimeUnit.SECONDS)); assertTrue(runCatching { request(expiring) }.isFailure)
         }
     }
+
+    @Test fun `atomic stop gate ensures at most one terminal callback when import races expiry`() {
+        val importCount=java.util.concurrent.atomic.AtomicInteger(0)
+        val expireCount=java.util.concurrent.atomic.AtomicInteger(0)
+        LibraryTransferServer("127.0.0.1",backup,{ importCount.incrementAndGet() },{ expireCount.incrementAndGet() },150).use { server ->
+            val reply=runCatching { request(server,"/import",backup) }.getOrNull()
+            Thread.sleep(220)
+            val total=importCount.get()+expireCount.get()
+            assertEquals("Exactly one of onImport or onExpired must fire (reply=$reply)",1,total)
+        }
+    }
 }

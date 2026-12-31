@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp
 
+import androidx.media3.common.MediaItem
+import com.hongguotv.core.RemoteVideo
+import com.hongguotv.core.StreamInfo
+import okhttp3.OkHttpClient
 import java.io.File
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -338,6 +343,145 @@ class GaplessSwitchingAuditTest {
                 cmpIdx < resetIdx &&
                 resetIdx < assignIdx &&
                 assignIdx < pushIdx,
+        )
+    }
+
+    @Test
+    fun queuedEntryAndMediaItemHaveNoHashCodeEqualsOrToStringCycle() {
+        val src = readSource("MainActivity.kt")
+        assertFalse(
+            "QueuedEntry must NOT be a data class (prevents MediaItem.hashCode <-> QueuedEntry.hashCode StackOverflowError, Issue #13)",
+            src.contains("data class QueuedEntry"),
+        )
+        val remote = RemoteVideo(OkHttpClient(), StreamInfo("https://example.invalid/ep1.mp4", null, "1080P"))
+        val entry = MainActivity.QueuedEntry(
+            seriesId = "s-1",
+            episodeId = "ep-1",
+            episodeIndex = 0,
+            quality = 1080,
+            remote = remote,
+            preloadKey = "s-1:ep-1:1080",
+            preloadTicket = 42L,
+        )
+        val entrySame = MainActivity.QueuedEntry(
+            seriesId = "s-1",
+            episodeId = "ep-1",
+            episodeIndex = 0,
+            quality = 1080,
+            remote = remote,
+            preloadKey = "s-1:ep-1:1080",
+            preloadTicket = 42L,
+        )
+        val item1 = MediaItem.Builder().setMediaId("ep-1").build()
+        val item2 = MediaItem.Builder().setMediaId("ep-2").build()
+        assertTrue(item1.hashCode() != item2.hashCode())
+
+        val baseHash = entry.hashCode()
+        val baseStr = entry.toString()
+        val map = HashMap<MainActivity.QueuedEntry, String>()
+        map[entry] = "preloaded"
+
+        // Mutating preloadItem across distinct MediaItems must NEVER alter hashCode/equals/toString or break HashMap lookup.
+        entry.preloadItem = item1
+        entrySame.preloadItem = item2
+        assertEquals(baseHash, entry.hashCode())
+        assertEquals(baseStr, entry.toString())
+        assertEquals(entry, entrySame)
+        assertEquals("preloaded", map[entry])
+
+        entry.preloadItem = item2
+        assertEquals(baseHash, entry.hashCode())
+        assertEquals(baseStr, entry.toString())
+        assertEquals("preloaded", map[entry])
+
+        entry.preloadItem = null
+        assertEquals(baseHash, entry.hashCode())
+        assertEquals("preloaded", map[entry])
+        remote.close()
+    }
+
+    @Test
+    fun v2PlayerLifecycleErrorPromotionConfigGuardMediaIsolationAndBarrierPark() {
+        val src = readSource("MainActivity.kt")
+        val attachBody = extractFunctionBody(src, "private fun attachPreparedVideo(")
+        val onErrorBody = extractFunctionBody(attachBody, "override fun onPlayerError(")
+        val onTransBody = extractFunctionBody(attachBody, "override fun onMediaItemTransition(")
+        val trimBody = extractFunctionBody(src, "private fun trimPlaylistRange(")
+        val configBody = extractFunctionBody(src, "override fun onConfigurationChanged(")
+        val onResumeBody = extractFunctionBody(src, "override fun onResume(")
+        val seekToBody = extractFunctionBody(src, "private fun seekTo(")
+        val skipBody = extractFunctionBody(src, "private fun skipEpisode(")
+        val seekBody = extractFunctionBody(src, "private fun seek(")
+        val epPanelBody = extractFunctionBody(src, "private fun showEpisodePanel(")
+
+        assertTrue(
+            "onPlayerError must save outgoing progress, reset playbackReady/startPosition, and promote mismatched failedEntry before playerFailure (BUG-D1 V3)",
+            onErrorBody.contains("val failedEntry=created.currentMediaItem?.localConfiguration?.tag as? QueuedEntry") &&
+                onErrorBody.contains("if(failedEntry!=null && failedEntry!==activeEntry)") &&
+                onErrorBody.contains("playbackReady=false") &&
+                onErrorBody.contains("startPosition=0L") &&
+                onErrorBody.contains("if(activeEntry!=null) playerFailure(error)"),
+        )
+        assertTrue(
+            "onConfigurationChanged must defer restore when !foreground instead of allocating player while stopped (BUG-D2)",
+            configBody.contains("if(!foreground) { restoreStoppedPage=true; return }"),
+        )
+        assertTrue(
+            "seekTo, skipEpisode, and seek must guard episodePanel!=null (BUG-D3)",
+            seekToBody.contains("episodePanel!=null") &&
+                skipBody.contains("episodePanel!=null") &&
+                seekBody.contains("episodePanel!=null"),
+        )
+        assertTrue(
+            "trimPlaylistRange(parkNext=true) must set prefetchedFor=key synchronously and defer preparedNext.complete behind playbackLooper FIFO barrier with pendingCloseVideos tracking (BUG-D4 V3)",
+            trimBody.indexOf("prefetchedFor=key") in 0 until trimBody.indexOf("p.createMessage") &&
+                trimBody.contains("pendingCloseVideos.add(entry.remote)") &&
+                trimBody.contains(".setLooper(p.playbackLooper).send()") &&
+                trimBody.contains("preparedNext.complete(ticket,key,entry.remote)"),
+        )
+        val reconcileBody = extractFunctionBody(src, "private fun reconcileForegroundAfterReady(")
+        assertTrue(
+            "onResume and reconcileForegroundAfterReady must share restoreStoppedScreen() for all screens (incl. catalog) and snapshot wasRestoring (BUG-D6 V3)",
+            src.contains("private fun restoreStoppedScreen(): Boolean") &&
+                reconcileBody.contains("restoreStoppedScreen()") &&
+                onResumeBody.contains("val wasRestoring=restoreStoppedPage") &&
+                onResumeBody.contains("restoreStoppedScreen()") &&
+                onResumeBody.contains("!wasRestoring && !restoreStoppedPage"),
+        )
+        assertFalse(
+            "onMediaItemTransition must keep decoderFallbackQuality across gapless switches to prevent 1080P decode oscillation (BUG-D7)",
+            onTransBody.contains("decoderFallbackQuality=null"),
+        )
+        assertTrue(
+            "onMediaItemTransition must pause on sleepTriggered before UI updates, prewarm fresh profile, and EpisodePanel must clear episodePanel + set requestedAutoplay=true before skipEpisode (BUG-D7 & BUG-REG-4)",
+            onTransBody.indexOf("if(sleepTriggered) created.pause()") in 0 until onTransBody.indexOf("activeEntry=next") &&
+                onTransBody.contains("prewarmFreshProfile(prefetchHttp)") &&
+                epPanelBody.contains("val oldPanel=episodePanel; episodePanel=null; oldPanel?.dismiss()") &&
+                epPanelBody.contains("requestedAutoplay=true; pausedForLifecycle=false; sleepStopped=false") &&
+                epPanelBody.contains("skipEpisode(selected-episodeIndex)"),
+        )
+
+        val danmakuSrc = readSource("TvDanmaku.kt")
+        val danmakuSettingsBody = extractFunctionBody(danmakuSrc, "fun showSettings(")
+        assertTrue(
+            "TvDanmaku.showSettings must gate on isForeground() (not !active) so Settings-tab 弹幕设置 works when player is inactive (V3 P0)",
+            danmakuSrc.contains("private val isForeground: () -> Boolean = { true }") &&
+                danmakuSettingsBody.contains("if (destroyed || !isForeground()) return") &&
+                danmakuSettingsBody.contains("if (!destroyed && isForeground() && anchor.isAttachedToWindow)") &&
+                !danmakuSettingsBody.contains("if (!active || destroyed)"),
+        )
+
+        val accountSrc = readSource("OfficialAccountManager.kt")
+        val sendBody = extractFunctionBody(accountSrc, "fun sendPhoneCode(")
+        val verifyBody = extractFunctionBody(accountSrc, "fun verifyPhoneCode(")
+        assertTrue(
+            "OfficialAccountManager sendPhoneCode and verifyPhoneCode must cancel oldScope/oldFuture outside synchronized(lock) (V3)",
+            sendBody.contains("oldScope?.cancel()") &&
+                sendBody.contains("oldFuture?.cancel(true)") &&
+                verifyBody.contains("oldScope?.cancel()") &&
+                verifyBody.contains("oldFuture?.cancel(true)") &&
+                !sendBody.contains("phoneScope?.cancel()") &&
+                !verifyBody.contains("phoneScope?.cancel()"),
         )
     }
 }
