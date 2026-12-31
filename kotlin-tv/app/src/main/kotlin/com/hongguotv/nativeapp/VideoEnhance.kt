@@ -6,6 +6,7 @@ import android.content.Context
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.GLES20
+import android.os.Build
 import androidx.media3.common.Effect
 import androidx.media3.common.VideoFrameProcessingException
 import androidx.media3.common.util.GlProgram
@@ -46,7 +47,9 @@ enum class DecoderMode(val storedValue: String, val label: String, val desc: Str
             val effective = if (forceSoftwareFallback) SOFTWARE_COMPAT else mode
             val factory = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
             when (effective) {
-                AUTO -> Unit
+                AUTO -> if (Build.VERSION.SDK_INT >= 28) {
+                    factory.forceEnableMediaCodecAsynchronousQueueing()
+                }
                 HARDWARE_ASYNC -> {
                     factory.forceEnableMediaCodecAsynchronousQueueing()
                     factory.setMediaCodecSelector(HardwareFirstCodecSelector)
@@ -266,7 +269,10 @@ object VideoEnhance {
         return when (effective) {
             VideoEnhanceMode.OFF -> emptyList()
             VideoEnhanceMode.CAS -> listOf(
-                FidelityFxCasEffect(sharpness = if (contentType == ContentType.COMIC) 0.50f else 0.58f),
+                FidelityFxCasEffect(
+                    sharpness = if (contentType == ContentType.COMIC) 0.50f else 0.58f,
+                    poolCapacity = if (deviceTier.coerceIn(0, 2) == 0) 1 else 2,
+                ),
             )
             VideoEnhanceMode.SGSR -> listOf(
                 SnapdragonGsrEffect(edgeSharpness = if (contentType == ContentType.COMIC) 1.75f else 2.0f),
@@ -682,7 +688,8 @@ private abstract class SinglePassShaderProgram(
     vertexGlsl: String,
     fragmentGlsl: String,
     private val upscaleTo1080p: Boolean,
-) : BaseGlShaderProgram(useHdr, /* texturePoolCapacity= */ 1) {
+    texturePoolCapacity: Int = 2,
+) : BaseGlShaderProgram(useHdr, texturePoolCapacity.coerceIn(1, 2)) {
     protected val glProgram: GlProgram = try {
         GlProgram(vertexGlsl, fragmentGlsl).apply {
             setBufferAttribute(
@@ -718,7 +725,6 @@ private abstract class SinglePassShaderProgram(
             bindPassUniforms()
             glProgram.bindAttributesAndUniforms()
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-            GlUtil.checkGlError()
         } catch (e: GlUtil.GlException) {
             throw VideoFrameProcessingException(e, presentationTimeUs)
         }
@@ -735,13 +741,17 @@ private abstract class SinglePassShaderProgram(
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
-class FidelityFxCasEffect(private val sharpness: Float = 0.58f) : GlEffect {
+data class FidelityFxCasEffect(
+    val sharpness: Float = 0.58f,
+    val poolCapacity: Int = 2,
+) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
         object : SinglePassShaderProgram(
             useHdr = useHdr,
             vertexGlsl = VideoEnhance.VERTEX_SHADER_ES100,
             fragmentGlsl = VideoEnhance.CAS_FRAGMENT_ES100,
             upscaleTo1080p = false,
+            texturePoolCapacity = poolCapacity,
         ) {
             override fun bindPassUniforms() {
                 glProgram.setFloatsUniform("uTexelSize", floatArrayOf(1f / inputWidth, 1f / inputHeight))
@@ -751,9 +761,9 @@ class FidelityFxCasEffect(private val sharpness: Float = 0.58f) : GlEffect {
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
-class SnapdragonGsrEffect(
-    private val edgeSharpness: Float = 2.0f,
-    private val edgeThreshold: Float = 4f / 255f,
+data class SnapdragonGsrEffect(
+    val edgeSharpness: Float = 2.0f,
+    val edgeThreshold: Float = 4f / 255f,
 ) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
         requireGles3Context()
@@ -762,6 +772,7 @@ class SnapdragonGsrEffect(
             vertexGlsl = VideoEnhance.VERTEX_SHADER_ES300,
             fragmentGlsl = VideoEnhance.SGSR1_FRAGMENT_ES300,
             upscaleTo1080p = true,
+            texturePoolCapacity = 2,
         ) {
             override fun bindPassUniforms() {
                 glProgram.setFloatsUniform(
@@ -777,6 +788,9 @@ class SnapdragonGsrEffect(
 
 @androidx.annotation.OptIn(UnstableApi::class)
 class FidelityFxFsrEasuEffect : GlEffect {
+    override fun equals(other: Any?): Boolean = other is FidelityFxFsrEasuEffect
+    override fun hashCode(): Int = javaClass.hashCode()
+
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
         requireGles3Context()
         return object : SinglePassShaderProgram(
@@ -784,6 +798,7 @@ class FidelityFxFsrEasuEffect : GlEffect {
             vertexGlsl = VideoEnhance.VERTEX_SHADER_ES300,
             fragmentGlsl = VideoEnhance.FSR1_EASU_FRAGMENT_ES300,
             upscaleTo1080p = true,
+            texturePoolCapacity = 2,
         ) {
             override fun bindPassUniforms() {
                 glProgram.setFloatsUniform(
@@ -796,7 +811,7 @@ class FidelityFxFsrEasuEffect : GlEffect {
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
-class FidelityFxFsrRcasEffect(private val sharpness: Float = 0.65f) : GlEffect {
+data class FidelityFxFsrRcasEffect(val sharpness: Float = 0.65f) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
         requireGles3Context()
         return object : SinglePassShaderProgram(
@@ -804,6 +819,7 @@ class FidelityFxFsrRcasEffect(private val sharpness: Float = 0.65f) : GlEffect {
             vertexGlsl = VideoEnhance.VERTEX_SHADER_ES300,
             fragmentGlsl = VideoEnhance.FSR1_RCAS_FRAGMENT_ES300,
             upscaleTo1080p = false,
+            texturePoolCapacity = 2,
         ) {
             override fun bindPassUniforms() {
                 glProgram.setFloatsUniform("uTexelSize", floatArrayOf(1f / inputWidth, 1f / inputHeight))
@@ -814,7 +830,7 @@ class FidelityFxFsrRcasEffect(private val sharpness: Float = 0.65f) : GlEffect {
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
-class Anime4kComicDeblurEffect(private val strength: Float = 0.62f) : GlEffect {
+data class Anime4kComicDeblurEffect(val strength: Float = 0.62f) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
         requireGles3Context()
         return object : SinglePassShaderProgram(
@@ -822,6 +838,7 @@ class Anime4kComicDeblurEffect(private val strength: Float = 0.62f) : GlEffect {
             vertexGlsl = VideoEnhance.VERTEX_SHADER_ES300,
             fragmentGlsl = VideoEnhance.ANIME4K_COMIC_DEBLUR_FRAGMENT_ES300,
             upscaleTo1080p = false,
+            texturePoolCapacity = 2,
         ) {
             override fun bindPassUniforms() {
                 glProgram.setFloatsUniform("uTexelSize", floatArrayOf(1f / inputWidth, 1f / inputHeight))

@@ -80,7 +80,7 @@ class NetworkRecoveryTest {
     @Test fun rangeRecoveryReturnsExactlyTheRequestedBytesAfterATruncatedBody() {
         fun box(type:String,body:ByteArray)=be32(body.size+8)+type.toByteArray()+body
         val head=box("ftyp","isom0000".toByteArray())+box("moov",byteArrayOf())
-        val bytes=head+ByteArray(512*1024-head.size) { (it%239).toByte() }
+        val bytes=head+ByteArray(768*1024-head.size) { (it%239).toByte() }
         val requests=java.util.Collections.synchronizedList(mutableListOf<String>())
         val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
         server.createContext("/video") { exchange ->
@@ -95,8 +95,8 @@ class NetworkRecoveryTest {
         server.start();val http=OkHttpClient.Builder().retryOnConnectionFailure(false).build()
         try {
             RemoteVideo(http,StreamInfo("http://127.0.0.1:${server.address.port}/video",null,"1080P")).use { video ->
-                video.prepare();assertArrayEquals(bytes.copyOfRange(300000,300128),video.read(300000,128))
-                assertEquals(listOf("bytes=0-262143","bytes=300000-300127","bytes=300000-300127"),requests.toList())
+                video.prepare();assertArrayEquals(bytes.copyOfRange(600000,600128),video.read(600000,128))
+                assertEquals(listOf("bytes=0-524287","bytes=600000-600127","bytes=600000-600127"),requests.toList())
             }
         } finally { server.stop(0);http.connectionPool.evictAll();http.dispatcher.executorService.shutdownNow() }
     }
@@ -123,7 +123,7 @@ class NetworkRecoveryTest {
 
     @Test fun midStreamFailureSwitchesCandidateAndPreservesRequestedRange() {
         fun box(type:String,body:ByteArray)=be32(body.size+8)+type.toByteArray()+body
-        val bytes=box("ftyp","isom0000".toByteArray())+box("moov",byteArrayOf())+ByteArray(512*1024) { (it%239).toByte() }
+        val bytes=box("ftyp","isom0000".toByteArray())+box("moov",byteArrayOf())+ByteArray(768*1024) { (it%239).toByte() }
         val requests=java.util.Collections.synchronizedList(mutableListOf<String>())
         val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
         fun serve(exchange: com.sun.net.httpserver.HttpExchange, failAfterHeader: Boolean) {
@@ -144,9 +144,9 @@ class NetworkRecoveryTest {
             RemoteVideo(http,StreamInfo("http://127.0.0.1:${server.address.port}/primary",null,"720P",
                 listOf(StreamCandidate("http://127.0.0.1:${server.address.port}/backup",null,"720P")))).use { video ->
                 video.prepare()
-                assertArrayEquals(bytes.copyOfRange(300000,300128),video.read(300000,128))
+                assertArrayEquals(bytes.copyOfRange(600000,600128),video.read(600000,128))
                 assertTrue(video.info.url.endsWith("/backup"))
-                assertTrue(requests.any { it.startsWith("/backup:bytes=300000-300127") })
+                assertTrue(requests.any { it.startsWith("/backup:bytes=600000-600127") })
             }
         } finally { server.stop(0);http.connectionPool.evictAll();http.dispatcher.executorService.shutdownNow() }
     }

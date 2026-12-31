@@ -10,7 +10,7 @@ object PrefetchPolicy {
 
     /**
      * Enables speculative next-episode warm-up once current playback has stabilized past initial startup
-     * and either holds >= 10s of forward buffer, is buffered to the file tail, or is near the end.
+     * and either holds >= 5s of forward buffer, is buffered to the file tail, or is near the end.
      */
     fun readyForEarlyPrefetch(
         positionMs: Long,
@@ -19,9 +19,9 @@ object PrefetchPolicy {
         elapsedSinceReadyMs: Long,
         speed: Float,
     ): Boolean {
-        if (elapsedSinceReadyMs < 2_500L || positionMs < 0L) return false
+        if (elapsedSinceReadyMs < 800L || positionMs < 0L) return false
         val bufferHealthy = bufferedMs >= 0L && (
-            bufferedMs - positionMs >= 10_000L ||
+            bufferedMs - positionMs >= 5_000L ||
                 (durationMs > 0L && bufferedMs >= durationMs - 1_500L)
             )
         return bufferHealthy || nearEnd(positionMs, durationMs, speed)

@@ -376,4 +376,44 @@ class PlaybackDeviceSessionTest {
         assertEquals("109", renewed.values["device_id"])
         assertEquals(8, calls)
     }
+
+    @Test
+    fun hasPrewarmedPrunesExpiredAndPrewarmFreshProfileHonorsMaxPrewarmOne() {
+        val clock = AtomicLong(0L)
+        val calls = AtomicInteger()
+        val session = PlaybackDeviceSession(clockNanos = { clock.get() }) {
+            val n = calls.incrementAndGet()
+            DeviceRegister.Registered((800 + n).toString(), (900 + n).toString())
+        }
+        val http = OkHttpClient()
+
+        assertFalse(session.hasPrewarmed())
+
+        // maxPrewarm = 1 registers exactly 1 slot and reports hasPrewarmed() == true.
+        session.prewarmFreshProfile(http, maxPrewarm = 1)
+        assertEquals(1, calls.get())
+        assertTrue(session.hasPrewarmed())
+
+        // Second call with maxPrewarm = 1 is a no-op while 1 fresh slot exists.
+        session.prewarmFreshProfile(http, maxPrewarm = 1)
+        assertEquals(1, calls.get())
+
+        // Default maxPrewarm = 2 tops up by exactly 1 slot.
+        session.prewarmFreshProfile(http)
+        assertEquals(2, calls.get())
+        assertTrue(session.hasPrewarmed())
+
+        // Consuming both slots empties prewarmed cleanly.
+        assertEquals("801", session.freshProfile(http).values["device_id"])
+        assertTrue(session.hasPrewarmed())
+        assertEquals("802", session.freshProfile(http).values["device_id"])
+        assertFalse(session.hasPrewarmed())
+
+        // Expired slot is pruned by hasPrewarmed().
+        session.prewarmFreshProfile(http, maxPrewarm = 1)
+        assertEquals(3, calls.get())
+        assertTrue(session.hasPrewarmed())
+        clock.addAndGet(TimeUnit.SECONDS.toNanos(91))
+        assertFalse(session.hasPrewarmed())
+    }
 }

@@ -1651,15 +1651,16 @@ class ContentRepository(
             .filter { it.isHttps && it.username.isEmpty() && it.password.isEmpty() }
     }
 
-    private fun vodModel(url: okhttp3.HttpUrl): JSONObject? =
-        JSONObject(text(url.toString(), client = playbackModelHttp)).optJSONObject("video_info")?.optJSONObject("data")
+    private fun vodModel(url: okhttp3.HttpUrl, client: OkHttpClient = playbackModelHttp): JSONObject? =
+        JSONObject(text(url.toString(), client = client, retry = false)).optJSONObject("video_info")?.optJSONObject("data")
 
-    private fun compatibleVod(model: JSONObject, maxQuality: Int): StreamInfo {
+    private fun compatibleVod(model: JSONObject, maxQuality: Int, opportunistic: Boolean = false): StreamInfo {
         val endpoint=vodEndpoints(model).firstOrNull() ?: throw IncompatiblePlaybackCodecException()
+        val client=if(opportunistic) supplementHttp else playbackModelHttp
         for(codec in listOf("1","3")) {
             RequestScope.ensureActive()
             val url=endpoint.newBuilder().setQueryParameter("codec_type",codec).build()
-            val data=try { vodModel(url) }
+            val data=try { vodModel(url, client) }
             catch(error: org.json.JSONException) { throw IOException("兼容播放信息格式异常",error) }
             if(data==null) continue
             try { return streamFromModel(data,maxQuality,fromVod=true) }
@@ -1794,7 +1795,7 @@ class ContentRepository(
         if(byteVc2Only) throw IncompatiblePlaybackCodecException()
         if(!fromVod && inline && maxQuality<1080 && ordered.none { it.resolution in 1..maxQuality } && vodEndpoints(model).isNotEmpty()) {
             try {
-                return compatibleVod(model,maxQuality)
+                return compatibleVod(model,maxQuality,opportunistic=true)
             } catch(_: Exception) {
                 RequestScope.ensureActive()
             }

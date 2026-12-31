@@ -221,4 +221,27 @@ class MediaCryptoTest {
         assertArrayEquals(data, readBoundedBytes(data.inputStream(), -1L, 1024))
         assertEquals(65, readBoundedBytes(data.inputStream(), 64L, 64).size)
     }
+
+    @Test fun decryptIntoDecryptsSubsliceInPlaceWithoutTouchingSurroundingBytes() {
+        val header = ByteArray(20) { (0xA0 + it).toByte() }
+        val source = ByteArray(20) { 0x11 } + ByteArray(3) { 0x22 } + encrypted + ByteArray(12) { 0x33 }
+        val expected = header + ByteArray(3) { 0x22 } + plain + ByteArray(12) { 0x33 }
+        val prepared = MediaCrypto.Prepared(header, listOf(MediaCrypto.Sample(23, 87, iv)))
+
+        val padBefore = 17
+        val padAfter = 19
+        for (start in listOf(0, 7, 19, 23, 30, 60)) {
+            val len = minOf(45, source.size - start)
+            val buf = ByteArray(padBefore + len + padAfter) { 0x5A }
+            source.copyInto(buf, padBefore, start, start + len)
+            MediaCrypto.decryptInto(buf, padBefore, len, start.toLong(), key, prepared)
+            assertArrayEquals(
+                "decryptInto mismatch at start=$start len=$len",
+                expected.copyOfRange(start, start + len),
+                buf.copyOfRange(padBefore, padBefore + len),
+            )
+            assertTrue("Bytes before bufferOffset must remain untouched", (0 until padBefore).all { buf[it] == 0x5A.toByte() })
+            assertTrue("Bytes after bufferOffset+length must remain untouched", (padBefore + len until buf.size).all { buf[it] == 0x5A.toByte() })
+        }
+    }
 }

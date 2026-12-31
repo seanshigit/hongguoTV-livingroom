@@ -79,22 +79,28 @@ class PlaybackDeviceSession(
         }
     }
 
+    fun hasPrewarmed(): Boolean = synchronized(prewarmLock) {
+        prunePrewarmedLocked(clockNanos())
+        prewarmed.isNotEmpty()
+    }
+
     /**
-     * Pre-registers up to 2 fresh one-time anonymous identities off the playback critical path
+     * Pre-registers up to [maxPrewarm] fresh one-time anonymous identities off the playback critical path
      * so subsequent [freshProfile] calls return in 0ms without reusing any prior identity.
      */
-    fun prewarmFreshProfile(http: OkHttpClient) {
+    fun prewarmFreshProfile(http: OkHttpClient, maxPrewarm: Int = MAX_PREWARMED) {
+        val target = maxPrewarm.coerceIn(1, MAX_PREWARMED)
         synchronized(prewarmLock) {
             if (prewarming) return
             prunePrewarmedLocked(clockNanos())
-            if (prewarmed.size >= MAX_PREWARMED) return
+            if (prewarmed.size >= target) return
             prewarming = true
         }
         try {
             while (true) {
                 val needed = synchronized(prewarmLock) {
                     prunePrewarmedLocked(clockNanos())
-                    prewarmed.size < MAX_PREWARMED
+                    prewarmed.size < target
                 }
                 if (!needed) break
                 val registered = runCatching { registerFresh(http) }.getOrNull() ?: break

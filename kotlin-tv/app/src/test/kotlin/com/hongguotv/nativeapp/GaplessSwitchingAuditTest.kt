@@ -169,13 +169,21 @@ class GaplessSwitchingAuditTest {
 
         val onTransitionBody = extractFunctionBody(attachBody, "override fun onMediaItemTransition(")
         val onStateBody = extractFunctionBody(attachBody, "override fun onPlaybackStateChanged(")
+        val flushDeferredBody = extractFunctionBody(src, "private fun flushDeferredTransitionCleanup(")
         assertTrue(
-            "onMediaItemTransition must remove next.preloadItem after ExoPlayer activates it",
-            onTransitionBody.contains("next.preloadItem?.let") && onTransitionBody.contains("preloadManager?.remove(item)"),
+            "onMediaItemTransition must defer REASON_AUTO next.preloadItem removal into pendingPreloadRemoves and keep REASON_SEEK FIFO barrier",
+            onTransitionBody.contains("next.preloadItem?.let") &&
+                onTransitionBody.contains("pendingPreloadRemoves+=item") &&
+                onTransitionBody.contains(".setLooper(created.playbackLooper).send()") &&
+                flushDeferredBody.contains("preloadManager?.remove(item)"),
         )
         assertTrue(
-            "STATE_READY must remove activeEntry?.preloadItem if still present",
-            onStateBody.contains("activeEntry?.preloadItem?.let") && onStateBody.contains("preloadManager?.remove(item)"),
+            "STATE_READY must remove activeEntry?.preloadItem if still present, trigger maybePrefetch + scheduleEarlyPrefetch, and PreloadManager must target 4000ms",
+            onStateBody.contains("activeEntry?.preloadItem?.let") &&
+                onStateBody.contains("preloadManager?.remove(item)") &&
+                onStateBody.contains("maybePrefetch()") &&
+                onStateBody.contains("scheduleEarlyPrefetch()") &&
+                attachBody.contains("specifiedRangeLoaded(4000)"),
         )
 
         val cancelPrefetchBody = extractFunctionBody(src, "private fun cancelPrefetch(keepMediaSource: Boolean,sync: Boolean)")
@@ -220,15 +228,26 @@ class GaplessSwitchingAuditTest {
             "onMediaItemTransition must NEVER read currentPosition (already belongs to newItem)",
             transBody.contains("currentPosition"),
         )
+        val flushBody = extractFunctionBody(src, "private fun flushDeferredTransitionCleanup(")
+        val schedBody = extractFunctionBody(src, "private fun scheduleDeferredTransitionCleanup(")
         assertTrue(
-            "Cross-season promotion must immediately prune 0 until cur so playlist never straddles two Detail objects",
-            transBody.contains("if(crossedSeason)") &&
-                transBody.contains("trimPlaylistRange(created,0,cur,parkNext=false)"),
+            "onMediaItemTransition must defer playlist pruning, MediaSession IPC, and cross-season collection load by 450ms off frame 0 while resetting dropped-frame watchdog",
+            transBody.contains("pendingCrossSeasonPrune=true") &&
+                transBody.contains("droppedWindowStartMs=0L; droppedFramesInWindow=0; consecutiveDropWindows=0") &&
+                transBody.contains("scheduleDeferredTransitionCleanup(instanceGen)") &&
+                transBody.contains("scheduleEarlyPrefetch()") &&
+                !transBody.contains("trimPlaylistRange(") &&
+                !transBody.contains("syncMediaSession()") &&
+                schedBody.contains("main.postDelayed(deferredTransitionCleanupRunnable,450L)"),
         )
         assertTrue(
-            "Same-season transition must prune BOTH ends to [cur - 1, cur, cur + 1]",
-            transBody.contains("trimPlaylistRange(created,0,cur-1,parkNext=false)") &&
-                transBody.contains("trimPlaylistRange(created,curAfter+2,created.mediaItemCount,parkNext=false)"),
+            "flushDeferredTransitionCleanup must prune leading previous-season items when pendingCrossSeasonPrune, enforce [cur-1, cur, cur+1], syncMediaSession, and observeFavorite/loadSeasonCollection",
+            flushBody.contains("if(crossSeasonPrune)") &&
+                flushBody.contains("trimPlaylistRange(created,0,pruneEnd,parkNext=false)") &&
+                flushBody.contains("trimPlaylistRange(created,0,curAfterSeason-1,parkNext=false)") &&
+                flushBody.contains("trimPlaylistRange(created,curAfter+2,created.mediaItemCount,parkNext=false)") &&
+                flushBody.contains("syncMediaSession()") &&
+                flushBody.contains("loadSeasonCollection(crossSeasonDetail.series,crossSeasonDetail.episodes.size)"),
         )
         assertTrue(
             "onMediaItemTransition must cancel stale pending prefetch (e.g. Ep N+2 on backward seek to Ep N-1) before sync/prefetch",
@@ -284,10 +303,12 @@ class GaplessSwitchingAuditTest {
                 src.contains("library.autoNext=!library.autoNext"),
         )
         assertTrue(
-            "skipEpisode must validate QueuedEntry at cur+direction before seekToNextMediaItem/seekToPreviousMediaItem",
+            "skipEpisode must validate QueuedEntry at cur+direction before seekToNextMediaItem/seekToPreviousMediaItem and fast-promote preparedNext on +1",
             skipBody.contains("p.seekToNextMediaItem()") &&
                 skipBody.contains("p.seekToPreviousMediaItem()") &&
-                skipBody.contains("entry.seriesId==data.series.id"),
+                skipBody.contains("entry.seriesId==data.series.id") &&
+                skipBody.contains("val claimed=preparedNext.take(key)") &&
+                skipBody.contains("flushDeferredTransitionCleanup()"),
         )
         assertTrue(
             "showPanel 上一集 and 下一集 buttons must route through skipEpisode",
@@ -453,12 +474,50 @@ class GaplessSwitchingAuditTest {
             onTransBody.contains("decoderFallbackQuality=null"),
         )
         assertTrue(
-            "onMediaItemTransition must pause on sleepTriggered before UI updates, prewarm fresh profile, and EpisodePanel must clear episodePanel + set requestedAutoplay=true before skipEpisode (BUG-D7 & BUG-REG-4)",
+            "onMediaItemTransition must pause on sleepTriggered before UI updates, NEVER run prewarmFreshProfile on prefetchWorker, and EpisodePanel must clear episodePanel + set requestedAutoplay=true before skipEpisode (BUG-D7 & BUG-REG-4)",
             onTransBody.indexOf("if(sleepTriggered) created.pause()") in 0 until onTransBody.indexOf("activeEntry=next") &&
-                onTransBody.contains("prewarmFreshProfile(prefetchHttp)") &&
+                !onTransBody.contains("prewarmFreshProfile") &&
+                !src.contains("prefetchWorker.execute { runCatching { PlaybackDeviceSession.shared.prewarmFreshProfile") &&
+                !src.contains("prefetchWorker.submit {\n                runCatching { scope.run { PlaybackDeviceSession.shared.prewarmFreshProfile") &&
                 epPanelBody.contains("val oldPanel=episodePanel; episodePanel=null; oldPanel?.dismiss()") &&
                 epPanelBody.contains("requestedAutoplay=true; pausedForLifecycle=false; sleepStopped=false") &&
                 epPanelBody.contains("skipEpisode(selected-episodeIndex)"),
+        )
+        val prewarmBody = extractFunctionBody(src, "private fun triggerProfilePrewarm(")
+        val dsSrc = readSource("VideoDataSource.kt")
+        val releaseBody = extractFunctionBody(src, "private fun releasePlayer(")
+        val rebuildBody = extractFunctionBody(src, "private fun rebuildPlayerInPlace(")
+        val stopBody = extractFunctionBody(src, "override fun onStop(")
+        val trimMemBody = extractFunctionBody(src, "override fun onTrimMemory(")
+        assertTrue(
+            "triggerProfilePrewarm must run on io with profilePrewarmHttp + maxPrewarm=1 gated on !hasPrewarmed(), and VideoDataSource must use zero-copy readInto()",
+            prewarmBody.contains("PlaybackDeviceSession.shared.hasPrewarmed()") &&
+                prewarmBody.contains("io.submit") &&
+                prewarmBody.contains("prewarmFreshProfile(profilePrewarmHttp,maxPrewarm=1)") &&
+                dsSrc.contains("video.readInto(position,target,targetOffset,") &&
+                !dsSrc.contains("video.read("),
+        )
+        val pauseBody = extractFunctionBody(src, "override fun onPause(")
+        val pauseFlushIdx = pauseBody.indexOf("if(deferredTransitionGen!=-1) flushDeferredTransitionCleanup()")
+        val pauseFgIdx = pauseBody.indexOf("foreground=false")
+        assertTrue(
+            "onPause must flush pending deferredTransitionCleanup BEFORE foreground=false and cancelPrefetch (prevents dropped prune/cross-season observation on onPause->onResume without onStop)",
+            pauseFlushIdx in 0 until pauseFgIdx,
+        )
+        assertTrue(
+            "skipEpisode(+1) fast-promote must remove stale pendingItem from preloadManager when preloadedSource is null",
+            skipBody.contains("if(pendingItem!=null && pendingItem!=activeEntry?.preloadItem)") &&
+                skipBody.contains("preloadManager?.remove(pendingItem)"),
+        )
+        assertTrue(
+            "Deferred transition cleanup and early prefetch must be cancelled on releasePlayer, rebuildPlayerInPlace, onStop, and onTrimMemory",
+            releaseBody.contains("cancelEarlyPrefetch()") &&
+                releaseBody.contains("cancelDeferredTransitionCleanup()") &&
+                rebuildBody.contains("cancelEarlyPrefetch()") &&
+                rebuildBody.contains("cancelDeferredTransitionCleanup()") &&
+                stopBody.contains("cancelEarlyPrefetch()") &&
+                stopBody.contains("cancelDeferredTransitionCleanup()") &&
+                trimMemBody.contains("cancelDeferredTransitionCleanup()"),
         )
 
         val danmakuSrc = readSource("TvDanmaku.kt")

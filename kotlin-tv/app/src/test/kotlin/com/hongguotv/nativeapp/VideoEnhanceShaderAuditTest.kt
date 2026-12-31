@@ -80,17 +80,34 @@ class VideoEnhanceShaderAuditTest {
         assertEquals(1080 to 1920, VideoEnhance.computeUpscaleDimensions(720, 1280))
         assertEquals(1080 to 1920, VideoEnhance.computeUpscaleDimensions(1080, 1920))
 
-        // Effect chain routing
+        // Effect chain routing + value equality across re-creations + Tier 0 CAS poolCapacity=1 vs Tier 1/2 poolCapacity=2
         assertTrue(VideoEnhance.buildVideoEffects(VideoEnhanceMode.OFF, ContentType.SHORT, 2).isEmpty())
-        assertEquals(listOf(FidelityFxCasEffect::class.java), VideoEnhance.buildVideoEffects(VideoEnhanceMode.CAS, ContentType.SHORT, 0).map { it.javaClass })
+        val casTier0 = VideoEnhance.buildVideoEffects(VideoEnhanceMode.CAS, ContentType.SHORT, 0)
+        val casTier2 = VideoEnhance.buildVideoEffects(VideoEnhanceMode.CAS, ContentType.SHORT, 2)
+        assertEquals(listOf(FidelityFxCasEffect::class.java), casTier0.map { it.javaClass })
+        assertEquals(1, (casTier0.single() as FidelityFxCasEffect).poolCapacity)
+        assertEquals(2, (casTier2.single() as FidelityFxCasEffect).poolCapacity)
+        assertEquals(casTier0, VideoEnhance.buildVideoEffects(VideoEnhanceMode.CAS, ContentType.SHORT, 0))
         assertEquals(listOf(SnapdragonGsrEffect::class.java), VideoEnhance.buildVideoEffects(VideoEnhanceMode.SGSR, ContentType.SHORT, 1).map { it.javaClass })
+        assertEquals(
+            VideoEnhance.buildVideoEffects(VideoEnhanceMode.SGSR, ContentType.SHORT, 1),
+            VideoEnhance.buildVideoEffects(VideoEnhanceMode.SGSR, ContentType.SHORT, 1),
+        )
         assertEquals(
             listOf(FidelityFxFsrEasuEffect::class.java, FidelityFxFsrRcasEffect::class.java),
             VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.SHORT, 2).map { it.javaClass },
         )
         assertEquals(
+            VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.SHORT, 2),
+            VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.SHORT, 2),
+        )
+        assertEquals(
             listOf(Anime4kComicDeblurEffect::class.java, FidelityFxFsrRcasEffect::class.java),
             VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.COMIC, 2).map { it.javaClass },
+        )
+        assertEquals(
+            VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.COMIC, 2),
+            VideoEnhance.buildVideoEffects(VideoEnhanceMode.ULTRA, ContentType.COMIC, 2),
         )
     }
 
@@ -160,11 +177,16 @@ class VideoEnhanceShaderAuditTest {
                 notice.contains("media3-effect"),
         )
         assertTrue(
-            "VideoEnhance ES 3.00 shaders must guard active GLES major version >= 3 and never call eglTerminate on EGL_DEFAULT_DISPLAY",
+            "VideoEnhance ES 3.00 shaders must guard active GLES major version >= 3, enable API 28+ async queueing in AUTO, use double-buffered texturePoolCapacity, avoid per-frame checkGlError, and never call eglTerminate or experimentalSetEnableMediaCodecVideoRendererPrewarming",
             enhanceSrc.contains("GlUtil.getContextMajorVersion()") &&
                 enhanceSrc.contains("if (major < 3L)") &&
+                enhanceSrc.contains("Build.VERSION.SDK_INT >= 28") &&
+                enhanceSrc.contains("texturePoolCapacity: Int = 2") &&
                 enhanceSrc.contains("EGL14.eglReleaseThread()") &&
-                !enhanceSrc.contains("eglTerminate("),
+                !enhanceSrc.contains("eglTerminate(") &&
+                !enhanceSrc.contains("checkGlError()") &&
+                !enhanceSrc.contains("experimentalSetEnableMediaCodecVideoRendererPrewarming") &&
+                !mainSrc.contains("experimentalSetEnableMediaCodecVideoRendererPrewarming"),
         )
         assertTrue(
             "SGSR1 shader must use bilL reference + positive weight guard (no meanL / abs(aWY.x) edge inversion), and RCAS must include center pixel e in mn4/mx4",
@@ -189,7 +211,8 @@ class VideoEnhanceShaderAuditTest {
                 mainSrc.contains("problem.errorCode==7000 || problem.errorCode==7001") &&
                 mainSrc.contains("decoderFallbackSoftware=true") &&
                 mainSrc.contains("onDroppedVideoFrames(") &&
-                mainSrc.contains("Mp4Extractor(SubtitleParser.Factory.UNSUPPORTED)"),
+                mainSrc.contains("Mp4Extractor(SubtitleParser.Factory.UNSUPPORTED,Mp4Extractor.FLAG_EMIT_RAW_SUBTITLE_DATA)") &&
+                mainSrc.contains("FragmentedMp4Extractor(SubtitleParser.Factory.UNSUPPORTED,FragmentedMp4Extractor.FLAG_EMIT_RAW_SUBTITLE_DATA)"),
         )
         assertTrue(
             "Library must store DecoderMode and VideoEnhanceMode in device-local SharedPreferences (never BackupData)",

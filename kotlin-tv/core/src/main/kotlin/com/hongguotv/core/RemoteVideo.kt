@@ -4,10 +4,14 @@ package com.hongguotv.core
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import okio.BufferedSource
 import java.io.Closeable
+import java.io.EOFException
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 
 /** One playback stream. No listening socket or local HTTP service. */
 class RemoteVideo(
@@ -28,20 +32,155 @@ class RemoteVideo(
     @Volatile private var resolvedCacheKey: String?=null
     @Volatile var info: StreamInfo=initialInfo
         private set
+    private val streamHttp: OkHttpClient by lazy {
+        http.newBuilder().callTimeout(0L, TimeUnit.MILLISECONDS).build()
+    }
+    private class ActiveStream(
+        val url: String,
+        val call: Call,
+        val response: Response,
+        val source: BufferedSource,
+        var position: Long,
+        val endExclusive: Long,
+    )
+    private var activeStream: ActiveStream? = null
+    private var cacheStageBuf: ByteArray? = null
+    private var cacheStageStart: Long = -1L
+    private var cacheStageLen: Int = 0
     companion object {
         private val CONTENT_RANGE = Regex("bytes (\\d+)-(\\d+)/(\\d+)")
         private const val FINGERPRINT_PREFIX_BYTES = 256 * 1024
-        private const val INITIAL_PREPARE_BYTES = 256 * 1024
-        private const val WARM_INITIAL_BYTES = 1280 * 1024
-        private const val WARM_MAX_BYTES = 2 * 1024 * 1024
+        private const val INITIAL_PREPARE_BYTES = 512 * 1024
+        private const val WARM_INITIAL_BYTES = 2 * 1024 * 1024
+        private const val WARM_MAX_BYTES = 3 * 1024 * 1024
         private const val WARM_AHEAD_CHUNK_BYTES = 1024 * 1024L
+        private const val STREAM_WINDOW_BYTES = 4L * 1024 * 1024
+        private const val CACHE_STAGE_BYTES = 512 * 1024
     }
     data class Range(val bytes: ByteArray,val total: Long)
     @Volatile var total: Long=0; private set
     @Volatile private var decryptedPrefix=byteArrayOf()
     private var prefixStaged=false
     private fun currentCandidate() = candidates[candidateIndex]
+    private fun keyEquals(a: ByteArray?, b: ByteArray?): Boolean =
+        (a == null && b == null) || (a != null && b != null && a.contentEquals(b))
+    private fun hasSameQualityMirrorAfter(index: Int): Boolean {
+        val current = candidates[index]
+        for (i in index + 1 until candidates.size) {
+            val alt = candidates[i]
+            if (alt.quality == current.quality && keyEquals(alt.key, current.key)) return true
+        }
+        return false
+    }
+    private fun flushCacheStage() {
+        val len = cacheStageLen
+        val startPos = cacheStageStart
+        val buf = cacheStageBuf
+        cacheStageLen = 0
+        cacheStageStart = -1L
+        if (len <= 0 || startPos < 0L || buf == null) return
+        val key = resolvedCacheKey ?: return
+        val copy = buf.copyOf(len)
+        synchronized(calls) {
+            if (closed) return
+            cache?.writeAsync(key, startPos, copy)
+        }
+    }
+    private fun stageDecryptedForCache(offset: Long, data: ByteArray, dataOffset: Int, length: Int) {
+        if (closed || cache == null || resolvedCacheKey == null || length <= 0) return
+        if (cacheStageLen > 0 && cacheStageStart + cacheStageLen != offset) flushCacheStage()
+        val buf = cacheStageBuf ?: ByteArray(CACHE_STAGE_BYTES).also { cacheStageBuf = it }
+        var curOffset = offset
+        var curDataOff = dataOffset
+        var remaining = length
+        while (remaining > 0) {
+            if (cacheStageLen == 0) cacheStageStart = curOffset
+            val take = minOf(remaining, CACHE_STAGE_BYTES - cacheStageLen)
+            data.copyInto(buf, cacheStageLen, curDataOff, curDataOff + take)
+            cacheStageLen += take
+            curOffset += take
+            curDataOff += take
+            remaining -= take
+            if (cacheStageLen == CACHE_STAGE_BYTES) flushCacheStage()
+        }
+    }
+    private fun closeActiveStream(flushCache: Boolean = true) {
+        if (flushCache) flushCacheStage()
+        else {
+            cacheStageLen = 0
+            cacheStageStart = -1L
+        }
+        val stream = synchronized(calls) {
+            val s = activeStream
+            activeStream = null
+            if (s != null) calls -= s.call
+            s
+        }
+        if (stream != null) {
+            runCatching { stream.call.cancel() }
+            runCatching { stream.response.close() }
+        }
+    }
+    private fun openActiveStream(start: Long): ActiveStream {
+        closeActiveStream(flushCache = true)
+        if (closed) throw IOException("播放请求已取消")
+        RequestScope.ensureActive()
+        val end = minOf(total - 1L, start + STREAM_WINDOW_BYTES - 1L)
+        val url = currentCandidate().url
+        val request = rangeRequest(url, start, end)
+        fun openOnce(): ActiveStream {
+            if (closed) throw IOException("播放请求已取消")
+            RequestScope.ensureActive()
+            val call = streamHttp.newCall(request)
+            synchronized(calls) {
+                if (closed) throw IOException("播放请求已取消")
+                calls += call
+            }
+            var response: Response? = null
+            try {
+                response = call.execute()
+                if (response.code != 206) {
+                    throw HttpStatusException(
+                        response.code,
+                        response.header("Retry-After"),
+                        "视频服务器不支持分段读取（HTTP ${response.code}）",
+                    )
+                }
+                val match = CONTENT_RANGE.matchEntire(response.header("Content-Range").orEmpty())
+                    ?: throw IOException("视频分段响应异常")
+                val (beginStr, finishStr, sizeStr) = match.destructured
+                val begin = beginStr.toLongOrNull() ?: throw IOException("视频分段响应异常")
+                val finish = finishStr.toLongOrNull() ?: throw IOException("视频分段响应异常")
+                val full = sizeStr.toLongOrNull() ?: throw IOException("视频分段响应异常")
+                val last = minOf(end, full - 1L)
+                if (begin != start || finish != last || full <= 0L) throw IOException("视频分段范围不匹配")
+                if (total != 0L && full != total) throw IOException("视频资源已变化，请重试")
+                val body = response.body ?: throw IOException("视频分段为空")
+                val opened = ActiveStream(url, call, response, body.source(), start, last + 1L)
+                synchronized(calls) {
+                    if (closed) {
+                        calls -= call
+                        runCatching { response.close() }
+                        throw IOException("播放请求已取消")
+                    }
+                    activeStream = opened
+                }
+                return opened
+            } catch (t: Throwable) {
+                synchronized(calls) { calls -= call }
+                runCatching { response?.close() }
+                if (t is IOException) throw t
+                throw IOException("视频流打开失败", t)
+            }
+        }
+        return if (hasSameQualityMirrorAfter(candidateIndex)) {
+            openOnce()
+        } else {
+            NetworkRetry.execute(request) { openOnce() }
+        }
+    }
     private fun resetPrepared() {
+        closeActiveStream(flushCache = false)
         preparedState=null
         resolvedCacheKey=null
         total=0
@@ -62,7 +201,7 @@ class RemoteVideo(
         expectedTotal: Long,
         expectedFingerprint: String,
     ): Boolean {
-        val initialEnd = minOf(expectedTotal, INITIAL_PREPARE_BYTES.toLong()) - 1L
+        val initialEnd = minOf(expectedTotal, FINGERPRINT_PREFIX_BYTES.toLong()) - 1L
         val first = executeRange(client, candidate.url, 0L, initialEnd, expectedTotal)
         val headerEnd = MediaCrypto.headerEnd(first.bytes, expectedTotal)
         val rawPrefix = if (headerEnd > first.bytes.size) {
@@ -241,7 +380,12 @@ class RemoteVideo(
         require(start >= 0 && end >= start && end - start < 8 * 1024 * 1024)
         val url = currentCandidate().url
         val request = rangeRequest(url, start, end)
-        return if (candidateIndex + 1 < candidates.size) {
+        val hasFailover = if (preparedState == null) {
+            candidateIndex + 1 < candidates.size
+        } else {
+            hasSameQualityMirrorAfter(candidateIndex)
+        }
+        return if (hasFailover) {
             executeRange(client, url, start, end, total, request)
         } else {
             NetworkRetry.execute(request) { executeRange(client, url, start, end, total, request) }
@@ -354,6 +498,7 @@ class RemoteVideo(
         return this
     }
     private fun readCurrent(start: Long,length: Int): ByteArray {
+        flushCacheStage()
         if(start>=total) return byteArrayOf()
         val end=minOf(total,start+length)
         val totalLen=(end-start).toInt()
@@ -403,11 +548,102 @@ class RemoteVideo(
         }
         return out
     }
+    private fun readIntoCurrent(start: Long, target: ByteArray, targetOffset: Int, length: Int): Int {
+        if (start >= total) return -1
+        val maxLen = minOf(length.toLong(), total - start).toInt()
+        if (maxLen <= 0) return -1
+        val key = resolvedCacheKey
+        val ram = decryptedPrefix
+
+        if (cacheStageLen > 0 && start != cacheStageStart + cacheStageLen) {
+            flushCacheStage()
+        }
+
+        if (start < ram.size.toLong()) {
+            val take = minOf(maxLen, (ram.size.toLong() - start).toInt())
+            ram.copyInto(target, targetOffset, start.toInt(), start.toInt() + take)
+            if (key != null && !prefixStaged) {
+                cache?.writeAsync(key, start, ram.copyOfRange(start.toInt(), start.toInt() + take))
+            }
+            return take
+        }
+
+        if (key != null) {
+            val cached = cache?.readPrefix(key, start, maxLen)
+            if (cached != null && cached.isNotEmpty()) {
+                if (activeStream != null) closeActiveStream(flushCache = true)
+                cached.copyInto(target, targetOffset)
+                return cached.size
+            }
+        }
+
+        val prepared = preparedState ?: throw IOException("视频尚未准备完成")
+        val candidate = currentCandidate()
+        val stream = activeStream?.takeIf {
+            it.url == candidate.url && it.position == start && it.position < it.endExclusive
+        } ?: openActiveStream(start)
+        val want = minOf(maxLen, (stream.endExclusive - stream.position).toInt())
+        val n = try {
+            stream.source.read(target, targetOffset, want)
+        } catch (error: IOException) {
+            closeActiveStream(flushCache = true)
+            throw error
+        }
+        if (n <= 0) {
+            closeActiveStream(flushCache = true)
+            throw EOFException("视频流提前结束")
+        }
+        stream.position += n
+        MediaCrypto.decryptInto(target, targetOffset, n, start, candidate.key, prepared)
+        stageDecryptedForCache(start, target, targetOffset, n)
+        if (stream.position >= stream.endExclusive) {
+            closeActiveStream(flushCache = true)
+        }
+        return n
+    }
+    private fun isCancellationError(error: IOException): Boolean =
+        closed || Thread.currentThread().isInterrupted ||
+            error.message.orEmpty().contains("取消", ignoreCase = true) ||
+            error.message.orEmpty().contains("cancel", ignoreCase = true)
     private fun canSwitchAfter(error: IOException): Boolean {
-        if(closed || Thread.currentThread().isInterrupted) return false
-        if(error.message.orEmpty().contains("取消",ignoreCase=true) || error.message.orEmpty().contains("cancel",ignoreCase=true)) return false
-        if(error is HttpStatusException) return error.status in setOf(403,408,429,500,502,503,504)
+        if (isCancellationError(error)) return false
+        if (error is HttpStatusException) return error.status in setOf(403, 408, 429, 500, 502, 503, 504)
         return true
+    }
+    /**
+     * Non-destructive mid-stream mirror switch: scans remaining same-quality & same-key candidates,
+     * verifies resource fingerprint without wiping [preparedState] or [decryptedPrefix], and switches
+     * only upon an exact match. Returns `(switched, captured403)`.
+     */
+    private fun trySwitchSameQualityMirror(initialError: IOException): Pair<Boolean, HttpStatusException?> {
+        var captured403: HttpStatusException? = (initialError as? HttpStatusException)?.takeIf { it.status == 403 }
+        val expectedFingerprint = resourceFingerprint ?: return false to captured403
+        val expectedTotal = total
+        if (expectedTotal <= 0L) return false to captured403
+        val active = currentCandidate()
+        for (i in candidateIndex + 1 until candidates.size) {
+            RequestScope.ensureActive()
+            if (closed) throw IOException("播放请求已取消")
+            val alt = candidates[i]
+            if (alt.quality != active.quality || !keyEquals(alt.key, active.key)) continue
+            val matched = try {
+                matchesResourceFingerprint(http, alt, expectedTotal, expectedFingerprint)
+            } catch (probeError: Exception) {
+                if (closed) throw IOException("播放请求已取消", probeError)
+                RequestScope.ensureActive()
+                if (captured403 == null && probeError is HttpStatusException && probeError.status == 403) {
+                    captured403 = probeError
+                }
+                false
+            }
+            if (matched) {
+                closeActiveStream(flushCache = true)
+                candidateIndex = i
+                publishCandidate()
+                return true to captured403
+            }
+        }
+        return false to captured403
     }
     private fun tryRefreshExpiredStream(
         error: IOException,
@@ -429,15 +665,56 @@ class RemoteVideo(
         }
         val nextCandidates=fresh.candidates()
         if(nextCandidates.isEmpty()) return false
+        closeActiveStream(flushCache = true)
         candidates=nextCandidates
         candidateIndex=0
         resetPrepared(); publishCandidate()
         prepareWith(client,initialFetchBytes,stageToCache)
         return true
     }
+    @Synchronized fun readInto(start: Long, target: ByteArray, targetOffset: Int, length: Int): Int {
+        require(start >= 0 && targetOffset >= 0 && length >= 0 && targetOffset <= target.size - length)
+        if (length == 0) return 0
+        if (closed) throw IOException("播放请求已取消")
+        var retriedActive = false
+        while (true) {
+            RequestScope.ensureActive()
+            try {
+                if (preparedState == null) prepare()
+                return readIntoCurrent(start, target, targetOffset, length).also { refreshedOn403 = false }
+            } catch (error: IOException) {
+                closeActiveStream(flushCache = true)
+                RequestScope.ensureActive()
+                if (closed) throw IOException("播放请求已取消", error)
+                if (preparedState != null && resourceFingerprint != null) {
+                    if (error !is HttpStatusException && !isCancellationError(error) && !retriedActive) {
+                        retriedActive = true
+                        continue
+                    }
+                    if (canSwitchAfter(error)) {
+                        val (switched, captured403) = trySwitchSameQualityMirror(error)
+                        if (switched) {
+                            retriedActive = false
+                            continue
+                        }
+                        if (captured403 != null && tryRefreshExpiredStream(captured403)) {
+                            retriedActive = false
+                            continue
+                        }
+                    }
+                }
+                if (tryRefreshExpiredStream(error)) {
+                    retriedActive = false
+                    continue
+                }
+                throw error
+            }
+        }
+    }
     @Synchronized fun read(start: Long,length: Int): ByteArray {
         require(length in 1..1024*1024 && start>=0)
         if(closed) throw IOException("播放请求已取消")
+        var retriedActive = false
         while(true) {
             RequestScope.ensureActive()
             try {
@@ -445,48 +722,64 @@ class RemoteVideo(
                 return readCurrent(start,length).also { refreshedOn403=false }
             } catch(error: IOException) {
                 RequestScope.ensureActive()
-                if(canSwitchAfter(error) && candidateIndex+1<candidates.size) {
-                    candidateIndex++
-                    resetPrepared(); publishCandidate()
-                    // Rebuild and match the resource on the replacement CDN before
-                    // retrying the exact range. prepare() rejects different MP4s.
-                    try {
-                        prepare()
+                if(closed) throw IOException("播放请求已取消", error)
+                if(preparedState!=null && resourceFingerprint!=null) {
+                    if(error !is HttpStatusException && !isCancellationError(error) && !retriedActive) {
+                        retriedActive = true
                         continue
-                    } catch(switchError: IOException) {
-                        RequestScope.ensureActive()
-                        val cause=if(error is HttpStatusException && error.status==403) error else switchError
-                        if(tryRefreshExpiredStream(cause)) continue
-                        throw switchError
+                    }
+                    if(canSwitchAfter(error)) {
+                        val (switched, captured403) = trySwitchSameQualityMirror(error)
+                        if(switched) {
+                            retriedActive = false
+                            continue
+                        }
+                        if(captured403!=null && tryRefreshExpiredStream(captured403)) {
+                            retriedActive = false
+                            continue
+                        }
                     }
                 }
-                if(tryRefreshExpiredStream(error)) continue
+                if(tryRefreshExpiredStream(error)) {
+                    retriedActive = false
+                    continue
+                }
                 throw error
             }
         }
     }
     override fun close() {
-        val active=synchronized(calls) {
+        val (active, streamToClose) = synchronized(calls) {
             closed=true
             decryptedPrefix=byteArrayOf()
-            calls.toList().also { calls.clear() }
+            val s = activeStream
+            activeStream = null
+            calls.toList().also { calls.clear() } to s
         }
         refreshScope.cancel()
-        active.forEach { it.cancel() }
+        active.forEach { runCatching { it.cancel() } }
+        streamToClose?.let { runCatching { it.response.close() } }
     }
 
     fun closeAsync(executor: Executor) {
-        val active=synchronized(calls) {
+        val (active, streamToClose) = synchronized(calls) {
             closed=true
             decryptedPrefix=byteArrayOf()
-            calls.toList().also { calls.clear() }
+            val s = activeStream
+            activeStream = null
+            calls.toList().also { calls.clear() } to s
         }
         refreshScope.cancelAsync(executor)
-        if(active.isEmpty()) return
-        try {
-            executor.execute { active.forEach { runCatching { it.cancel() } } }
-        } catch(_: Exception) {
+        if(active.isEmpty() && streamToClose==null) return
+        val cleanup = {
             active.forEach { runCatching { it.cancel() } }
+            streamToClose?.let { runCatching { it.response.close() } }
+            Unit
+        }
+        try {
+            executor.execute(cleanup)
+        } catch(_: Exception) {
+            cleanup()
         }
     }
 }

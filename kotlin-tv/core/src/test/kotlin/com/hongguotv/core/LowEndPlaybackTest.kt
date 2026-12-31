@@ -107,25 +107,25 @@ class LowEndPlaybackTest {
     }
 
     @Test fun readyForEarlyPrefetchGatesStartupAndTriggersOnHealthyBufferOrFileTail() {
-        // Blocked during initial 2.5s startup even with huge forward buffer.
-        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(1_000, 180_000, 30_000, 2_499, 1f))
-        // Blocked when forward buffer < 10s and not near end.
-        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(5_000, 180_000, 14_999, 3_000, 1f))
-        // Enabled once elapsed >= 2.5s and forward buffer >= 10s.
-        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(5_000, 180_000, 15_000, 2_500, 1f))
+        // Blocked during initial 800ms startup even with huge forward buffer.
+        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(1_000, 180_000, 30_000, 799, 1f))
+        // Blocked when forward buffer < 5s and not near end.
+        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(5_000, 180_000, 9_999, 1_000, 1f))
+        // Enabled once elapsed >= 800ms and forward buffer >= 5s.
+        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(5_000, 180_000, 10_000, 800, 1f))
         // Short episode buffered to tail (bufferedMs >= durationMs - 1500).
-        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(2_500, 8_000, 6_500, 2_500, 1f))
+        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(1_000, 8_000, 6_500, 800, 1f))
         // Near end with low forward buffer still triggers via nearEnd().
-        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(155_000, 180_000, 157_000, 3_000, 1f))
-        // Unknown duration (0 or negative): triggers on >= 10s buffer, blocks below.
-        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(3_000, 0, 13_000, 2_500, 1f))
-        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(3_000, 0, 10_000, 2_500, 1f))
+        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(155_000, 180_000, 157_000, 1_000, 1f))
+        // Unknown duration (0 or negative): triggers on >= 5s buffer, blocks below.
+        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(3_000, 0, 8_000, 800, 1f))
+        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(3_000, 0, 7_999, 800, 1f))
         // NaN/0 speed never crashes; healthy buffer still enables, low buffer stays false.
-        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(3_000, 180_000, 15_000, 2_500, Float.NaN))
-        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(160_000, 180_000, 162_000, 3_000, Float.NaN))
+        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(3_000, 180_000, 8_000, 800, Float.NaN))
+        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(160_000, 180_000, 162_000, 1_000, Float.NaN))
         // Negative bufferedMs (TIME_UNSET) falls back to nearEnd() safely.
-        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(160_000, 180_000, Long.MIN_VALUE + 1, 3_000, 1f))
-        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(10_000, 180_000, Long.MIN_VALUE + 1, 3_000, 1f))
+        assertTrue(PrefetchPolicy.readyForEarlyPrefetch(160_000, 180_000, Long.MIN_VALUE + 1, 1_000, 1f))
+        assertFalse(PrefetchPolicy.readyForEarlyPrefetch(10_000, 180_000, Long.MIN_VALUE + 1, 1_000, 1f))
     }
 
     @Test fun cancelAsyncMarksCancelledSynchronouslyAndOffloadsCallCancel() {

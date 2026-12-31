@@ -227,4 +227,35 @@ class PlaybackCompatibilityTest {
         assertThrows(IOException::class.java) { repo.stream("123") }
         assertEquals(listOf("/reading/bookapi/video_tab/multi_video_model/v1/", "/novel/player/video_model/v1/"), paths)
     }
+
+    @Test fun opportunisticCompatibleVodUsesZeroRetryAndFallsBackFastOn502() {
+        var vodAttempts = 0
+        val comicModel = JSONObject()
+            .put("fallback_api", """{"fallback_api":"https://example.test/comic-vod?codec_type=4&vid=123"}""")
+            .put(
+                "video_list",
+                JSONObject()
+                    .put("video_2", row("bytevc1", 1080).put("bitrate", 2_200_000))
+                    .put("video_1", row("bytevc2", 720).put("bitrate", 900_000)),
+            )
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            if (request.url.encodedPath == "/comic-vod") {
+                vodAttempts++
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(502).message("Bad Gateway").body("".toResponseBody()).build()
+            } else {
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK").body(response(comicModel).toResponseBody()).build()
+            }
+        }.build()
+        val repo = ContentRepository(http, playbackSession = PlaybackDeviceSession { DeviceRegister.Registered("333", "444") })
+        val t0 = System.nanoTime()
+        val stream = repo.stream("123", maxQuality = 720)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+        assertEquals("Opportunistic VOD must NOT retry HTTP 502", 1, vodAttempts)
+        assertEquals("1080P（兼容资源）", stream.quality)
+        assertEquals("https://example.test/bytevc1/1080", stream.url)
+        assertTrue("Opportunistic 502 fallback must not sleep in NetworkRetry, took ${elapsedMs}ms", elapsedMs < 250.0)
+    }
 }

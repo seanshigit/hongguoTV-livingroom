@@ -221,40 +221,69 @@ object MediaCrypto {
         }
         return Prepared(header,samples)
     }
-    fun decrypt(data: ByteArray,start: Long,key: ByteArray?,prepared: Prepared,inPlace: Boolean=false): ByteArray {
-        require(start>=0)
-        val result=if(inPlace) data else data.copyOf(); val end=start+data.size
-        if(start<prepared.header.size) prepared.header.copyInto(result,0,start.toInt(),minOf(end,prepared.header.size.toLong()).toInt())
-        if(key==null) return result
-        val samples=prepared.samples
-        var low=0; var high=samples.size
-        while(low<high) { val middle=(low+high) ushr 1; if(samples[middle].end<=start) low=middle+1 else high=middle }
-        if(low>=samples.size || samples[low].start>=end) return result
+    fun decryptInto(
+        buffer: ByteArray,
+        bufferOffset: Int,
+        length: Int,
+        start: Long,
+        key: ByteArray?,
+        prepared: Prepared,
+    ) {
+        require(start >= 0 && bufferOffset >= 0 && length >= 0 && bufferOffset <= buffer.size - length)
+        if (length == 0) return
+        val end = start + length
+        if (start < prepared.header.size) {
+            prepared.header.copyInto(
+                buffer,
+                bufferOffset,
+                start.toInt(),
+                minOf(end, prepared.header.size.toLong()).toInt(),
+            )
+        }
+        if (key == null) return
+        val samples = prepared.samples
+        var low = 0
+        var high = samples.size
+        while (low < high) {
+            val middle = (low + high) ushr 1
+            if (samples[middle].end <= start) low = middle + 1 else high = middle
+        }
+        if (low >= samples.size || samples[low].start >= end) return
 
-        val cipher=ctrCipher.get()
-        val secretKey=SecretKeySpec(key,"AES")
-        val buffers=workBuffers.get()
-        val ivBuf=buffers.ivBuf
-        val chunkBuf=buffers.chunkBuf
-        for(i in low until samples.size) {
-            val sample=samples[i]; if(sample.start>=end) break
-            val begin=maxOf(start,sample.start); val stop=minOf(end,sample.end); if(begin>=stop) continue
-            val relative=begin-sample.start+sample.encryptedOffset; val skip=(relative%16).toInt()
-            addCounter128(sample.iv,relative/16,ivBuf)
-            val offset=(begin-start).toInt()
-            val len=(stop-begin).toInt()
-            cipher.init(Cipher.DECRYPT_MODE,secretKey,IvParameterSpec(ivBuf))
-            if(skip>0) cipher.update(ZERO_16,0,skip,chunkBuf,0)
-            val endOffset=offset+len
-            var pos=offset
-            while(pos<endOffset) {
-                val n=minOf(CHUNK_SIZE,endOffset-pos)
-                if(pos+n<endOffset) cipher.update(result,pos,n,chunkBuf,0)
-                else cipher.doFinal(result,pos,n,chunkBuf,0)
-                chunkBuf.copyInto(result,pos,0,n)
-                pos+=n
+        val cipher = ctrCipher.get()
+        val secretKey = SecretKeySpec(key, "AES")
+        val buffers = workBuffers.get()
+        val ivBuf = buffers.ivBuf
+        val chunkBuf = buffers.chunkBuf
+        for (i in low until samples.size) {
+            val sample = samples[i]
+            if (sample.start >= end) break
+            val begin = maxOf(start, sample.start)
+            val stop = minOf(end, sample.end)
+            if (begin >= stop) continue
+            val relative = begin - sample.start + sample.encryptedOffset
+            val skip = (relative % 16).toInt()
+            addCounter128(sample.iv, relative / 16, ivBuf)
+            val offset = bufferOffset + (begin - start).toInt()
+            val len = (stop - begin).toInt()
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, IvParameterSpec(ivBuf))
+            if (skip > 0) cipher.update(ZERO_16, 0, skip, chunkBuf, 0)
+            val endOffset = offset + len
+            var pos = offset
+            while (pos < endOffset) {
+                val n = minOf(CHUNK_SIZE, endOffset - pos)
+                if (pos + n < endOffset) cipher.update(buffer, pos, n, chunkBuf, 0)
+                else cipher.doFinal(buffer, pos, n, chunkBuf, 0)
+                chunkBuf.copyInto(buffer, pos, 0, n)
+                pos += n
             }
         }
+    }
+
+    fun decrypt(data: ByteArray, start: Long, key: ByteArray?, prepared: Prepared, inPlace: Boolean = false): ByteArray {
+        require(start >= 0)
+        val result = if (inPlace) data else data.copyOf()
+        decryptInto(result, 0, result.size, start, key, prepared)
         return result
     }
 }

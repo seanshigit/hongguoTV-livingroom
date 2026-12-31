@@ -67,7 +67,7 @@ class FasterBrowsingTest {
     @Test fun cachedVideoPrefixServesRepeatReadsAndFetchesOnlyMissingTail() {
         fun box(type: String,body: ByteArray)=be32(body.size+8)+type.toByteArray()+body
         val head=box("ftyp","isom0000".toByteArray())+box("moov",byteArrayOf())
-        val data=head+ByteArray(2*1024*1024-head.size) { (it%239).toByte() }
+        val data=head+ByteArray(3*1024*1024-head.size) { (it%239).toByte() }
         val ranges=java.util.Collections.synchronizedList(mutableListOf<String>())
         val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
         server.createContext("/video") { exchange ->
@@ -84,11 +84,11 @@ class FasterBrowsingTest {
             val cache=PlaybackCache(cacheDirectory,16*1024*1024)
             try {
                 val remote=RemoteVideo(client,StreamInfo("http://127.0.0.1:${server.address.port}/video",null,"720P"),cache,"episode:720").warm()
-                assertEquals(listOf("bytes=0-1310719"),ranges.toList())
+                assertEquals(listOf("bytes=0-2097151"),ranges.toList())
                 assertArrayEquals(data.copyOfRange(11,700011),remote.read(11,700000)); assertEquals(1,ranges.size)
                 assertArrayEquals(data.copyOfRange(11,700011),remote.read(11,700000)); assertEquals(1,ranges.size)
-                assertArrayEquals(data.copyOfRange(1200000,1400000),remote.read(1200000,200000))
-                assertEquals("bytes=1310720-1399999",ranges.last())
+                assertArrayEquals(data.copyOfRange(2000000,2200000),remote.read(2000000,200000))
+                assertEquals("bytes=2097152-2199999",ranges.last())
                 remote.close(); assertThrows(java.io.IOException::class.java) { remote.read(0,1) }
             } finally { cache.close() }
         } finally { cacheDirectory.deleteRecursively(); server.stop(0); client.connectionPool.evictAll(); client.dispatcher.executorService.shutdownNow() }
