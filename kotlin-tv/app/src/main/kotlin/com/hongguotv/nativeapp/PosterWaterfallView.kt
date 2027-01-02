@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
@@ -20,21 +21,24 @@ import androidx.recyclerview.widget.RecyclerView
 import com.hongguotv.core.Series
 
 /**
- * Reusable zero-jank Android TV poster waterfall backed by RecyclerView + TvGridLayoutManager:
- * - Pre-computed fixed poster dimensions (0 OnGlobalLayoutListener passes, 0 fitArtwork() relayouts)
+ * Reusable zero-jank Android TV horizontal intelligence-brick waterfall backed by RecyclerView + TvGridLayoutManager:
+ * - Direction C Skeleton (3x4 = 12 complete bricks at 1.0x, 3x3 = 9 at 1.4x) + Direction A Pine-Slate Darkroom palette
+ * - Pre-computed fixed cover & brick dimensions (0 OnGlobalLayoutListener passes, 0 fitArtwork() relayouts)
  * - Shared RecycledViewPool + itemAnimator = null + stable IDs (0 View inflation on channel/tab switches)
- * - Strict 4-edge TV D-pad focus clamping so rapid scrolling or last-row appends never lose focus
- * - Exact card -> FrameLayout -> ImageView hierarchy and Cinema Obsidian M1-M6 design compliance
+ * - Strict 4-edge TV D-pad focus clamping + zero-overlap cover/rank layout + mCachedViews cover recovery
  */
 class PosterWaterfallView(
     context: Context,
-    private val columns: Int,
-    private val reservedWidthDp: Int,
-    private val gapDp: Int = 12,
-    private val verticalChromeDp: Int = 180,
+    private val columns: Int = 3,
+    private val reservedWidthDp: Int = 64,
+    private val gapDp: Int = 10,
+    private val verticalChromeDp: Int = 76,
     private val loadCover: (ImageView, String, Int, Int, Int) -> Unit,
     sharedPool: RecyclerView.RecycledViewPool? = null,
     private val clearCover: ((ImageView) -> Unit)? = null,
+    private val targetRows: Int = if (context.resources.configuration.fontScale > 1.2f) 3 else 4,
+    private val pillarColor: Int = TvStyle.accent,
+    private val comicArtwork: Boolean = false,
 ) : FrameLayout(context) {
 
     data class CardItem(
@@ -47,6 +51,7 @@ class PosterWaterfallView(
         val progress: Int? = null,
         val contentDesc: String = series.title,
         val resume: Boolean = false,
+        val badgeUrgent: Boolean = false,
     )
 
     var onCardFocused: ((CardItem, Int, View) -> Unit)? = null
@@ -60,15 +65,16 @@ class PosterWaterfallView(
     private val density = resources.displayMetrics.density
     private val fontScale = resources.configuration.fontScale
     private fun dp(n: Int) = (n * density).toInt()
-    private fun spPx(sp: Float) = (sp * fontScale * density)
 
     private val gapPx = dp(gapDp)
     private val halfGapPx = gapPx / 2
-    private val rowGapPx = dp(10)
+    private val rowGapPx = dp(if (fontScale > 1.2f) 7 else 6)
 
-    private val posterWidthPx: Int
-    private val posterHeightPx: Int
+    val brickHeightPx: Int
+    val posterWidthPx: Int
+    val posterHeightPx: Int
     private val estimatedRowHeightPx: Int
+    private val compactBrick: Boolean
 
     private val items = ArrayList<CardItem>(64)
     private var lastFocusedKey = ""
@@ -91,23 +97,21 @@ class PosterWaterfallView(
     val recyclerView: RecyclerView
 
     init {
-        val screenW = resources.displayMetrics.widthPixels
         val screenH = resources.displayMetrics.heightPixels
-        val usableW = (screenW * 0.90f - dp(reservedWidthDp)).toInt().coerceAtLeast(dp(320))
-        val cardW = ((usableW - gapPx * (columns - 1)) / columns).coerceAtLeast(dp(80))
-        posterWidthPx = (cardW - dp(12)).coerceAtLeast(dp(64))
-        val desiredPosterH = (posterWidthPx / TvStyle.POSTER_ASPECT).toInt()
-        val usableH = (screenH * 0.90f - dp(verticalChromeDp)).toInt().coerceAtLeast(dp(180))
-        val captionEstPx = (
-            dp(15) +
-                (2f * spPx(14f) * 1.25f).toInt() +
-                dp(7) +
-                maxOf(dp(19), (spPx(TvStyle.TEXT_BADGE_SP) * 1.25f).toInt()) +
-                dp(10)
-            )
-        val minPosterH = dp(88)
-        posterHeightPx = minOf(desiredPosterH, maxOf(minPosterH, usableH - captionEstPx))
-        estimatedRowHeightPx = posterHeightPx + captionEstPx + rowGapPx
+        val usableH = (screenH * 0.90f - dp(verticalChromeDp)).toInt().coerceAtLeast(dp(260))
+        val rows = targetRows.coerceIn(2, 4)
+        val rawBrickH = (usableH - rowGapPx * (rows - 1)) / rows
+        val minBrickH = dp(if (fontScale > 1.2f) 114 else 88)
+        val maxBrickH = dp(if (fontScale > 1.2f) 136 else 104)
+        brickHeightPx = rawBrickH.coerceIn(minBrickH, maxBrickH)
+        compactBrick = brickHeightPx < dp(94)
+        posterHeightPx = (brickHeightPx - dp(8)).coerceAtLeast(dp(80))
+        posterWidthPx = if (comicArtwork) {
+            dp(86)
+        } else {
+            (posterHeightPx * TvStyle.POSTER_ASPECT).toInt().coerceIn(dp(60), dp(74))
+        }
+        estimatedRowHeightPx = brickHeightPx + rowGapPx
 
         gridLayoutManager = TvGridLayoutManager(context, columns)
         cardAdapter = CardAdapter()
@@ -124,7 +128,7 @@ class PosterWaterfallView(
             clipToPadding = false
             clipChildren = false
             overScrollMode = View.OVER_SCROLL_NEVER
-            setPadding(dp(2), dp(4), dp(2), dp(8))
+            setPadding(0, 0, 0, dp(2))
             addItemDecoration(object : RecyclerView.ItemDecoration() {
                 override fun getItemOffsets(
                     outRect: Rect,
@@ -233,12 +237,12 @@ class PosterWaterfallView(
         if (idx < 0) return
         val cur = items[idx]
         val nextAccent = badgeAccent ?: cur.badgeAccent
-        if (cur.badgeText == badgeText && cur.badgeAccent == nextAccent) return
-        items[idx] = cur.copy(badgeText = badgeText, badgeAccent = nextAccent)
+        val nextUrgent = badgeText.contains("新增")
+        if (cur.badgeText == badgeText && cur.badgeAccent == nextAccent && cur.badgeUrgent == nextUrgent) return
+        items[idx] = cur.copy(badgeText = badgeText, badgeAccent = nextAccent, badgeUrgent = nextUrgent)
         val holder = recyclerView.findViewHolderForAdapterPosition(idx) as? CardHolder
         if (holder != null) {
-            holder.badge.text = badgeText
-            holder.badge.setTextColor(if (nextAccent) TvStyle.accent else TvStyle.muted)
+            bindBadgeVisual(holder, items[idx])
         } else {
             cardAdapter.notifyItemChanged(idx)
         }
@@ -280,6 +284,19 @@ class PosterWaterfallView(
         return true
     }
 
+    fun isInDeepScroll(): Boolean {
+        val idx = captureFocusedIndex()
+        return idx >= columns
+    }
+
+    fun scrollToTopAndFocusFirst(): Boolean {
+        if (items.isEmpty()) return false
+        lastFocusedIndex = 0
+        lastFocusedKey = items[0].key
+        gridLayoutManager.scrollToPositionWithOffset(0, 0)
+        return requestCardFocus(lastFocusedKey, deferForLayout = true)
+    }
+
     fun firstFocusableId(): Int {
         if (items.isEmpty()) return View.NO_ID
         val idx = items.indexOfFirst { it.key == lastFocusedKey }.takeIf { it >= 0 } ?: 0
@@ -316,13 +333,38 @@ class PosterWaterfallView(
         val artwork: FrameLayout,
         val image: ImageView,
         val rankBadge: TextView,
-        val rankTop3Bg: android.graphics.drawable.Drawable,
-        val rankNormalBg: android.graphics.drawable.Drawable,
+        val rankTop3Bg: Drawable,
+        val rankNormalBg: Drawable,
+        val urgentBadgeBg: Drawable,
         val title: TextView,
         val badge: TextView,
+        val tags: TextView,
         val progressBar: ProgressBar,
     ) : RecyclerView.ViewHolder(card) {
         var boundOwner: PosterWaterfallView? = null
+    }
+
+    private fun bindBadgeVisual(holder: CardHolder, item: CardItem) {
+        val textVal = item.badgeText
+        val isUrgent = item.badgeUrgent || textVal.contains("新增")
+        holder.badge.text = textVal
+        when {
+            isUrgent -> {
+                holder.badge.background = holder.urgentBadgeBg
+                holder.badge.setTextColor(TvStyle.text)
+                holder.badge.setPadding(dp(5), dp(1), dp(5), dp(1))
+            }
+            item.badgeAccent || item.resume -> {
+                holder.badge.background = null
+                holder.badge.setTextColor(TvStyle.accent)
+                holder.badge.setPadding(0, 0, 0, 0)
+            }
+            else -> {
+                holder.badge.background = null
+                holder.badge.setTextColor(TvStyle.muted)
+                holder.badge.setPadding(0, 0, 0, 0)
+            }
+        }
     }
 
     private fun handleCardClick(holder: CardHolder) {
@@ -376,74 +418,119 @@ class PosterWaterfallView(
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): CardHolder {
             val ctx = parent.context
             val card = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 id = View.generateViewId()
                 isFocusable = true
                 isFocusableInTouchMode = true
-                setPadding(dp(6), dp(6), dp(6), dp(9))
-                background = TvStyle.cardBackground(ctx)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = TvStyle.brickBackground(ctx, pillarColor)
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    brickHeightPx,
                 )
             }
             val artwork = FrameLayout(ctx)
-            card.addView(artwork, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, posterHeightPx))
+            card.addView(artwork, LinearLayout.LayoutParams(posterWidthPx, posterHeightPx))
             val image = FixedSizeImageView(ctx, fixedBounds = true).apply {
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                background = TvStyle.shape(ctx, TvStyle.background, radius = TvStyle.RADIUS_SM, borderDp = 0)
+                background = TvStyle.shape(ctx, TvStyle.coverMatte, radius = TvStyle.RADIUS_SM, borderDp = 0)
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
             artwork.addView(image, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            val rankTop3Bg = TvStyle.shape(ctx, TvStyle.accent, radius = TvStyle.RADIUS_SM, borderDp = 0)
-            val rankNormalBg = TvStyle.shape(ctx, TvStyle.surface, TvStyle.outline, radius = TvStyle.RADIUS_SM, borderDp = TvStyle.HAIRLINE_DP)
-            val rankBadge = TextView(ctx).apply {
-                textSize = 15f
-                includeFontPadding = false
-                setTypeface(null, Typeface.BOLD)
-                setPadding(dp(8), dp(5), dp(8), dp(5))
-                visibility = View.GONE
+
+            val infoCol = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
             }
-            artwork.addView(
-                rankBadge,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP or Gravity.START,
-                ),
+            card.addView(
+                infoCol,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply { leftMargin = dp(9) },
             )
+
             val title = TextView(ctx).apply {
-                textSize = 14f
+                textSize = if (compactBrick) 14.5f else 15f
                 setTextColor(TvStyle.text)
                 includeFontPadding = false
                 maxLines = 2
-                minLines = 2
                 ellipsize = TextUtils.TruncateAt.END
-                setPadding(dp(3), dp(7), dp(3), 0)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             }
-            card.addView(title, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            infoCol.addView(title, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            val statusRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val rankTop3Bg = TvStyle.shape(ctx, TvStyle.accent, radius = 4, borderDp = 0)
+            val rankNormalBg = TvStyle.shape(ctx, TvStyle.raised, TvStyle.outline, radius = 4, borderDp = TvStyle.HAIRLINE_DP)
+            val urgentBadgeBg = TvStyle.urgentBadgeBackground(ctx)
+            val rankBadge = TextView(ctx).apply {
+                textSize = TvStyle.TEXT_BADGE_SP
+                includeFontPadding = false
+                typeface = Typeface.MONOSPACE
+                setPadding(dp(5), dp(1), dp(5), dp(1))
+                visibility = View.GONE
+            }
+            statusRow.addView(
+                rankBadge,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    rightMargin = dp(5)
+                },
+            )
             val badge = TextView(ctx).apply {
                 textSize = TvStyle.TEXT_BADGE_SP
                 setTextColor(TvStyle.muted)
                 includeFontPadding = false
                 maxLines = 1
-                minLines = 1
-                minimumHeight = dp(19)
                 ellipsize = TextUtils.TruncateAt.END
-                setPadding(dp(3), dp(2), 0, 0)
             }
-            card.addView(badge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            statusRow.addView(badge, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            infoCol.addView(
+                statusRow,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(3)
+                },
+            )
+
+            val tags = TextView(ctx).apply {
+                textSize = TvStyle.TEXT_BADGE_SP
+                setTextColor(TvStyle.muted)
+                includeFontPadding = false
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            infoCol.addView(
+                tags,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(2)
+                },
+            )
+
             val progressBar = ProgressBar(ctx, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 100
                 progressTintList = ColorStateList.valueOf(TvStyle.accent)
+                progressBackgroundTintList = ColorStateList.valueOf(TvStyle.outline)
                 visibility = View.GONE
             }
-            card.addView(
+            infoCol.addView(
                 progressBar,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)).apply { topMargin = dp(3) },
             )
-            val holder = CardHolder(card, artwork, image, rankBadge, rankTop3Bg, rankNormalBg, title, badge, progressBar)
+
+            val holder = CardHolder(
+                card = card,
+                artwork = artwork,
+                image = image,
+                rankBadge = rankBadge,
+                rankTop3Bg = rankTop3Bg,
+                rankNormalBg = rankNormalBg,
+                urgentBadgeBg = urgentBadgeBg,
+                title = title,
+                badge = badge,
+                tags = tags,
+                progressBar = progressBar,
+            )
             card.setOnClickListener { holder.boundOwner?.handleCardClick(holder) }
             card.setOnLongClickListener { holder.boundOwner?.handleCardLongClick(holder) == true }
             card.setOnKeyListener { _, keyCode, event ->
@@ -468,8 +555,14 @@ class PosterWaterfallView(
 
         override fun onBindViewHolder(holder: CardHolder, position: Int) {
             holder.boundOwner = this@PosterWaterfallView
+            val cardLp = holder.card.layoutParams
+            if (cardLp != null && cardLp.height != brickHeightPx) {
+                cardLp.height = brickHeightPx
+                holder.card.layoutParams = cardLp
+            }
             val artLp = holder.artwork.layoutParams
-            if (artLp != null && artLp.height != posterHeightPx) {
+            if (artLp != null && (artLp.width != posterWidthPx || artLp.height != posterHeightPx)) {
+                artLp.width = posterWidthPx
                 artLp.height = posterHeightPx
                 holder.artwork.layoutParams = artLp
             }
@@ -477,8 +570,7 @@ class PosterWaterfallView(
             holder.card.tag = item.key
             holder.card.contentDescription = item.contentDesc
             holder.title.text = item.series.title
-            holder.badge.text = item.badgeText
-            holder.badge.setTextColor(if (item.badgeAccent) TvStyle.accent else TvStyle.muted)
+            bindBadgeVisual(holder, item)
             val rankLabel = item.rankLabel
             if (rankLabel != null) {
                 val isTop3 = (item.rankNumber ?: Int.MAX_VALUE) <= 3
@@ -489,8 +581,16 @@ class PosterWaterfallView(
             } else {
                 holder.rankBadge.visibility = View.GONE
             }
+            val rawTags = item.series.tags.trim()
+            if (rawTags.isNotEmpty()) {
+                holder.tags.text = rawTags
+                holder.tags.visibility = View.VISIBLE
+            } else {
+                holder.tags.text = ""
+                holder.tags.visibility = View.GONE
+            }
             val prog = item.progress
-            if (prog != null) {
+            if (prog != null && prog > 0) {
                 holder.progressBar.progress = prog
                 holder.progressBar.visibility = View.VISIBLE
             } else {

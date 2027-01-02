@@ -15,23 +15,27 @@ import android.widget.LinearLayout
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicInteger
 
-/** Cinema Obsidian design tokens and zero-allocation state-driven shapes for 10-foot Android TV. */
+/** Pine-Slate Darkroom design tokens and zero-allocation state-driven shapes for 10-foot Android TV. */
 object TvStyle {
-    const val background = 0xFF0C0F14.toInt()
-    const val surface = 0xFF171E29.toInt()
-    const val raised = 0xFF263142.toInt()
-    const val selected = 0xFF35231E.toInt()
-    const val outline = 0xFF435066.toInt()
-    const val accent = 0xFFEB8A68.toInt()
-    const val onAccent = 0xFF0C0F14.toInt()
-    const val text = 0xFFF4F6F9.toInt()
-    const val muted = 0xFFAEB8C7.toInt()
-    const val scrimMid = 0xB80C0F14.toInt()
-    const val scrimBottom = 0xF20C0F14.toInt()
-    const val panel = 0xFF141B26.toInt()
-    const val spotlightStart = 0xFF1D2738.toInt()
-    const val spotlightEnd = 0xFF121924.toInt()
-    const val playerDock = 0xE6101622.toInt()
+    const val background = 0xFF0E1B18.toInt()
+    const val surface = 0xFF162A25.toInt()
+    const val raised = 0xFF233F38.toInt()
+    const val selected = 0xFF1D332D.toInt()
+    const val outline = 0xFF3C6358.toInt()
+    const val accent = 0xFFE8C563.toInt()
+    const val onAccent = 0xFF0E1B18.toInt()
+    const val text = 0xFFF2F6F4.toInt()
+    const val muted = 0xFFA8C0B8.toInt()
+    const val urgent = 0xFFB8342A.toInt()
+    const val urgentText = 0xFFEB8377.toInt()
+    const val comicAccent = 0xFF5CCBB7.toInt()
+    const val coverMatte = 0xFF0B1513.toInt()
+    const val scrimMid = 0xB80E1B18.toInt()
+    const val scrimBottom = 0xF20E1B18.toInt()
+    const val panel = 0xFF12211E.toInt()
+    const val spotlightStart = 0xFF1B332D.toInt()
+    const val spotlightEnd = 0xFF12211E.toInt()
+    const val playerDock = 0xE60E1B18.toInt()
 
     const val POSTER_ASPECT = .7f
     const val FOCUS_BORDER_DP = 3
@@ -112,11 +116,70 @@ object TvStyle {
         addState(intArrayOf(), shape(context, normalFill, outline, radiusDp, HAIRLINE_DP))
     }
 
-    /** Framed cinema card container: crisp dark-slate tile at rest, elevated accent ring on focus. */
+    /** Framed cinema card container: crisp pine-slate tile at rest, elevated accent ring on focus. */
     fun cardBackground(context: Context) = StateListDrawable().apply {
         addState(intArrayOf(android.R.attr.state_focused), shape(context, raised, accent, radius = RADIUS_MD, borderDp = FOCUS_BORDER_DP))
         addState(intArrayOf(), shape(context, surface, outline, radius = RADIUS_MD, borderDp = HAIRLINE_DP))
     }
+
+    /** Horizontal intelligence brick: borderless matte slate at rest, 3dp warm-gold frame + 4dp left light pillar on focus. */
+    fun brickBackground(context: Context, pillarColor: Int = accent): StateListDrawable {
+        val density = context.resources.displayMetrics.density
+        val barWidth = (4 * density).toInt().coerceAtLeast(2)
+        val insetV = (5 * density).toInt()
+        val focusedLayer = LayerDrawable(
+            arrayOf(
+                shape(context, raised, pillarColor, radius = 8, borderDp = FOCUS_BORDER_DP),
+                GradientDrawable().apply {
+                    setColor(pillarColor)
+                    cornerRadii = floatArrayOf(0f, 0f, 2f * density, 2f * density, 2f * density, 2f * density, 0f, 0f)
+                },
+            ),
+        ).apply {
+            setLayerGravity(1, Gravity.START or Gravity.FILL_VERTICAL)
+            setLayerWidth(1, barWidth)
+            setLayerInset(1, 0, insetV, 0, insetV)
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), focusedLayer)
+            addState(intArrayOf(), shape(context, surface, Color.TRANSPARENT, radius = 8, borderDp = 0))
+        }
+    }
+
+    /** Top single-line channel/filter pill: filled gold on focus, subtle pine-raised pill when selected. */
+    fun filterPillBackground(context: Context): StateListDrawable = StateListDrawable().apply {
+        addState(intArrayOf(android.R.attr.state_focused), shape(context, accent, Color.TRANSPARENT, radius = 7, borderDp = 0))
+        addState(intArrayOf(android.R.attr.state_selected), shape(context, raised, outline, radius = 7, borderDp = HAIRLINE_DP))
+        addState(intArrayOf(), shape(context, Color.TRANSPARENT, Color.TRANSPARENT, radius = 7, borderDp = 0))
+    }
+
+    /** Compact drawer/spine nav item: filled gold on focus, 3dp left accent bar when active. */
+    fun drawerItemBackground(context: Context): StateListDrawable {
+        val density = context.resources.displayMetrics.density
+        val barWidth = (3 * density).toInt().coerceAtLeast(2)
+        val insetV = (8 * density).toInt()
+        val selectedLayer = LayerDrawable(
+            arrayOf(
+                shape(context, raised, Color.TRANSPARENT, radius = 8, borderDp = 0),
+                GradientDrawable().apply { setColor(accent); cornerRadius = 2f * density },
+            ),
+        ).apply {
+            setLayerGravity(1, Gravity.START or Gravity.FILL_VERTICAL)
+            setLayerWidth(1, barWidth)
+            setLayerInset(1, 0, insetV, 0, insetV)
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), shape(context, accent, Color.TRANSPARENT, radius = 8, borderDp = 0))
+            addState(intArrayOf(android.R.attr.state_selected), selectedLayer)
+            addState(intArrayOf(), shape(context, Color.TRANSPARENT, Color.TRANSPARENT, radius = 8, borderDp = 0))
+        }
+    }
+
+    fun whisperBackground(context: Context) =
+        shape(context, surface, outline, radius = RADIUS_SM, borderDp = HAIRLINE_DP)
+
+    fun urgentBadgeBackground(context: Context) =
+        shape(context, urgent, Color.TRANSPARENT, radius = 4, borderDp = 0)
 
     /** Left sidebar channel item with 4dp left accent bar when selected and 3dp accent ring when focused. */
     fun channelItemBackground(context: Context): StateListDrawable {

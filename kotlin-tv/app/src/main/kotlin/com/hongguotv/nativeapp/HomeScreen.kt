@@ -122,9 +122,10 @@ internal class ChipRowView(context: Context) : View(context) {
 }
 
 /**
- * Cinema Spotlight header with fixed pixel geometry, FixedSizeImageView thumb, and Canvas ChipRowView:
- * - Strictly 0 requestLayout() passes per focus keystroke
- * - 80ms debounced hero thumb fetch with 0ms synchronous RAM-cache bypass
+ * Dual-mode Focus Intelligence Bar:
+ * - whisper = true (default for C+A layout): ultra-slim 28dp (32dp at 1.4x) bottom whisper strip freeing 70dp for 3x4 bricks
+ * - whisper = false: legacy fixed-height spotlight header with FixedSizeImageView thumb and Canvas ChipRowView
+ * - Strictly 0 requestLayout() passes per focus keystroke + 80ms debounced cover fetch with 0ms RAM cache bypass
  */
 class SeriesPreview(
     context: Context,
@@ -133,20 +134,28 @@ class SeriesPreview(
     private val onLoadCover: ((ImageView, String) -> Unit)? = null,
     private val getCachedThumb: ((String) -> Bitmap?)? = null,
     private val onClearCover: ((ImageView, Boolean) -> Unit)? = null,
+    private val whisper: Boolean = false,
 ) : LinearLayout(context) {
     private val dp = resources.displayMetrics.density
     private val sp = resources.configuration.fontScale * dp
+    private val large = resources.configuration.fontScale > 1.2f
     private fun d(n: Int) = (n * dp).toInt()
     private fun label(size: Float, color: Int) = TextView(context).apply {
         textSize = size; setTextColor(color); includeFontPadding = false
     }
 
-    private val titleSizeSp = if (compact) 19f else 22f
-    private val titleHeightPx = ceil(1.30 * titleSizeSp * sp).toInt().coerceAtLeast(d(26))
+    private val titleSizeSp = when {
+        whisper -> TvStyle.TEXT_META_SP
+        compact -> 19f
+        else -> 22f
+    }
+    private val titleHeightPx = ceil(1.30 * titleSizeSp * sp).toInt().coerceAtLeast(d(if (whisper) 20 else 26))
     private val chipHeightPx = maxOf(d(26), ceil(1.30 * TvStyle.TEXT_BADGE_SP * sp).toInt() + d(4))
     private val descHeightPx = ceil(2.0 * 1.32 * TvStyle.TEXT_META_SP * sp).toInt().coerceAtLeast(d(36))
-    private val padV = if (compact) d(6) else d(9)
-    val fixedHeightPx: Int = run {
+    private val padV = if (whisper) d(4) else if (compact) d(6) else d(9)
+    val fixedHeightPx: Int = if (whisper) {
+        maxOf(d(if (large) 32 else 28), titleHeightPx + padV * 2)
+    } else {
         val textColH = titleHeightPx + if (metadata) (d(6) + chipHeightPx) else 0
         val contentH = maxOf(textColH, if (!compact && onLoadCover != null) d(72) else 0)
         contentH + padV * 2
@@ -156,13 +165,20 @@ class SeriesPreview(
         minLines = 1; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER_VERTICAL
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
     }
+    private val whisperMeta = label(TvStyle.TEXT_BADGE_SP, TvStyle.muted).apply {
+        minLines = 1; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER_VERTICAL
+    }
+    private val whisperHint = label(TvStyle.TEXT_BADGE_SP, TvStyle.muted).apply {
+        minLines = 1; maxLines = 1; gravity = Gravity.CENTER_VERTICAL
+        text = "[确认] 观看  [长按/菜单] 管理  [首列按左] 导航"
+    }
     private val chipRow = ChipRowView(context).apply {
-        visibility = if (metadata) VISIBLE else GONE
+        visibility = if (!whisper && metadata) VISIBLE else GONE
     }
     private val description = label(TvStyle.TEXT_META_SP, TvStyle.muted).apply {
         minLines = 2; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER_VERTICAL
     }
-    private val thumb: ImageView? = if (!compact && onLoadCover != null) FixedSizeImageView(context, fixedBounds = true).apply {
+    private val thumb: ImageView? = if (!whisper && !compact && onLoadCover != null) FixedSizeImageView(context, fixedBounds = true).apply {
         scaleType = ImageView.ScaleType.FIT_CENTER
         background = TvStyle.shape(context, TvStyle.surface, TvStyle.outline, radius = TvStyle.RADIUS_SM, borderDp = TvStyle.HAIRLINE_DP)
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -173,6 +189,7 @@ class SeriesPreview(
     private var lastTitle = ""
     private var lastDesc = ""
     private var lastChipsKey = ""
+    private var lastWhisperMeta = ""
     private val thumbLoadRunnable = Runnable {
         val iv = thumb ?: return@Runnable
         val url = pendingThumbUrl
@@ -181,17 +198,32 @@ class SeriesPreview(
 
     init {
         orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-        background = TvStyle.spotlightBackground(context)
-        if (compact) setPadding(d(12), padV, d(12), padV) else setPadding(d(14), padV, d(14), padV)
-        thumb?.let { addView(it, LayoutParams(d(52), d(72)).apply { rightMargin = d(14) }) }
-        val details = LinearLayout(context).apply {
-            orientation = VERTICAL
-            addView(title, LayoutParams(LayoutParams.MATCH_PARENT, titleHeightPx))
-            addView(chipRow, LayoutParams(LayoutParams.MATCH_PARENT, chipHeightPx).apply { topMargin = d(6) })
-        }
-        addView(details, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        if (!compact && resources.displayMetrics.widthPixels / dp >= 900 && resources.configuration.fontScale <= 1.2f) {
-            addView(description, LayoutParams(d(260), descHeightPx).apply { leftMargin = d(20) })
+        if (whisper) {
+            background = TvStyle.whisperBackground(context)
+            setPadding(d(10), padV, d(10), padV)
+            val star = label(TvStyle.TEXT_META_SP, TvStyle.accent).apply {
+                text = "◆"
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            }
+            addView(star, LayoutParams(LayoutParams.WRAP_CONTENT, titleHeightPx).apply { rightMargin = d(6) })
+            addView(title, LayoutParams(LayoutParams.WRAP_CONTENT, titleHeightPx).apply { rightMargin = d(8) })
+            addView(whisperMeta, LayoutParams(0, titleHeightPx, 1f).apply { rightMargin = d(10) })
+            if (!large) {
+                addView(whisperHint, LayoutParams(LayoutParams.WRAP_CONTENT, titleHeightPx))
+            }
+        } else {
+            background = TvStyle.spotlightBackground(context)
+            if (compact) setPadding(d(12), padV, d(12), padV) else setPadding(d(14), padV, d(14), padV)
+            thumb?.let { addView(it, LayoutParams(d(52), d(72)).apply { rightMargin = d(14) }) }
+            val details = LinearLayout(context).apply {
+                orientation = VERTICAL
+                addView(title, LayoutParams(LayoutParams.MATCH_PARENT, titleHeightPx))
+                addView(chipRow, LayoutParams(LayoutParams.MATCH_PARENT, chipHeightPx).apply { topMargin = d(6) })
+            }
+            addView(details, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            if (!compact && resources.displayMetrics.widthPixels / dp >= 900 && !large) {
+                addView(description, LayoutParams(d(260), descHeightPx).apply { leftMargin = d(20) })
+            }
         }
         show(null, "")
     }
@@ -256,57 +288,72 @@ class SeriesPreview(
             lastTitle = nextTitle
             title.text = nextTitle
         }
+        if (whisper) {
+            val metaText = if (series == null) {
+                status.ifBlank { "按方向键浏览，按确认观看，长按或菜单键管理片单" }
+            } else {
+                val parts = ArrayList<String>(4)
+                if (status.isNotBlank()) parts += status.trim()
+                if (series.badge.isNotBlank() && parts.none { it.contains(series.badge.trim()) }) parts += series.badge.trim()
+                if (series.tags.isNotBlank()) parts += series.tags.trim()
+                val desc = series.description.trim()
+                if (desc.isNotEmpty()) parts += desc
+                parts.joinToString(" · ")
+            }
+            if (metaText != lastWhisperMeta) {
+                lastWhisperMeta = metaText
+                whisperMeta.text = metaText
+            }
+            return
+        }
         if (chipRow.visibility == VISIBLE) {
             val rendered = if (series == null) {
-                listOf("确认查看剧集 · 长按管理片单" to false)
+                if (status.isBlank()) listOf("按方向键选剧，确认键直达详情或续播" to false) else listOf(status to false)
             } else {
-                val statusParts = ArrayList<String>(2)
-                appendSplitTokens(status, statusParts, 2)
-                val tagParts = ArrayList<String>(3)
-                appendSplitTokens(series.badge, tagParts, 3, statusParts)
-                appendSplitTokens(series.tags, tagParts, 3, statusParts)
+                val statusList = ArrayList<String>(2)
+                appendSplitTokens(status, statusList, 2)
+                val metaList = ArrayList<String>(4)
+                appendSplitTokens(series.badge, metaList, 4, statusList)
+                appendSplitTokens(series.tags, metaList, 4, statusList)
                 val combined = ArrayList<Pair<String, Boolean>>(4)
-                for (i in statusParts.indices) {
-                    if (combined.size < 4) combined += statusParts[i] to true
+                for (s in statusList) {
+                    if (combined.size < 4) combined += (s to true)
                 }
-                for (i in tagParts.indices) {
-                    if (combined.size < 4) combined += tagParts[i] to false
+                for (m in metaList) {
+                    if (combined.size < 4) combined += (m to false)
                 }
                 combined
             }
-            val keyBuilder = StringBuilder(64)
-            for (i in rendered.indices) {
-                if (i > 0) keyBuilder.append('|')
-                keyBuilder.append(rendered[i].first).append(':').append(if (rendered[i].second) '1' else '0')
-            }
-            val chipsKey = keyBuilder.toString()
-            if (chipsKey != lastChipsKey) {
-                lastChipsKey = chipsKey
+            val key = rendered.joinToString("|") { if (it.second) "*${it.first}" else it.first }
+            if (key != lastChipsKey) {
+                lastChipsKey = key
                 chipRow.setChips(rendered)
             }
         }
-        val nextDesc = series?.description.orEmpty().replace('\n', ' ')
-        if (nextDesc != lastDesc) {
-            lastDesc = nextDesc
-            description.text = nextDesc
+        if (description.parent != null) {
+            val desc = series?.description?.trim().orEmpty()
+            val nextDesc = desc.ifEmpty { if (series == null) "" else "确认进入详情与分集，长按确认或菜单键管理片单" }
+            if (nextDesc != lastDesc) {
+                lastDesc = nextDesc
+                description.text = nextDesc
+            }
         }
         thumb?.let { iv ->
             val url = series?.cover.orEmpty()
-            if (url != lastThumbUrl || (url.isNotBlank() && iv.drawable == null)) {
-                lastThumbUrl = url
-                removeCallbacks(thumbLoadRunnable)
-                pendingThumbUrl = url
-                if (url.isBlank()) {
-                    onClearCover?.invoke(iv, true) ?: iv.setImageDrawable(null)
+            if (url == lastThumbUrl && (url.isBlank() || iv.drawable != null)) return@let
+            lastThumbUrl = url
+            pendingThumbUrl = url
+            removeCallbacks(thumbLoadRunnable)
+            if (url.isBlank()) {
+                onClearCover?.invoke(iv, true) ?: iv.setImageDrawable(null)
+            } else {
+                val cached = getCachedThumb?.invoke(url)
+                if (cached != null) {
+                    onClearCover?.invoke(iv, false)
+                    iv.setImageBitmap(cached)
                 } else {
-                    val cached = getCachedThumb?.invoke(url)
-                    if (cached != null) {
-                        onClearCover?.invoke(iv, false)
-                        iv.setImageBitmap(cached)
-                    } else {
-                        onClearCover?.invoke(iv, true) ?: iv.setImageDrawable(null)
-                        postDelayed(thumbLoadRunnable, 80L)
-                    }
+                    onClearCover?.invoke(iv, true) ?: iv.setImageDrawable(null)
+                    if (isAttachedToWindow) postDelayed(thumbLoadRunnable, 80L)
                 }
             }
         }
@@ -314,8 +361,11 @@ class SeriesPreview(
 }
 
 /**
- * One active topic waterfall with independent channel positions, shared RecyclerView pool,
- * confirm-only rail switching, and direct infinite-waterfall append hooks.
+ * High-Density Full-Width Home Screen (Direction C Skeleton + Direction A Pine-Slate Palette):
+ * - Top 34dp single-line bar: [短剧⇄] mode switch + horizontal scrollable channel pills + compact refresh + full brand lockup
+ * - Middle: 3x4 = 12 complete horizontal intelligence bricks (3x3 = 9 at 1.4x), Col 0 Left opens 208dp Spine Drawer
+ * - Bottom: 28dp Focus Whisper Strip (zero 98dp spotlight chrome tax)
+ * - Preserves confirm-only channel switching, independent channel positions, and all TvAcceptance tags
  */
 class HomeScreen(
     context: Context,
@@ -331,6 +381,9 @@ class HomeScreen(
     private val onChannelActivated: (String) -> Unit = {},
     private val onNearBottom: (String, Int, Int, Int) -> Unit = { _, _, _, _ -> },
     private val clearCover: ((ImageView) -> Unit)? = null,
+    private val onOpenSpine: ((View?) -> View?)? = null,
+    private val onToggleContentType: (() -> Unit)? = null,
+    private val comicMode: Boolean = false,
 ) : LinearLayout(context) {
     data class Entry(val series: Series, val label: String, val resume: Boolean = false, val progress: Int? = null)
     data class Shelf(val key: String, val title: String, val entries: List<Entry>, val more: (() -> Unit)? = null)
@@ -338,35 +391,85 @@ class HomeScreen(
     data class Position(val focus: String, val shelf: String?, val column: Int, val row: Int, val vertical: Int, val channels: Map<String, ChannelPosition>)
 
     private val large = resources.configuration.fontScale > 1.2f
-    private val columns = if (large || resources.displayMetrics.widthPixels / resources.displayMetrics.density < 900) 4 else 5
-    private val railWidth = if (large) 182 else 160
+    private val columns = 3
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
     private fun label(value: String, size: Float, color: Int = TvStyle.text) = TextView(context).apply {
         text = value; textSize = size; setTextColor(color); includeFontPadding = false
     }
 
-    private val railScroll = ScrollView(context).apply { isVerticalScrollBarEnabled = false }
-    private val rail = LinearLayout(context).apply { orientation = VERTICAL }
-    private val channelHeading = label("题材频道", TvStyle.TEXT_META_SP, TvStyle.muted).apply {
-        setPadding(dp(8), dp(2), 0, dp(8)); setTypeface(null, Typeface.BOLD)
+    private val modeToggleButton = label(if (comicMode) "漫剧 ⇄" else "短剧 ⇄", TvStyle.TEXT_META_SP).apply {
+        id = View.generateViewId()
+        tag = "home:mode"
+        isFocusable = true
+        isFocusableInTouchMode = true
+        maxLines = 1
+        minHeight = dp(TvStyle.MIN_TARGET_DP)
+        gravity = Gravity.CENTER
+        setPadding(dp(11), dp(6), dp(11), dp(6))
+        background = TvStyle.accentPillBackground(context, normalFill = TvStyle.raised, selectedFill = TvStyle.raised, radiusDp = 7)
+        setTextColor(TvStyle.accentFocusTextColor(defaultColor = if (comicMode) TvStyle.comicAccent else TvStyle.accent, selectedColor = TvStyle.accent))
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        setOnClickListener { onToggleContentType?.invoke() }
+        setOnKeyListener { _, keyCode, event ->
+            // Top-bar left damping: never accidentally punch through into spine drawer while scrubbing filters left
+            keyCode == KeyEvent.KEYCODE_DPAD_LEFT && event.action == KeyEvent.ACTION_DOWN
+        }
     }
-    private val side = LinearLayout(context).apply {
-        orientation = VERTICAL; setPadding(dp(8), dp(8), dp(8), dp(8)); background = TvStyle.panelBackground(context)
+
+    private val railScroll = HorizontalScrollView(context).apply {
+        isHorizontalScrollBarEnabled = false
+        clipToPadding = false
     }
-    private val pane = LinearLayout(context).apply { orientation = VERTICAL }
-    private val heading = label("热门发现", 20f).apply {
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+    private val rail = LinearLayout(context).apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
     }
-    private val count = label("", TvStyle.TEXT_META_SP, TvStyle.muted)
+    private val count = label("", TvStyle.TEXT_BADGE_SP, TvStyle.muted).apply {
+        maxLines = 1
+        setPadding(dp(6), 0, dp(6), 0)
+    }
+
+    val refresh=label("刷新", TvStyle.TEXT_META_SP, TvStyle.muted).apply {
+        id = View.generateViewId(); tag = "home:refresh"; isFocusable = true; isFocusableInTouchMode = true
+        maxLines = 1; ellipsize = TextUtils.TruncateAt.END; minHeight = dp(TvStyle.MIN_TARGET_DP); gravity = Gravity.CENTER
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+        background = TvStyle.filterPillBackground(context)
+        setTextColor(TvStyle.accentFocusTextColor(defaultColor = TvStyle.muted, selectedColor = TvStyle.accent))
+        setOnFocusChangeListener { _, f -> TvStyle.applyFocusElevation(this, f) }
+    }
+    private val categoriesButton = label("分类 ›", TvStyle.TEXT_META_SP).apply {
+        id = View.generateViewId(); tag = "home:categories"; isFocusable = true; isFocusableInTouchMode = true
+        minHeight = dp(TvStyle.MIN_TARGET_DP); gravity = Gravity.CENTER
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+        background = TvStyle.filterPillBackground(context)
+        setTextColor(TvStyle.accentFocusTextColor(defaultColor = TvStyle.muted, selectedColor = TvStyle.accent))
+        setOnFocusChangeListener { _, f -> TvStyle.applyFocusElevation(this, f) }
+        setOnClickListener { footerOpenCategories?.invoke() }
+        visibility = GONE
+    }
+    private val moreButton = label("更多 ›", TvStyle.TEXT_META_SP).apply {
+        id = View.generateViewId(); tag = "home:more"; isFocusable = true; isFocusableInTouchMode = true
+        minHeight = dp(TvStyle.MIN_TARGET_DP); gravity = Gravity.CENTER
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+        background = TvStyle.filterPillBackground(context)
+        setTextColor(TvStyle.accentFocusTextColor(defaultColor = TvStyle.muted, selectedColor = TvStyle.accent))
+        setOnFocusChangeListener { _, f -> TvStyle.applyFocusElevation(this, f) }
+        setOnClickListener { footerMore?.invoke() }
+        visibility = GONE
+    }
+
     private val waterfall = PosterWaterfallView(
         context = context,
         columns = columns,
-        reservedWidthDp = railWidth + 16 + 4,
-        gapDp = 12,
-        verticalChromeDp = if (large) 205 else 185,
+        reservedWidthDp = 64,
+        gapDp = 10,
+        verticalChromeDp = if (large) 92 else 82,
         loadCover = loadCover,
         sharedPool = sharedPool,
         clearCover = clearCover,
+        targetRows = if (large) 3 else 4,
+        pillarColor = if (comicMode) TvStyle.comicAccent else TvStyle.accent,
+        comicArtwork = comicMode,
     )
     private val channels = linkedMapOf<String, TextView>()
     private val positions = linkedMapOf<String, ChannelPosition>()
@@ -378,62 +481,61 @@ class HomeScreen(
     private var lastFocus = ""
     private var footerMore: (() -> Unit)? = null
     private var footerOpenCategories: (() -> Unit)? = null
-    private val footer = LinearLayout(context).apply { orientation = VERTICAL; setPadding(0, dp(6), 0, 0) }
-
-    val refresh=label("正在更新热门…", TvStyle.TEXT_META_SP, TvStyle.muted).apply {
-        id = View.generateViewId(); tag = "home:refresh"; isFocusable = true; isFocusableInTouchMode = true
-        maxLines = 3; ellipsize = TextUtils.TruncateAt.END; minHeight = dp(TvStyle.MIN_TARGET_DP); gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(10), dp(6), dp(10), dp(6)); background = TvStyle.cardBackground(context)
-        setOnFocusChangeListener { _, f -> TvStyle.applyFocusElevation(this, f) }
-    }
-    private val categoriesButton = label("全部分类 ›", TvStyle.TEXT_META_SP).apply {
-        id = View.generateViewId(); tag = "home:categories"; isFocusable = true; isFocusableInTouchMode = true
-        minHeight = dp(TvStyle.MIN_TARGET_DP); gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(10), dp(8), dp(10), dp(8)); background = TvStyle.cardBackground(context)
-        setOnFocusChangeListener { _, f -> TvStyle.applyFocusElevation(this, f) }; setOnClickListener { footerOpenCategories?.invoke() }
-    }
-    private val moreButton = label("更多热门 ›", TvStyle.TEXT_META_SP).apply {
-        id = View.generateViewId(); tag = "home:more"; isFocusable = true; isFocusableInTouchMode = true
-        minHeight = dp(TvStyle.MIN_TARGET_DP); gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(10), dp(8), dp(10), dp(8)); background = TvStyle.cardBackground(context)
-        setOnFocusChangeListener { _, f -> TvStyle.applyFocusElevation(this, f) }; setOnClickListener { footerMore?.invoke() }
-        visibility = GONE
-    }
 
     init {
-        orientation = HORIZONTAL; clipChildren = false
+        orientation = VERTICAL
+        clipChildren = false
         railScroll.addView(rail)
-        side.addView(channelHeading)
-        side.addView(railScroll, LayoutParams(-1, 0))
-        side.addView(Space(context), LayoutParams(-1, 0, 1f)); side.addView(footer)
-        footer.addOnLayoutChangeListener { _, _, topY, _, bottomY, _, oldTop, _, oldBottom ->
-            if (bottomY - topY != oldBottom - oldTop) post { fitChannels() }
-        }
-        rail.addOnLayoutChangeListener { _, _, topY, _, bottomY, _, oldTop, _, oldBottom ->
-            if (bottomY - topY != oldBottom - oldTop) post { fitChannels() }
-        }
-        addView(side, LayoutParams(dp(railWidth), -1).apply { rightMargin = dp(16) })
-        addView(pane, LayoutParams(0, -1, 1f))
-        val titleRow = LinearLayout(context).apply { orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        titleRow.addView(heading, LayoutParams(0, -2, 1f)); titleRow.addView(count)
-        pane.addView(titleRow)
-        pane.addView(preview, LayoutParams(-1, preview.fixedHeightPx).apply { topMargin = dp(6); bottomMargin = dp(10) })
-        pane.addView(waterfall, LayoutParams(-1, 0, 1f))
-        footer.addView(refresh, LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
-        footer.addView(categoriesButton, LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
-        footer.addView(moreButton, LayoutParams(-1, -2))
 
-        waterfall.onLeftEdgeFocus = { channels[active] ?: top }
-        waterfall.onTopEdgeFocus = { top }
+        // Top 34dp single-line Channel & Brand bar
+        val topBar = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+        }
+        topBar.addView(modeToggleButton, LayoutParams(LayoutParams.WRAP_CONTENT, dp(if (large) 40 else 34)))
+        topBar.addView(
+            View(context).apply { setBackgroundColor(TvStyle.outline) },
+            LayoutParams(dp(1), dp(18)).apply { leftMargin = dp(8); rightMargin = dp(8) },
+        )
+        topBar.addView(railScroll, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        topBar.addView(refresh, LayoutParams(LayoutParams.WRAP_CONTENT, dp(if (large) 40 else 34)).apply { leftMargin = dp(6) })
+        topBar.addView(categoriesButton, LayoutParams(LayoutParams.WRAP_CONTENT, dp(if (large) 40 else 34)).apply { leftMargin = dp(4) })
+        topBar.addView(moreButton, LayoutParams(LayoutParams.WRAP_CONTENT, dp(if (large) 40 else 34)).apply { leftMargin = dp(4) })
+
+        val brandLock = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), 0, 0, 0)
+        }
+        brandLock.addView(
+            ImageView(context).apply {
+                setImageResource(R.drawable.app_icon)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
+            LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(6) },
+        )
+        brandLock.addView(
+            label("红果客厅影院", TvStyle.TEXT_META_SP, TvStyle.text).apply {
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                maxLines = 1
+            },
+        )
+        topBar.addView(brandLock, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+
+        addView(topBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
+        addView(waterfall, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        addView(preview, LayoutParams(LayoutParams.MATCH_PARENT, preview.fixedHeightPx).apply { topMargin = dp(6) })
+
+        waterfall.onLeftEdgeFocus = { onOpenSpine?.invoke(waterfall.recyclerView.focusedChild) ?: top }
+        waterfall.onTopEdgeFocus = { channels[active] ?: modeToggleButton }
         waterfall.onCardFocused = { card, _, view ->
             lastFocus = card.key
             remember(card.key)
             selected(card.series, card.badgeText)
             top.nextFocusDownId = view.id
             connectTop(view.id)
-            refresh.nextFocusRightId = view.id
-            categoriesButton.nextFocusRightId = view.id
-            moreButton.nextFocusRightId = view.id
+            wireTopBarDownTarget(view.id)
         }
         waterfall.onCardClicked = { card, _ ->
             lastFocus = card.key
@@ -450,10 +552,34 @@ class HomeScreen(
         }
     }
 
+    fun setContentModeLabel(comic: Boolean) {
+        modeToggleButton.text = if (comic) "漫剧 ⇄" else "短剧 ⇄"
+        val tint = if (comic) TvStyle.comicAccent else TvStyle.accent
+        modeToggleButton.setTextColor(TvStyle.accentFocusTextColor(defaultColor = tint, selectedColor = tint))
+    }
+
+    fun isInDeepScroll(): Boolean = waterfall.isInDeepScroll()
+
+    fun focusActiveChannelBar(): Boolean {
+        waterfall.scrollToTopAndFocusFirst()
+        return (channels[active] ?: modeToggleButton).requestFocus()
+    }
+
+    private fun wireTopBarDownTarget(targetId: Int) {
+        if (targetId == View.NO_ID) return
+        modeToggleButton.nextFocusDownId = targetId
+        channels.values.forEach { it.nextFocusDownId = targetId }
+        refresh.nextFocusDownId = targetId
+        categoriesButton.nextFocusDownId = targetId
+        moreButton.nextFocusDownId = targetId
+    }
+
     private fun toCardItem(shelfKey: String, shelfTitle: String, entry: Entry) = PosterWaterfallView.CardItem(
         key = "$shelfKey:${entry.series.id}",
         series = entry.series,
         badgeText = entry.label,
+        badgeAccent = entry.resume || entry.label.startsWith("看到") || entry.label.startsWith("▶"),
+        badgeUrgent = entry.label.contains("新增"),
         progress = entry.progress,
         contentDesc = "$shelfTitle，${entry.series.title}，${entry.label}，${if (entry.resume) "确认继续观看" else "确认查看剧集"}",
         resume = entry.resume,
@@ -567,9 +693,9 @@ class HomeScreen(
             filtered.forEach { shelf ->
                 val button = label(shelf.title, TvStyle.TEXT_META_SP).apply {
                     id = View.generateViewId(); tag="channel:${shelf.key}"; isFocusable = true; isFocusableInTouchMode = true
-                    minHeight = dp(42); maxLines = 2; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), dp(8), dp(8), dp(8))
-                    background = TvStyle.channelItemBackground(context)
-                    setTextColor(TvStyle.surfaceFocusTextColor())
+                    minHeight = dp(TvStyle.MIN_TARGET_DP); maxLines = 1; gravity = Gravity.CENTER; setPadding(dp(10), dp(6), dp(10), dp(6))
+                    background = TvStyle.filterPillBackground(context)
+                    setTextColor(TvStyle.accentFocusTextColor(defaultColor = TvStyle.muted, selectedColor = TvStyle.accent))
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                     contentDescription = "${shelf.title}，${shelf.entries.size} 部，确认切换频道"
                     setOnFocusChangeListener { _, f -> TvStyle.applyFocusElevation(this, f) }
@@ -581,37 +707,27 @@ class HomeScreen(
                         }
                         paintChannels()
                     }
-                    setOnKeyListener { _, key, event ->
-                        if (key == KeyEvent.KEYCODE_DPAD_RIGHT) {
-                            if (event.action == KeyEvent.ACTION_DOWN) enterContent()
-                            true
-                        } else false
-                    }
                 }
-                rail.addView(button, LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
+                rail.addView(button, LayoutParams(LayoutParams.WRAP_CONTENT, dp(if (large) 40 else 34)).apply { rightMargin = dp(4) })
                 channels[shelf.key] = button
             }
-            val railList = channels.values.toList()
-            railList.forEachIndexed { i, v ->
-                v.nextFocusUpId = railList.getOrNull(i - 1)?.id ?: top.id
-                v.nextFocusDownId = railList.getOrNull(i + 1)?.id ?: refresh.id
-                v.nextFocusLeftId = v.id
-            }
-            post { fitChannels() }
+            wireTopBarHorizontalChain()
         } else {
             filtered.forEach { shelf ->
                 channels[shelf.key]?.contentDescription = "${shelf.title}，${shelf.entries.size} 部，确认切换频道"
             }
         }
 
-        categoriesButton.visibility = if (openCategories == null) GONE else VISIBLE
+        categoriesButton.visibility = GONE
         moreButton.visibility = if (more == null) GONE else VISIBLE
+        wireTopBarHorizontalChain()
         showChannel(requestFocus = false)
 
         val preferred = position?.focus ?: focus
         if (requestFocus) when {
             preferred.startsWith("channel:") -> (channels[preferred.removePrefix("channel:")] ?: channels[active])?.requestFocus()
             preferred == "home:refresh" -> refresh.requestFocus()
+            preferred == "home:mode" -> modeToggleButton.requestFocus()
             preferred == "home:categories" && openCategories != null -> categoriesButton.requestFocus()
             preferred == "home:more" && more != null -> moreButton.requestFocus()
             else -> {
@@ -619,10 +735,24 @@ class HomeScreen(
                 enterContent()
             }
         }
-        wireFooterFocus()
         val entryId = firstId()
         top.nextFocusDownId = entryId
         connectTop(entryId)
+        wireTopBarDownTarget(entryId)
+    }
+
+    private fun wireTopBarHorizontalChain() {
+        val row = ArrayList<View>(channels.size + 4)
+        row += modeToggleButton
+        row.addAll(channels.values)
+        row += refresh
+        if (categoriesButton.visibility == VISIBLE) row += categoriesButton
+        if (moreButton.visibility == VISIBLE) row += moreButton
+        row.forEachIndexed { idx, v ->
+            v.nextFocusLeftId = row.getOrNull(idx - 1)?.id ?: v.id
+            v.nextFocusRightId = row.getOrNull(idx + 1)?.id ?: v.id
+            v.nextFocusUpId = v.id
+        }
     }
 
     private fun paintChannels() {
@@ -632,29 +762,11 @@ class HomeScreen(
         }
     }
 
-    private fun wireFooterFocus() {
-        val lastRailId = channels.values.lastOrNull()?.id ?: top.id
-        refresh.nextFocusUpId = lastRailId
-        refresh.nextFocusDownId = when {
-            categoriesButton.visibility == VISIBLE -> categoriesButton.id
-            moreButton.visibility == VISIBLE -> moreButton.id
-            else -> refresh.id
-        }
-        val rightTarget = firstId()
-        refresh.nextFocusLeftId = refresh.id; refresh.nextFocusRightId = rightTarget
-        categoriesButton.nextFocusUpId = refresh.id
-        categoriesButton.nextFocusDownId = if (moreButton.visibility == VISIBLE) moreButton.id else categoriesButton.id
-        categoriesButton.nextFocusLeftId = categoriesButton.id; categoriesButton.nextFocusRightId = rightTarget
-        moreButton.nextFocusUpId = if (categoriesButton.visibility == VISIBLE) categoriesButton.id else refresh.id
-        moreButton.nextFocusDownId = moreButton.id; moreButton.nextFocusLeftId = moreButton.id; moreButton.nextFocusRightId = rightTarget
-    }
-
     private fun showChannel(requestFocus: Boolean) {
         val shelf = shelfMap[active]
         val shelfTitle = shelf?.title ?: "热门发现"
         val entries = shelf?.entries.orEmpty()
         lastActiveChannelSig = channelSignature(active, entries)
-        heading.text = shelfTitle
         count.text = "${entries.size} 部"
         val saved = positions[active]
         val cardItems = entries.map { toCardItem(active, shelfTitle, it) }
@@ -670,16 +782,16 @@ class HomeScreen(
         )
         if (cardItems.isEmpty()) preview.show(null, "") else refreshSelection()
         paintChannels()
-        wireFooterFocus()
         val entryId = firstId()
         top.nextFocusDownId = entryId
         connectTop(entryId)
+        wireTopBarDownTarget(entryId)
         waterfall.post {
             if (!isAttachedToWindow) return@post
             val laidOutId = firstId()
             top.nextFocusDownId = laidOutId
             connectTop(laidOutId)
-            wireFooterFocus()
+            wireTopBarDownTarget(laidOutId)
         }
         onChannelActivated(active)
     }
@@ -690,27 +802,9 @@ class HomeScreen(
         }
     }
 
-    /** Keep the fixed footer from cutting the final visible channel in half. */
-    private fun fitChannels() {
-        val available = side.height - side.paddingTop - side.paddingBottom - channelHeading.height - footer.height
-        if (available <= 0 || rail.childCount == 0) return
-        val complete = (0 until rail.childCount).map { index ->
-            val child = rail.getChildAt(index)
-            child.bottom + (child.layoutParams as LayoutParams).bottomMargin
-        }.lastOrNull { it <= available } ?: available
-        if (railScroll.layoutParams.height != complete) {
-            railScroll.layoutParams = railScroll.layoutParams.apply { height = complete }
-        }
-    }
-
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        post { fitChannels(); reloadArtwork() }
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        if (w != oldw || h != oldh) post { fitChannels() }
+        post { reloadArtwork() }
     }
 
     fun firstId(): Int {
